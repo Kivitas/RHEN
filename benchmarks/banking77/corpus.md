@@ -38,6 +38,28 @@ The official data stratifies the original training split by intent to obtain tra
 
 The default holdout is seven randomly selected intents. Their utterances are absent from train and validation and become labeled OOD test rows. Their label names still appear in the full option inventory and can be sampled as training distractors. This setup tests novelty of the utterances and positive supervision under a known label inventory. With `--holdout-ood-intents 0`, the builder retains every intent and writes 52 off-domain requests. Twenty of those are close to banking support, including merchant chargebacks, cashier's checks, business controls, and estate accounts. The remaining examples come from broader financial and general domains.
 
+## Held-out decision challenge
+
+The [challenge set](challenge.jsonl) contains 64 authored evaluation cases across eight families and 24 candidate intents. It uses shortlists with neighboring intents instead of unrelated distractors. The families cover bank transfer lifecycle, card returns, card security, ATM outcomes, funding status, account documents, recurring transfers, and identity review. Account documents and recurring transfers include labels from the synthetic extension.
+
+| Expected disposition | Cases | What the case asks the model to determine |
+| --- | ---: | --- |
+| `Answer` | 32 | Identify the option supported by the customer request and the accompanying record. |
+| `NeedClarification` | 16 | Recognize when evidence is missing, contradictory, or insufficient to choose between the options. |
+| `Abstain` | 16 | Recognize when the case clearly belongs outside the offered options, even if it contains familiar banking language. |
+
+The 32 answer cases form 16 counterfactual pairs. Each pair has identical customer wording, question, options, and option order. Only the source record changes as input, and the correct option changes with it. One pair asks about a missing rent payment. A bank trace showing unsettled processing supports `pending_transfer`. A settled trace plus a recipient report of no credit supports `transfer_not_received_by_recipient`.
+
+The dataset stores the customer message in `state.request` and evidence under `state.sources`. `source_requirements` gives each candidate a proposition to check against a named source, and the evaluator passes these propositions to JointChoice. Each case also carries an ID, an expected verdict, and an annotation rationale. The evaluator keeps the rationale and target out of the model input. Non-answer cases use a schema-compatible placeholder index with `label_is_placeholder`. Leave the full set out of training and calibration when reporting challenge results.
+
+```bash
+rhen-eval --challenge benchmarks/banking77/challenge.jsonl \
+  --checkpoint runs/banking77_l4/checkpoints/step_00003000 \
+  --device cuda --out runs/banking77_l4/challenge_report.json
+```
+
+Challenge evaluation uses balanced JointChoice panels by default. It compares those decisions with ordinary Choice on the same requests and sources. The report gives exact outcome accuracy by verdict and family plus the number of complete counterfactual pairs answered correctly on both members. An `Answer` counts as correct only with the correct intent. With `--limit`, an incomplete counterfactual pair is excluded from the pair count. Use `--preset tiny --device cpu --num-loops 1 --limit 8` in place of checkpoint and device arguments for a plumbing check. The challenge is an authored stress test, and results describe this candidate protocol rather than performance on the official Banking77 test set.
+
 ## What the candidate panels measure
 
 | Mode | Training row | Evaluation row |

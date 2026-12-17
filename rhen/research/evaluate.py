@@ -15,6 +15,8 @@ import argparse
 import math
 import os
 import time
+from collections import defaultdict
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -219,6 +221,51 @@ def _selective_summary(records: Sequence[Tuple[str, Optional[bool]]]) -> Dict[st
     }
 
 
+@dataclass(frozen=True)
+class _ChallengeOutcome:
+    expected: str
+    actual: str
+    correct_option: Optional[bool]
+    family: str
+    pair_id: Optional[str]
+
+    @property
+    def correct(self) -> bool:
+        return self.actual == self.expected and (self.expected != ANSWER or self.correct_option is True)
+
+
+def _challenge_summary(records: Sequence[_ChallengeOutcome]) -> Dict[str, Any]:
+    by_expected: Dict[str, List[_ChallengeOutcome]] = defaultdict(list)
+    by_family: Dict[str, List[_ChallengeOutcome]] = defaultdict(list)
+    by_pair: Dict[str, List[_ChallengeOutcome]] = defaultdict(list)
+    for record in records:
+        by_expected[record.expected].append(record)
+        by_family[record.family].append(record)
+        if record.pair_id:
+            by_pair[record.pair_id].append(record)
+    complete_pairs = [pair for pair in by_pair.values() if len(pair) == 2]
+
+    return {
+        "cases": len(records),
+        "accuracy": sum(row.correct for row in records) / len(records),
+        "by_expected_verdict": {
+            verdict: {
+                "cases": len(group),
+                "correct": sum(row.correct for row in group),
+                "predicted": {name: sum(row.actual == name for row in group)
+                              for name in (ANSWER, NEED_CLARIFICATION, ABSTAIN)},
+            }
+            for verdict, group in by_expected.items()
+        },
+        "by_family": {
+            family: {"cases": len(group), "correct": sum(row.correct for row in group)}
+            for family, group in by_family.items()
+        },
+        "complete_counterfactual_pairs": len(complete_pairs),
+        "correct_counterfactual_pairs": sum(all(row.correct for row in pair) for pair in complete_pairs),
+    }
+
+
 @torch.no_grad()
 def joint_choice_report(
     engine: RhenEngine,
@@ -239,6 +286,8 @@ def joint_choice_report(
     for name, examples in splits.items():
         plain_records: List[Tuple[str, Optional[bool]]] = []
         joint_records: List[Tuple[str, Optional[bool]]] = []
+        plain_challenge: List[_ChallengeOutcome] = []
+        joint_challenge: List[_ChallengeOutcome] = []
         skipped = 0
         for example in examples:
             eligible = []
@@ -258,25 +307,47 @@ def joint_choice_report(
                 example.state, [Choice(q.question, q.options) for q in eligible], num_loops=num_loops,
             )
             joint = engine.evaluate(
-                example.state, [JointChoice(q.question, q.options, **settings) for q in eligible], num_loops=num_loops,
+                example.state,
+                [JointChoice(q.question, q.options, requirements=q.metadata.get("source_requirements", {}), **settings)
+                 for q in eligible],
+                num_loops=num_loops,
             )
             if len(plain) != len(eligible) or len(joint) != len(eligible):
                 raise RuntimeError("Choice comparison returned an unexpected number of decisions")
             for question, single, consensus in zip(eligible, plain, joint):
                 label = _evaluation_label(question)
-                plain_records.append((
-                    single.abstention_verdict.decision, None if label is None else single.choice_index == label,
-                ))
-                joint_records.append((
-                    consensus.abstention_verdict.decision, None if label is None else consensus.choice_index == label,
-                ))
+                expected = question.metadata.get("expected_verdict")
+                if expected is not None and (
+                    expected not in (ANSWER, NEED_CLARIFICATION, ABSTAIN)
+                    or (label is not None) != (expected == ANSWER)
+                ):
+                    raise ValueError("Expected Answer requires a real label and other verdicts require a placeholder")
+                for result, records, challenge in (
+                    (single, plain_records, plain_challenge),
+                    (consensus, joint_records, joint_challenge),
+                ):
+                    verdict = result.abstention_verdict.decision
+                    correct_option = None if label is None else result.choice_index == label
+                    records.append((verdict, correct_option))
+                    if expected is not None:
+                        challenge.append(_ChallengeOutcome(
+                            expected, verdict, correct_option, question.metadata.get("challenge_family", "unspecified"),
+                            question.metadata.get("counterfactual_id"),
+                        ))
 
-        report["splits"][name] = {
+        entry = {
             "ineligible_choice_questions": skipped,
             "choice": _selective_summary(plain_records),
             "joint_choice": _selective_summary(joint_records),
         }
+        if plain_challenge:
+            entry["challenge"] = {
+                "choice": _challenge_summary(plain_challenge),
+                "joint_choice": _challenge_summary(joint_challenge),
+            }
+        report["splits"][name] = entry
     return report
+
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="Evaluate an EOS checkpoint.")

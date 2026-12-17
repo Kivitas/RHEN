@@ -83,6 +83,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum number of examples to evaluate per split (useful for smoke tests).",
     )
 
+    parser.add_argument(
+        "--challenge", default=None,
+        help="Held-out JSONL cases with expected verdicts and optional source requirements.",
+    )
+
     # Evaluation options
     parser.add_argument(
         "--alpha",
@@ -175,8 +180,9 @@ def format_summary_card(report: Dict[str, Any]) -> str:
     splits = report.get("decisions", {}).get("splits", {})
     col_w = [12, 10, 10, 10, 10, 14]
     header = f"{'SPLIT':<{col_w[0]}} | {'ACCURACY':<{col_w[1]}} | {'BRIER':<{col_w[2]}} | {'ECE':<{col_w[3]}} | {'NLL':<{col_w[4]}} | {'CONF COVERAGE':<{col_w[5]}}"
-    lines.append(header)
-    lines.append("-" * 72)
+    if splits:
+        lines.append(header)
+        lines.append("-" * 72)
 
     for split_name in ("val", "test", "test_ood"):
         split_data = splits.get(split_name)
@@ -197,7 +203,8 @@ def format_summary_card(report: Dict[str, Any]) -> str:
 
         lines.append(f"{split_name:<{col_w[0]}} | {acc:<{col_w[1]}} | {brier:<{col_w[2]}} | {ece:<{col_w[3]}} | {nll:<{col_w[4]}} | {coverage:<{col_w[5]}}")
 
-    lines.append("-" * 72)
+    if splits:
+        lines.append("-" * 72)
 
     # OOD Detection AUROC
     ood = report.get("decisions", {}).get("ood_detection")
@@ -227,6 +234,13 @@ def format_summary_card(report: Dict[str, Any]) -> str:
                     for key in ("labeled_coverage", "accuracy_when_answered")
                 ]
                 lines.append(f"  {split_name:<12} {method:<13} {' / '.join(values)}")
+            if split.get("challenge"):
+                lines.append(f"  {split_name:<12} exact challenge outcomes")
+                for method, scores in split["challenge"].items():
+                    lines.append(
+                        f"    {method:<13} {scores['accuracy']:.1%} on {scores['cases']} cases"
+                        f", pairs {scores['correct_counterfactual_pairs']}/{scores['complete_counterfactual_pairs']}"
+                    )
         lines.append("-" * 72)
 
     lines.append("=" * 72)
@@ -268,9 +282,13 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
         if path and os.path.exists(path):
             splits[name] = load_decision_jsonl(path)[: args.limit]
 
-    if not splits:
+    if args.challenge and not os.path.isfile(args.challenge):
+        parser.error(f"Challenge file not found: {args.challenge}")
+    challenge = load_decision_jsonl(args.challenge)[: args.limit] if args.challenge else []
+
+    if not splits and not challenge:
         sys.stderr.write(
-            "Error: No decision splits found. Specify --decision-dir or --val, --test, --test-ood.\n"
+            "Error: No decision splits found. Specify --decision-dir, --challenge, --val, --test, or --test-ood.\n"
         )
         return 1
 
@@ -279,20 +297,25 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
         "device": str(device),
     }
 
-    report["decisions"], calibration = decision_report(
-        model=model,
-        splits=splits,
-        tokenizer=tokenizer,
-        num_loops=args.num_loops,
-        alpha=args.alpha,
-        order_check=not args.no_order_check,
-        seed=args.seed,
-    )
+    calibration = None
+    if splits:
+        report["decisions"], calibration = decision_report(
+            model=model,
+            splits=splits,
+            tokenizer=tokenizer,
+            num_loops=args.num_loops,
+            alpha=args.alpha,
+            order_check=not args.no_order_check,
+            seed=args.seed,
+        )
 
-    if args.joint_choice:
+    if args.joint_choice or challenge:
+        comparison_splits = dict(splits) if args.joint_choice else {}
+        if challenge:
+            comparison_splits["challenge"] = challenge
         engine = RhenEngine(model=model, tokenizer=tokenizer, device=device)
         report["joint_choice"] = joint_choice_report(
-            engine, splits, order_strategy=args.joint_choice,
+            engine, comparison_splits, order_strategy=args.joint_choice or "balanced",
             min_panel_margin=args.joint_min_panel_margin,
             min_panel_probability=args.joint_min_panel_probability,
             num_loops=args.num_loops,

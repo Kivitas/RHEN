@@ -36,7 +36,7 @@ rhen-eval --checkpoint runs/example/checkpoints/step_00000100 \
   --joint-min-panel-margin 0.10 --out runs/example/joint-comparison.json
 ```
 
-The additional report compares the ordinary SDK `Choice` verdict with the packed `JointChoice` verdict on the same categorical questions. The comparison uses raw SDK outputs and the supplied decision thresholds. It leaves the separately reported post-hoc calibration metrics in place. The comparison evaluates option ordering and consensus. Questions do not get source requirements from the labeled corpus.
+The additional report compares the ordinary SDK `Choice` verdict with the packed `JointChoice` verdict on the same categorical questions. The comparison uses raw SDK outputs and the supplied decision thresholds. It leaves the separately reported post-hoc calibration metrics in place. The comparison evaluates option ordering and consensus. When decision records carry `source_requirements` metadata, JointChoice also evaluates those checks against the supplied state sources.
 
 | Metric | Denominator |
 | --- | --- |
@@ -46,6 +46,8 @@ The additional report compares the ordinary SDK `Choice` verdict with the packed
 | Unlabeled answer rate | Questions with placeholder labels, such as off-domain examples |
 
 The report also counts each verdict and the categorical questions excluded for unusable candidate lists. Empty denominators produce null metrics in JSON. Compare accuracy when answered together with coverage. A stricter policy may answer fewer questions even when its remaining answers are more accurate. Start with `--joint-choice reverse` on wide candidate lists such as the full Banking77 inventory, and use `balanced` on shorter lists.
+
+For source-sensitive evaluation, use `rhen-eval --challenge` with a separate held-out file. Cases can specify an expected verdict in addition to a real or placeholder label. See the [Banking77 challenge set and scoring rules](../benchmarks/banking77/corpus.md#held-out-decision-challenge).
 
 ## Failure modes worth checking
 
