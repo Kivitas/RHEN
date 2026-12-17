@@ -1,0 +1,106 @@
+# RHEN architecture
+
+RHEN evaluates a set of caller-supplied questions over shared state. Its native decision path returns typed results from a packed forward pass. The backbone can perform recurrent computation inside that pass. An application can use the resulting scores to route a support ticket, extract evidence, or feed a separate execution policy.
+
+- [Training and evaluation](training-and-evaluation.md)
+- [Banking77 corpus](../benchmarks/banking77/corpus.md)
+
+## From an SDK call to a typed result
+
+```mermaid
+flowchart LR
+    A["State and typed questions"] --> B["RhenPacker"]
+    B --> C["PackedRhenSequence"]
+    C --> D["EOSModel.forward_rhen"]
+    D --> E["Primitive-specific outputs"]
+    E --> F["RhenEngine.evaluate"]
+    F --> G["Typed results and abstention verdicts"]
+```
+
+| Boundary | Implementation | Contract |
+| --- | --- | --- |
+| SDK | [`RhenEngine.evaluate`](../rhen/rhen.py) | Converts typed questions to packer items, dispatches to the selected model, and returns results in question order. |
+| Tokenization/packing | [`RhenPacker`](../rhen/rhen_packer.py) and [tokenizer](../rhen/tokenizer.py) | Encodes state once per packed input, adds branch delimiters, and records explicit offsets for reading model outputs. |
+| Visibility | [`Rhen2DBranchMask`](../rhen/optim/rhen_mask.py) | Supplies an additive attention mask. A zero permits attention and negative infinity blocks it. |
+| Native model | [`EOSModel.forward_rhen`](../rhen/model.py) | Runs embeddings, the recurrent backbone, and the decision heads. Returns tensor outputs for research callers. |
+| Inference | [`EOSModel.evaluate_rhen`](../rhen/model.py) and [`ResultBase`](../rhen/rhen.py) | Converts the native outputs for inference. The SDK attaches typed fields, serialization, and an abstention verdict. |
+| External encoder | [`HuggingFaceEncoderAdapter`](../rhen/adapter.py) | Reads encoder hidden states and applies RHEN's pointer head for question/option scoring. |
+
+For a support request such as “My payment to the landlord is still processing,” the state is the request text. One branch can pick an intent from `pending_transfer`, `failed_transfer`, and `transfer_timing`. A second branch can ask whether the transfer has settled. Both branches see the same request. With the standard packed mask, the settlement branch cannot use the hidden states of the intent branch. Pass a previous decision back as explicit state when the next question depends on it.
+
+## Packed sequence and attention
+
+A flat pack has the following layout. The abbreviated sequence omits tokenizer-specific spacing and branch tail tokens.
+
+```text
+<|state|> customer request
+<|q|> intent? <|opt|> pending_transfer <|/opt|> ... <|decide|>
+<|q|> settled? <|opt|> Yes <|/opt|> <|opt|> No <|/opt|> <|decide|>
+```
+
+`PackedRhenSequence` holds `input_ids` of shape `[1, L]`, an attention mask of shape `[1, 1, L, L]`, the state and branch lengths, and the branch metadata. `PackedBranchMeta` carries absolute offsets for the decision token and option boundaries. A head can use those offsets directly without re-parsing decoded text.
+
+| Token doing the attending | State tokens | Earlier tokens in its branch | Other branches |
+| --- | --- | --- | --- |
+| State token | All state tokens | — | Blocked |
+| Branch token | All state tokens | Visible, including itself | Blocked in a flat pack |
+
+Causality applies inside each branch. State tokens can attend to one another bidirectionally. The dense mask itself allocates `L²` elements, where `L` includes state, questions, options, and control tokens. Packing shares the state prefix across questions. Increasing the number or length of candidates still increases attention work and mask memory.
+
+The native `isolate_branch_options` switch defaults to false. When enabled, tokens inside one option span cannot attend directly to other option spans, and rotary positions restart from the same base for each option. The decision token still sees all candidates. The switch addresses intra-branch ordering effects. The mask, position IDs, recurrent features, and output probabilities are separate pieces to check when measuring permutation consistency.
+
+The packer neutralizes text that resembles control delimiters. Latent slot preservation requires supplying latent tensors or explicitly enabling slots. A structured delta pack includes a base state and a delta in the packed request. Conditional speculative tree packs use parent metadata and an ancestor-aware mask, which differs from the flat mask above.
+
+## How the native heads read the pack
+
+The native model builds shallow, middle, and deep hidden representations. The pointer head fuses layers and uses a question representation from the decision-token offset. Where option boundaries are available, the model pools option spans. Older or manually constructed metadata can supply only end offsets for boundary-token pooling.
+
+For a question vector $q$ and option vectors $o_i$, each head $h$ applies separate query and option projections of rank $r$. The normalized alignment contribution is
+
+$$s_{hi} = \frac{\langle \operatorname{RMSNorm}(q W_{Q,h}), \operatorname{RMSNorm}(o_i W_{O,h}) \rangle}{\sqrt{r}}.$$
+
+The head mixture uses learned weights $w_h = \operatorname{softmax}(\texttt{head_logits})_h$. A basic categorical readout uses the weighted alignment $s_i = \sum_h w_h s_{hi}$ followed by softmax over candidates with a question-dependent temperature. The implementation can include optional scoring features, so use its reported scores and configuration when reconstructing an experiment. Head numbers identify learned projections. Their semantics are hypotheses about what the projections may learn.
+
+| Primitive | Readout | Interpretation |
+| --- | --- | --- |
+| `Choice` | Candidate score distribution | The index identifies a position in the supplied options. |
+| `Noul` | Binary decision | `p_true` is the estimate for Yes. SDK confidence measures distance from the 0.5 boundary. |
+| `Score` | Distribution over ordered levels | Level order affects the meaning of the output. |
+| `MultiChoice` | Independent option probabilities | Each candidate can cross the selection threshold. Several or zero candidates may be selected. |
+| `Range` | Beta parameters mapped to supplied bounds | The point and interval use the caller's units. This branch has no categorical free-energy score. |
+| `Extract` | Start and end positions over packed state | These are token positions. The native decoder restricts the chosen end to positions at or after the chosen start. |
+| `Cascade` | SDK stage results and aggregate verdict | The normal SDK cascade evaluates each stage against the given state and accumulates results. A caller can feed a result into a subsequent call for explicit conditioning. |
+
+The adapter attempts a packed 4D mask first. An encoder that rejects it may receive a 2D padding mask or be called without the mask keyword if that keyword is unsupported. Check the encoder path before assuming branch visibility matches the native model. The adapter requires compatible tokenizer and embedding IDs, matching hidden width, and suitable pointer-head weights for semantic accuracy. An arbitrary pretrained encoder supplies embeddings and hidden states, while the RHEN head still needs task evidence.
+
+## From a score to a disposition
+
+- **Model output.** The head can apply a question-dependent temperature to its scores. This changes the distribution's sharpness. The evaluation pipeline can additionally fit a post-hoc scalar temperature to labeled validation data.
+- **Selective decision.** `RhenEngine` can combine supplied conformal information, free energy, confidence, and latent geometry. A result may carry a candidate and still have a verdict of `Abstain` or `NeedClarification`. Use the verdict when deciding whether to route or ask a follow-up.
+- **Policy and audit.** [Action cards](../rhen/agent_tools.py) provide a separate staging and verification path. [Forecast-aware decisions](../rhen/decision_pipeline.py) add forecast features before scoring, apply constraints, rank admissible options, and gate approval based on risk. The default forecast policy uses the union bound for threshold risk across a horizon. A copula estimate is available when its inputs permit one. The in-process approval registry and the ledger embody application workflow and audit state.
+- **Measurement.** The [research evaluator](../rhen/research/evaluate.py) collects native model outputs. It reports model metrics, while application policy behavior and SDK abstention require their respective evaluation paths.
+
+## Forecast policy and execution state
+
+The forecast pipeline appends a deterministic forecast summary to the state and scores the available choices. It filters inadmissible options and ranks the rest by `P(option) × utility(option, features)`. Suppose a model assigns 0.8 to “restock” and 0.2 to “hold.” If a constraint rules out restocking, the candidate becomes “hold.” With a minimum of 0.6, the policy abstains because the selected candidate carries only 0.2 support. Risk-tier approval runs after the confidence checks.
+
+```mermaid
+flowchart LR
+    A["Forecast features and choice probabilities"] --> B["Constraints and utility ranking"]
+    B --> C["Candidate probability, engine confidence and uncertainty"]
+    C --> D["Policy disposition"]
+    D --> E["Recorded execution plan"]
+    E --> F["Approval if required"]
+    F --> G["Reserve plan and call executor"]
+```
+
+The decider stores the issued plan's status and option independently of the returned report object. It requires the original decision from the same decider and reserves the plan under a lock before calling externally supplied execution code. One in-process plan has one execution attempt. A failure is recorded by the optional ledger and raised to the caller. Approval and execution use the same registered plan. Services that span processes or need restart recovery require durable workflow state outside this decider.
+
+## Where to inspect behavior
+
+| Question | Entry point | Existing checks |
+| --- | --- | --- |
+| Which state, branch, or option tokens can interact? | [Packer](../rhen/rhen_packer.py) and [mask](../rhen/optim/rhen_mask.py) | [Effort and option isolation](../tests/test_effort_and_option_isolation.py) |
+| What does an external encoder receive if its mask support differs? | [Adapter](../rhen/adapter.py) | [SDK regressions](../tests/test_regressions_sdk.py) |
+| How does a fitted calibration artifact affect a research report? | [Calibration](../rhen/research/calibration.py) | [Research pipeline](../tests/test_research_pipeline.py) |
+| How do forecasts, explicit approvals, and realized outcomes interact? | [Forecast-aware policy](../rhen/decision_pipeline.py) | [Forecast integration](../tests/test_forecast_integration.py) |

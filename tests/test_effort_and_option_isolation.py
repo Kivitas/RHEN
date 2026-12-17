@@ -26,12 +26,8 @@ from rhen.model import EOSModel
 from rhen.optim.rhen_mask import Rhen2DBranchMask
 from rhen.rhen import (
     Choice,
-    Extract,
-    MultiChoice,
     Noul,
-    Range,
     RhenEngine,
-    Score,
     decide,
     evaluate,
 )

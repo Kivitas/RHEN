@@ -12,9 +12,9 @@ Forecast-aware decisions for RHEN.
 
 Execution is separate. ``approve`` records a human approver in a private registry on the
 decider, keyed by decision_id. ``execute`` runs an executor only for EXECUTE decisions, or for
-NEEDS_APPROVAL decisions with an entry in that registry. It reads nothing else on the decision
-object. The policy never executes anything. The registry is an in-process guard, not a security
-boundary against code that can modify the process.
+NEEDS_APPROVAL decisions with an entry in that registry. Approval and execution use the
+policy status and selected option captured when the decision was issued. The registry
+coordinates callers of the same in-process decider.
 
 Breach risk is reported as two bounds on P(the series exceeds its threshold at some step):
 a lower bound (the largest single-step probability) and an upper bound (the union bound,
@@ -36,6 +36,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -123,8 +124,9 @@ class DecisionPolicy:
        can outrank a likely one. This expected-utility form is a heuristic over the option
        probabilities, not a full cost model, so costs belong outside the policy (for example
        as constraints).
-    3. Abstention. Confidence below ``min_confidence``, forecast uncertainty above
-       ``max_forecast_uncertainty``, or the engine's own abstention verdict gives ABSTAIN.
+    3. Abstention. Both the engine confidence and the selected option's probability must
+       meet ``min_confidence``. Forecast uncertainty above ``max_forecast_uncertainty`` or
+       the engine's own abstention verdict also gives ABSTAIN.
     4. Risk tier. The tier is ``tier_fn(option, features)`` if given. Otherwise it is gated on
        the breach upper bound, ``features["breach_prob_any_step_upper"]``, which is the union
        bound on P(breach at some step): below ``tier_cutoffs[0]`` is "low", below
@@ -248,6 +250,12 @@ class DecisionPolicy:
         confidence = float(choice_result.confidence)
         if confidence < self.min_confidence:
             abstain_reasons.append(f"confidence {confidence:.3f} is below min_confidence {self.min_confidence}")
+        selected_probability = float(probabilities[best_option])
+        if not selected_probability >= self.min_confidence:
+            abstain_reasons.append(
+                f"selected option {best_option!r} probability {selected_probability:.3f} "
+                f"is below min_confidence {self.min_confidence:.3f}"
+            )
         uncertainty = float(features.get("uncertainty", math.inf))
         if not uncertainty <= self.max_forecast_uncertainty:
             abstain_reasons.append(
@@ -470,6 +478,8 @@ class ForecastAwareDecider:
         self.ledger = ledger
         self._decisions: Dict[str, FutureAwareDecision] = {}
         self._approvals: Dict[str, Dict[str, str]] = {}
+        self._execution_plans: Dict[str, Tuple[PolicyStatus, Optional[str]]] = {}
+        self._execution_lock = Lock()
 
     def decide(
         self,
@@ -528,9 +538,11 @@ class ForecastAwareDecider:
             outcome=outcome,
             _approvals=self._approvals,
         )
-        self._decisions[decision.decision_id] = decision
         if self.ledger is not None:
             self.ledger.record_decision(decision)
+        with self._execution_lock:
+            self._decisions[decision.decision_id] = decision
+            self._execution_plans[decision.decision_id] = (outcome.status, outcome.option)
         return decision
 
     def _lookup(self, decision_id: str) -> FutureAwareDecision:
@@ -547,63 +559,63 @@ class ForecastAwareDecider:
         The approval (approver and UTC timestamp) is written to this decider's private registry,
         and mirrored to the ledger when one is set. Returns a copy of the registry entry.
         """
-        decision = self._lookup(decision_id)
         if not isinstance(approver, str) or not approver.strip():
             raise DecisionGateError("approver must be a non-empty name")
-        if decision.outcome.status is not PolicyStatus.NEEDS_APPROVAL:
-            raise DecisionGateError(
-                f"decision {decision_id} has status {decision.outcome.status.value}; "
-                "only NEEDS_APPROVAL decisions can be approved"
-            )
-        if decision_id in self._approvals:
-            raise DecisionGateError(
-                f"decision {decision_id} is already approved by {self._approvals[decision_id]['approver']!r}"
-            )
-        name = approver.strip()
-        approved_at = _utc_now()
-        if self.ledger is not None:
-            self.ledger.record_approval(decision_id, name, approved_at)
-        self._approvals[decision_id] = {"approver": name, "approved_at": approved_at}
-        return dict(self._approvals[decision_id])
+        with self._execution_lock:
+            self._lookup(decision_id)
+            if decision_id in self._approvals:
+                raise DecisionGateError(
+                    f"decision {decision_id} is already approved by {self._approvals[decision_id]['approver']!r}"
+                )
+            plan = self._execution_plans.get(decision_id)
+            if plan is None or plan[0] is not PolicyStatus.NEEDS_APPROVAL:
+                raise DecisionGateError(f"decision {decision_id} does not need approval")
+            name = approver.strip()
+            approved_at = _utc_now()
+            if self.ledger is not None:
+                self.ledger.record_approval(decision_id, name, approved_at)
+            self._approvals[decision_id] = {"approver": name, "approved_at": approved_at}
+            return dict(self._approvals[decision_id])
 
     def execute(self, decision: FutureAwareDecision, executor: Callable[[str, FutureAwareDecision], Any]) -> Any:
         """Run ``executor(option, decision)`` if the gate allows it.
 
-        EXECUTE runs immediately. NEEDS_APPROVAL runs only when this decider's approval registry
-        holds an entry for the decision, which ``approve`` writes. Nothing on the decision object
-        is consulted for this check. BLOCKED and ABSTAIN are refused. Each decision executes at
-        most once. The execution is marked before the executor runs, so a failed executor is not
-        retried automatically. This is an in-process guard, not a security boundary.
+        EXECUTE runs immediately. NEEDS_APPROVAL runs after ``approve`` records approval.
+        Each plan is reserved before calling the executor, including when it raises.
         """
         if not isinstance(decision, FutureAwareDecision):
             raise TypeError("decision must be a FutureAwareDecision produced by this decider")
         if not callable(executor):
             raise TypeError("executor must be callable as executor(option, decision)")
-        if decision.executed_at is not None:
-            raise DecisionGateError(f"decision {decision.decision_id} has already been executed")
-        status = decision.outcome.status
-        if status is PolicyStatus.NEEDS_APPROVAL and decision.decision_id not in self._approvals:
-            raise DecisionGateError(f"decision {decision.decision_id} needs human approval before execution")
-        if status not in (PolicyStatus.EXECUTE, PolicyStatus.NEEDS_APPROVAL):
-            raise DecisionGateError(
-                f"decision {decision.decision_id} has status {status.value} and cannot be executed"
-            )
-        option = decision.outcome.option
-        if option is None:
-            raise DecisionGateError(f"decision {decision.decision_id} has no option to execute")
 
-        executed_at = _utc_now()
-        decision.executed_at = executed_at
-        decision.executed_option = option
+        decision_id = decision.decision_id
+        with self._execution_lock:
+            if self._lookup(decision_id) is not decision:
+                raise DecisionGateError(f"decision {decision_id} must be the original issued object")
+            plan = self._execution_plans.get(decision_id)
+            if plan is None:
+                raise DecisionGateError(f"decision {decision_id} has already been executed")
+            status, option = plan
+            if status is PolicyStatus.NEEDS_APPROVAL and decision_id not in self._approvals:
+                raise DecisionGateError(f"decision {decision_id} needs human approval before execution")
+            if status not in (PolicyStatus.EXECUTE, PolicyStatus.NEEDS_APPROVAL):
+                raise DecisionGateError(f"decision {decision_id} has status {status.value} and cannot be executed")
+            if option is None:
+                raise DecisionGateError(f"decision {decision_id} has no option to execute")
+
+            executed_at = _utc_now()
+            del self._execution_plans[decision_id]
+            decision.executed_at = executed_at
+            decision.executed_option = option
         try:
             result = executor(option, decision)
         except Exception as exc:
             decision.execution_error = repr(exc)
             if self.ledger is not None:
-                self.ledger.record_execution(decision.decision_id, option, executed_at, error=repr(exc))
+                self.ledger.record_execution(decision_id, option, executed_at, error=repr(exc))
             raise
         if self.ledger is not None:
-            self.ledger.record_execution(decision.decision_id, option, executed_at)
+            self.ledger.record_execution(decision_id, option, executed_at)
         return result
 
 

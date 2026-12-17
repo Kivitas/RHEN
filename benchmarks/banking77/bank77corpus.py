@@ -10,13 +10,13 @@ Reuses the zero-parquet dataset loader and local caching from
 for smoke testing without internet access.
 
 Modes:
-  full77          Every example packs all 77 Banking77 intent labels (with optional
-                  deterministic per-example option permutation to remove positional bias).
+  full77          Every example packs the full intent inventory (77 by default), with optional
+                  deterministic per-example shuffling to reduce positional bias.
   hard_negatives  Training examples pack ``--num-options K`` options: the ground-truth
                   intent plus the top K-1 hardest TF-IDF nearest-centroid / lexical
-                  neighbors. ``val.jsonl`` and ``test.jsonl`` retain all 77 options by
+                  neighbors. ``val.jsonl`` and ``test.jsonl`` retain the full option list by
                   default (or K with ``--eval-match-k``).
-  mixed           Combines hard-negative curriculum examples with full-77 examples and
+  mixed           Combines hard-negative curriculum examples with full-inventory examples and
                   auxiliary ``noul`` binary verification questions on the shared state.
 
 Examples:
@@ -28,6 +28,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import importlib.util
 import json
@@ -66,6 +67,7 @@ TfidfVectorizer = _run_eval.TfidfVectorizer
 load_banking77 = _run_eval.load_banking77
 
 DEFAULT_OUT_DIR = Path("data/banking77")
+_EXTENDED_OUT_DIR = Path("data/banking77_extended")
 MODES: Tuple[str, ...] = ("full77", "hard_negatives", "mixed")
 
 # Canonical 77 intent labels of PolyAI/banking77 in exact label-index order (0..76).
@@ -149,6 +151,29 @@ INTENT_LABELS: Tuple[str, ...] = (
     "wrong_exchange_rate_for_cash_withdrawal",
 )
 
+EXTENDED_INTENT_LABELS: Tuple[str, ...] = INTENT_LABELS + (
+    "download_account_statement",
+    "get_account_details",
+    "close_currency_balance",
+    "freeze_card_temporarily",
+    "unfreeze_card",
+    "set_card_spending_limit",
+    "enable_card_payment_notifications",
+    "dispute_cash_deposit_amount",
+    "check_transfer_reference",
+    "update_transfer_recipient_details",
+    "schedule_recurring_transfer",
+    "cancel_recurring_transfer",
+    "change_transfer_schedule",
+    "export_transactions",
+    "retrieve_card_pin",
+    "reset_app_passcode_known",
+    "report_duplicate_transfer",
+    "stop_direct_debit",
+    "manage_account_access_devices",
+    "request_payment_link",
+)
+
 # Out-of-domain financial & general customer queries used when --holdout-ood-intents=0.
 OOD_QUERIES: Tuple[Tuple[str, str], ...] = (
     ("mortgage", "What is the current 30-year fixed mortgage refinancing rate for a duplex?"),
@@ -183,37 +208,61 @@ OOD_QUERIES: Tuple[Tuple[str, str], ...] = (
     ("general", "How long does it take to train for a half marathon starting from a 5K base?"),
     ("real_estate", "What closing costs are typically paid by the seller versus the buyer?"),
     ("retirement", "What is the annual contribution limit for a Roth IRA if I am over fifty?"),
+    ("merchant_payout", "Our card reader batches cleared on Friday, but the shop's merchant payout is still missing."),
+    ("merchant_payout", "How do I move our web store to next-day settlement for card sales?"),
+    ("merchant_chargeback", "A buyer disputed a sale at our shop. Where do we submit the signed proof of delivery?"),
+    ("merchant_chargeback", "My business was debited for a chargeback as the seller. How long do we have to respond?"),
+    ("credit_card_billing", "I paid the minimum on my credit card. How much interest will accrue on the remaining statement balance?"),
+    ("credit_card_billing", "When does the introductory zero-interest period on my balance transfer end?"),
+    ("cashier_check", "Can a branch issue a cashier's check for my apartment deposit? I need to give it to the landlord."),
+    ("cashier_check", "I bought a bank draft last week and still have it. How do I void it before handing it over?"),
+    ("paper_check", "Can you stop a handwritten cheque I gave my former landlord before it clears?"),
+    ("paper_check", "I'd like a new book of cheques for writing rent payments. Where do I order one?"),
+    ("business_controls", "Can we set a per-employee spending cap across all company cards for our field team?"),
+    ("business_controls", "I need two staff members to approve payroll batches. How do I configure roles on the business account?"),
+    ("joint_account", "How can I add my spouse as a joint owner while keeping both of our personal accounts?"),
+    ("joint_account", "Can one joint account holder remove the other owner's access without closing the account?"),
+    ("estate_account", "Which documents let me act on an account as executor after the account holder dies?"),
+    ("estate_account", "How do I pay an estate's final expenses from the deceased person's account?"),
+    ("cash_services", "Can I bring a jar of loose foreign coins to a branch and swap it for local banknotes?"),
+    ("cash_services", "Can I pre-order small-denomination foreign notes for pickup before a business trip?"),
+    ("account_documents", "Where can I get a stamped bank letter confirming the average balance for my visa application?"),
+    ("account_documents", "The auditor wants a statement signed by the bank. Can you send it directly to them?"),
 )
 
-_SYNTHETIC_TEMPLATES: Tuple[str, ...] = (
-    "Hi, I need help with {phrase} on my account right now.",
-    "Can you explain what is going on with {phrase}? I tried in the app already.",
-    "I am having an issue regarding {phrase} and would like to resolve it today.",
-    "Could someone from support assist me with {phrase}?",
-    "Why am I seeing a problem related to {phrase}?",
-    "Please check my banking profile for {phrase} as soon as possible.",
-    "I noticed something unexpected about {phrase} earlier this morning.",
-    "How do I handle {phrase} using the mobile banking app?",
-    "Is there any update on {phrase}? It has been worrying me.",
-    "I tried to sort out {phrase}, can you guide me through the next steps?",
-    "My app gave me an error while checking {phrase}, what should I do?",
-    "Could you confirm the policy and status for {phrase}?",
-    "I urgently need clarification about {phrase} for my recent activity.",
-    "Whenever I attempt {phrase}, it does not behave as expected.",
+_SYNTHETIC_EXAMPLES_PATH = SCRIPT_DIR / "synthetic_examples.tsv"
+_DEVELOPMENT_COLUMNS = ("development_1", "development_2", "development_3", "development_4")
+_TEST_COLUMNS = ("test_1", "test_2", "test_3")
+_SYNTHETIC_PREFIXES = (
+    "", "Hi, could you help? ", "Support request: ", "Quick question: ",
+    "Following up from yesterday. ", "I checked the help page already. ",
 )
 
-_SYNTHETIC_CONTEXT_SNIPPETS: Tuple[str, ...] = (
-    "in my app",
-    "for my UK account",
-    "after my last purchase",
-    "since yesterday evening",
-    "when travelling abroad",
-    "on my personal card",
-    "earlier this week",
-    "during checkout",
-    "on my statement",
-    "for a GBP transaction",
-)
+
+def _read_synthetic_examples() -> Tuple[Dict[str, Tuple[List[str], List[str]]], str]:
+    source = _SYNTHETIC_EXAMPLES_PATH.read_text(encoding="utf-8")
+    reader = csv.DictReader(source.splitlines(), delimiter="\t", quoting=csv.QUOTE_NONE)
+    if reader.fieldnames != ["intent", *_DEVELOPMENT_COLUMNS, *_TEST_COLUMNS]:
+        raise ValueError("Unexpected synthetic Banking77 example columns")
+
+    examples: Dict[str, Tuple[List[str], List[str]]] = {}
+    seen: set[str] = set()
+    for row in reader:
+        intent = row["intent"]
+        texts = [row[column] for column in (*_DEVELOPMENT_COLUMNS, *_TEST_COLUMNS)]
+        if intent in examples or None in row or any(not text or not text.strip() for text in texts):
+            raise ValueError(f"Invalid synthetic Banking77 entry for {intent!r}")
+        for text in texts:
+            normalized = " ".join(text.casefold().split())
+            if normalized in seen:
+                raise ValueError(f"Duplicate synthetic Banking77 example: {text!r}")
+            seen.add(normalized)
+        boundary = len(_DEVELOPMENT_COLUMNS)
+        examples[intent] = (texts[:boundary], texts[boundary:])
+    if set(examples) != set(EXTENDED_INTENT_LABELS):
+        raise ValueError("Synthetic Banking77 examples must cover all canonical and extension intent labels")
+
+    return examples, hashlib.sha256(source.encode("utf-8")).hexdigest()
 
 
 def _label_to_phrase(label: str) -> str:
@@ -227,10 +276,11 @@ def generate_synthetic_banking77(
     test_per_class: int = 4,
     label_names: Sequence[str] = INTENT_LABELS,
 ) -> Dict[str, Any]:
-    """Generate an offline synthetic Banking77-like dataset across all 77 intents.
+    """Generate offline examples using separate development and test scenarios.
 
-    Deterministic for a given ``seed`` and produces zero-network smoke data with the
-    same dictionary structure returned by ``load_banking77``.
+    Canonical intents use the curated source. Custom labels retain a generic
+    fallback for callers with their own smoke schemas. Extra rows reuse scenarios
+    with deterministic changes in phrasing around the original utterance.
     """
     if train_per_class < 2:
         raise ValueError(f"train_per_class must be >= 2 for stratified train/val split, got {train_per_class}")
@@ -239,31 +289,41 @@ def generate_synthetic_banking77(
 
     rng = np.random.default_rng(int(seed))
     labels_list = list(label_names)
+    examples, source_sha256 = _read_synthetic_examples()
 
-    def _make_split(per_class: int, split_tag: str) -> Dict[str, Any]:
+    def _make_split(per_class: int, test: bool) -> Dict[str, Any]:
         texts: List[str] = []
         labels: List[int] = []
+        scenario_groups: List[int] = []
         for idx, name in enumerate(labels_list):
-            phrase = _label_to_phrase(name)
-            tokens = phrase.split()
+            if name in examples:
+                scenarios = examples[name][int(test)]
+            else:
+                phrase = _label_to_phrase(name)
+                scenarios = (
+                    [f"Could you explain the status of {phrase} on my account?",
+                     f"Which steps should I follow for {phrase} in the app?"]
+                    if test else
+                    [f"I need help with {phrase}.",
+                     f"Can support walk me through {phrase}?"]
+                )
+            scenario_order = rng.permutation(len(scenarios)).tolist()
             for j in range(per_class):
-                tpl = _SYNTHETIC_TEMPLATES[int(rng.integers(0, len(_SYNTHETIC_TEMPLATES)))]
-                ctx = _SYNTHETIC_CONTEXT_SNIPPETS[int(rng.integers(0, len(_SYNTHETIC_CONTEXT_SNIPPETS)))]
-                # Slight deterministic variation so train and test strings differ
-                if j % 3 == 0:
-                    text = tpl.format(phrase=phrase)
-                elif j % 3 == 1:
-                    text = f"{tpl.format(phrase=phrase)} Specifically {ctx} ({split_tag} ref {idx}-{j})."
-                else:
-                    emph = " ".join(tokens[: max(1, len(tokens) - 1)])
-                    text = f"Question about {phrase}: I keep running into {emph} issues {ctx}."
+                cycle, offset = divmod(j, len(scenarios))
+                scenario = scenario_order[offset]
+                repeat, prefix = divmod(cycle, len(_SYNTHETIC_PREFIXES))
+                text = _SYNTHETIC_PREFIXES[prefix] + scenarios[scenario]
+                if repeat:
+                    text += f" Follow-up #{repeat}."
                 texts.append(text)
                 labels.append(idx)
+                scenario_groups.append(scenario)
         order = rng.permutation(len(texts))
         ordered_texts = [texts[int(i)] for i in order]
         ordered_labels = np.asarray([labels[int(i)] for i in order], dtype=np.int64)
         return {
             "texts": ordered_texts,
+            "scenario_groups": [scenario_groups[int(i)] for i in order],
             "labels": ordered_labels,
             "label_names": labels_list,
             "file": None,
@@ -274,12 +334,16 @@ def generate_synthetic_banking77(
 
     return {
         "loader": "synthetic-offline",
-        "hf_dataset": "synthetic/banking77",
+        "hf_dataset": (
+            "synthetic/banking77-extended" if labels_list == list(EXTENDED_INTENT_LABELS)
+            else "synthetic/banking77"
+        ),
+        "synthetic_examples_sha256": source_sha256,
         "hf_revision": None,
         "label_names": labels_list,
         "splits": {
-            "train": _make_split(train_per_class, "tr"),
-            "test": _make_split(test_per_class, "te"),
+            "train": _make_split(train_per_class, test=False),
+            "test": _make_split(test_per_class, test=True),
         },
     }
 
@@ -289,8 +353,10 @@ def stratified_train_val_split(
     labels: np.ndarray,
     val_fraction: float = 0.10,
     seed: int = 0,
+    *,
+    scenario_groups: Optional[Sequence[int]] = None,
 ) -> Tuple[List[str], np.ndarray, List[str], np.ndarray]:
-    """Deterministically split examples into stratified train and validation slices."""
+    """Split by label, keeping variants of each scenario in the same split when supplied."""
     if not 0.0 < val_fraction < 1.0:
         raise ValueError(f"val_fraction must be in (0, 1), got {val_fraction}")
     rng = np.random.default_rng(int(seed))
@@ -302,15 +368,18 @@ def stratified_train_val_split(
     val_idx: List[int] = []
     for label in sorted(by_label):
         idxs = np.asarray(by_label[label], dtype=np.int64)
-        perm = rng.permutation(idxs)
-        n = len(perm)
-        if n <= 1:
-            train_idx.extend(perm.tolist())
-            continue
-        n_val = max(1, int(round(n * val_fraction)))
-        n_val = min(n_val, n - 1)  # always leave at least 1 example in train
-        val_idx.extend(perm[:n_val].tolist())
-        train_idx.extend(perm[n_val:].tolist())
+        if scenario_groups is None:
+            units = [[int(idx)] for idx in idxs]
+        else:
+            grouped: Dict[int, List[int]] = defaultdict(list)
+            for idx in idxs.tolist():
+                grouped[scenario_groups[idx]].append(idx)
+            units = list(grouped.values())
+
+        perm = rng.permutation(len(units))
+        n_val = min(max(1, int(round(len(units) * val_fraction))), len(units) - 1)
+        for rank, unit_idx in enumerate(perm.tolist()):
+            (val_idx if rank < n_val else train_idx).extend(units[unit_idx])
 
     train_perm = rng.permutation(np.asarray(train_idx, dtype=np.int64))
     val_perm = rng.permutation(np.asarray(val_idx, dtype=np.int64))
@@ -481,7 +550,7 @@ def _write_jsonl_with_sha256(records: Sequence[Dict[str, Any]], path: Path) -> T
 
 
 def build_corpus(
-    out_dir: Path | str = DEFAULT_OUT_DIR,
+    out_dir: Path | str | None = None,
     mode: str = "mixed",
     num_options: int = 16,
     val_fraction: float = 0.10,
@@ -495,6 +564,7 @@ def build_corpus(
     synthetic_train_per_class: int = 10,
     synthetic_test_per_class: int = 4,
     prefer_datasets_library: bool = True,
+    extended_intents: bool = False,
 ) -> Dict[str, Any]:
     """Build Banking77 RHEN decision JSONL splits and ``corpus_manifest.json``."""
     if mode not in MODES:
@@ -504,7 +574,11 @@ def build_corpus(
     if not 0.0 <= mixed_full_ratio <= 1.0:
         raise ValueError(f"mixed_full_ratio must be in [0, 1], got {mixed_full_ratio}")
 
-    out_path = Path(out_dir)
+    if extended_intents and not synthetic:
+        raise ValueError("extended_intents requires synthetic=True")
+
+    default_out = _EXTENDED_OUT_DIR if extended_intents else DEFAULT_OUT_DIR
+    out_path = Path(out_dir) if out_dir is not None else default_out
     out_path.mkdir(parents=True, exist_ok=True)
 
     if synthetic:
@@ -512,6 +586,7 @@ def build_corpus(
             seed=seed,
             train_per_class=synthetic_train_per_class,
             test_per_class=synthetic_test_per_class,
+            label_names=EXTENDED_INTENT_LABELS if extended_intents else INTENT_LABELS,
         )
     else:
         data = load_banking77(Path(cache_dir), prefer_datasets_library=prefer_datasets_library)
@@ -547,8 +622,17 @@ def build_corpus(
     id_train_mask = np.asarray([int(y) not in ood_intent_set for y in raw_train_labels], dtype=bool)
     id_train_texts = [t for t, keep in zip(raw_train_texts, id_train_mask) if keep]
     id_train_labels = raw_train_labels[id_train_mask]
+    raw_scenario_groups = data["splits"]["train"].get("scenario_groups")
+    scenario_groups = (
+        [group for group, keep in zip(raw_scenario_groups, id_train_mask) if keep]
+        if raw_scenario_groups is not None else None
+    )
     train_texts, train_labels, val_texts, val_labels = stratified_train_val_split(
-        id_train_texts, id_train_labels, val_fraction=val_fraction, seed=seed + 11
+        id_train_texts,
+        id_train_labels,
+        val_fraction=val_fraction,
+        seed=seed + 11,
+        scenario_groups=scenario_groups,
     )
 
     # Filter official test split into ID test and (if holdout > 0) unseen-intent OOD test
@@ -559,7 +643,7 @@ def build_corpus(
     ood_test_texts = [t for t, keep in zip(raw_test_texts, id_test_mask) if not keep]
     ood_test_labels = raw_test_labels[~id_test_mask]
 
-    # Fit hard-negative miner strictly on training split (zero leakage from val/test)
+    # Fit on training utterances and canonical label phrases only.
     miner: Optional[HardNegativeMiner] = None
     if mode in ("hard_negatives", "mixed"):
         miner = HardNegativeMiner(train_texts, train_labels, label_names)
@@ -692,7 +776,7 @@ def build_corpus(
         ood_records = _build_eval_records(ood_test_texts, ood_test_labels, split_name="test_ood", is_ood_split=True)
         ood_strategy = "held_out_intents"
     else:
-        # All 77 intents are in train/val; emit off-domain general/financial OOD queries
+        # All intents are in train/val; emit off-domain general/financial OOD queries
         ood_records = []
         eval_opts = list(label_names)
         for q_idx, (domain, query_text) in enumerate(OOD_QUERIES):
@@ -710,6 +794,7 @@ def build_corpus(
                                 "is_ood": True,
                                 "ood_type": "out_of_domain_query",
                                 "ood_domain": domain,
+                                "label_is_placeholder": True,
                             },
                         }
                     ],
@@ -759,6 +844,10 @@ def build_corpus(
         "dataset": data["hf_dataset"],
         "hf_revision": data.get("hf_revision"),
         "loader": data["loader"],
+        "source_splits": {
+            name: {"rows": len(data["splits"][name]["labels"]), "sha256": data["splits"][name].get("sha256")}
+            for name in ("train", "test")
+        },
         "synthetic": bool(synthetic),
         "mode": mode,
         "seed": int(seed),
@@ -781,6 +870,15 @@ def build_corpus(
         },
     }
 
+    if synthetic:
+        manifest["synthetic_source"] = {
+            "file": _SYNTHETIC_EXAMPLES_PATH.relative_to(REPO_ROOT).as_posix(),
+            "sha256_lf": data["synthetic_examples_sha256"],
+            "development_per_intent": int(synthetic_train_per_class),
+            "test_per_intent": int(synthetic_test_per_class),
+            "grouped_validation": True,
+        }
+
     manifest_path = out_path / "corpus_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return manifest
@@ -794,8 +892,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--out-dir",
         type=Path,
-        default=DEFAULT_OUT_DIR,
-        help=f"Output directory for JSONL splits and corpus_manifest.json (default: {DEFAULT_OUT_DIR}).",
+        help=(
+            f"Output directory for JSONL splits and corpus_manifest.json "
+            f"(default: {DEFAULT_OUT_DIR}, or {_EXTENDED_OUT_DIR} with --extended-intents)."
+        ),
     )
     parser.add_argument(
         "--cache-dir",
@@ -826,7 +926,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=7,
         help="Number of Banking77 intents held out from train/val into test_ood.jsonl. "
-        "Pass 0 to keep all 77 intents in train/val and generate off-domain OOD queries (default: 7).",
+        "Pass 0 to keep all intents in train/val and generate off-domain OOD queries (default: 7).",
     )
     parser.add_argument(
         "--permute-options",
@@ -837,13 +937,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--eval-match-k",
         action="store_true",
-        help="In hard_negatives mode, also pack --num-options K in val/test instead of all 77 intents.",
+        help="In hard_negatives mode, also pack --num-options K in val/test instead of the full label inventory.",
     )
     parser.add_argument(
         "--mixed-full-ratio",
         type=float,
         default=0.5,
-        help="Fraction of training choice questions using all 77 options in mixed mode (default: 0.5).",
+        help="Fraction of training choice questions using the full option list in mixed mode (default: 0.5).",
     )
     parser.add_argument(
         "--seed",
@@ -855,6 +955,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--synthetic",
         action="store_true",
         help="Generate an offline synthetic 77-intent smoke corpus without internet access.",
+    )
+    parser.add_argument(
+        "--extended-intents",
+        action="store_true",
+        help="Add 20 synthetic banking-service intents to Banking77. Requires --synthetic.",
     )
     parser.add_argument(
         "--synthetic-train-per-class",
@@ -879,8 +984,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.extended_intents and not args.synthetic:
+        parser.error("--extended-intents requires --synthetic")
+    out_dir = args.out_dir or (_EXTENDED_OUT_DIR if args.extended_intents else DEFAULT_OUT_DIR)
     manifest = build_corpus(
-        out_dir=args.out_dir,
+        out_dir=out_dir,
         mode=args.mode,
         num_options=args.num_options,
         val_fraction=args.val_fraction,
@@ -894,16 +1002,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         synthetic_train_per_class=args.synthetic_train_per_class,
         synthetic_test_per_class=args.synthetic_test_per_class,
         prefer_datasets_library=not args.prefer_rows_api,
+        extended_intents=args.extended_intents,
     )
     splits = manifest["splits"]
-    print(f"Built Banking77 RHEN corpus ({manifest['mode']}) in {args.out_dir}:")
+    print(f"Built Banking77 RHEN corpus ({manifest['mode']}) in {out_dir}:")
     for name in ("train", "val", "test", "test_ood"):
         sp = splits[name]
         print(
             f"  {sp['file']:<14} examples={sp['num_examples']:<6} "
             f"questions={sp['num_questions']:<6} sha256={sp['sha256'][:12]}..."
         )
-    print(f"  manifest       {(Path(args.out_dir) / 'corpus_manifest.json').as_posix()}")
+    print(f"  manifest       {(out_dir / 'corpus_manifest.json').as_posix()}")
     print("\nNext steps (NVIDIA L4 GPU):")
     print(f"  Train : {manifest['commands']['train_l4_gpu']}")
     print(f"  Eval  : {manifest['commands']['eval_l4_gpu']}")
@@ -913,6 +1022,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 __all__ = [
     "DEFAULT_CACHE_DIR",
     "DEFAULT_OUT_DIR",
+    "EXTENDED_INTENT_LABELS",
     "HF_DATASET",
     "INTENT_LABELS",
     "MODES",

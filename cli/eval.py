@@ -153,7 +153,7 @@ def format_summary_card(report: Dict[str, Any]) -> str:
     if cal:
         lines.append(f"Calibration Parameters (fitted on val, n={cal.get('n_calibration', 0)}):")
         lines.append(f"  * Temperature Scaling    : {cal.get('temperature', 1.0):.4f}")
-        lines.append(f"  * Conformal Guarantee    : {1.0 - cal.get('conformal_alpha', 0.1):.1%}")
+        lines.append(f"  * Conformal Target       : {1.0 - cal.get('conformal_alpha', 0.1):.1%}")
         lines.append(f"  * Conformal Threshold    : {cal.get('conformal_qhat', 0.0):.4f}")
         lines.append("-" * 72)
 
@@ -172,11 +172,14 @@ def format_summary_card(report: Dict[str, Any]) -> str:
         raw_m = split_data.get("raw", {}).get("single_label", {})
         cal_m = split_data.get("calibrated", {}).get("single_label", raw_m)
 
-        acc = f"{cal_m.get('accuracy', raw_m.get('accuracy', 0.0)):.2%}"
-        brier = f"{cal_m.get('brier', raw_m.get('brier', 0.0)):.4f}"
-        ece = f"{cal_m.get('ece', raw_m.get('ece', 0.0)):.4f}"
-        nll = f"{cal_m.get('nll', raw_m.get('nll', 0.0)):.4f}"
-        coverage = f"{cal_m.get('conformal_coverage', 0.0):.1%}" if "conformal_coverage" in cal_m else "-"
+        metrics = {**raw_m, **cal_m}
+        acc, brier, ece, nll, coverage = [
+            format(metrics[metric], spec) if metric in metrics else "-"
+            for metric, spec in (
+                ("accuracy", ".2%"), ("brier", ".4f"), ("ece", ".4f"),
+                ("nll", ".4f"), ("conformal_coverage", ".1%"),
+            )
+        ]
 
         lines.append(f"{split_name:<{col_w[0]}} | {acc:<{col_w[1]}} | {brier:<{col_w[2]}} | {ece:<{col_w[3]}} | {nll:<{col_w[4]}} | {coverage:<{col_w[5]}}")
 

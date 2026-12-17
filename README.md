@@ -11,7 +11,7 @@
 
 **RHEN** is a non-autoregressive **JEV-type (Joint Evaluation)** decision engine for Autonomous Agents and Tool Orchestration. It is alpha-quality research code, not validated for production or safety-critical use; see [Known limitations](#known-limitations).
 
-Traditional agentic architectures rely on autoregressive Large Language Models (LLMs) generating token-by-token JSON strings. This approach suffers from quadratic context latency, uncalibrated hallucinated confidence, parser breakage, and vulnerability to prompt injection. **RHEN eliminates token generation for decisions**: it packs the entire environment state alongside multiple typed decision branches into a single sequence, evaluates all decisions simultaneously in a **single forward pass**, and implements statistical and cryptographic safety mechanisms. What is measured and what is not is listed under [Known limitations](#known-limitations).
+RHEN packs a shared state and caller-supplied decision branches into one sequence. The native backbone scores the branches in a packed forward pass without generating answer tokens. Typed outputs carry probabilities or other primitive-specific diagnostics. See the [runtime architecture](docs/architecture.md), [training and evaluation architecture](docs/training-and-evaluation.md), and [Banking77 corpus guide](benchmarks/banking77/corpus.md).
 
 ### 3-Line Quickstart
 
@@ -42,7 +42,7 @@ print(f"Action: {result.choice_label} (Confidence: {result.confidence:.2%}, Abst
   - [Question-Adaptive Temperature Calibration](#question-adaptive-temperature-calibration)
 - [Two Modes of Operation](#two-modes-of-operation)
   - [Mode 1: Standalone with Native Looped Latent Backbone](#mode-1-standalone-with-native-looped-latent-backbone)
-  - [Mode 2: Attached to Any HuggingFace / PyTorch Model](#mode-2-attached-to-any-huggingface--pytorch-model)
+  - [Mode 2: Attached to a HuggingFace / PyTorch Encoder](#mode-2-attached-to-a-huggingface--pytorch-encoder)
 - [Statistical Guarantees & Selective Abstention](#statistical-guarantees--selective-abstention)
   - [Split-Conformal Prediction Coverage (1 - alpha)](#split-conformal-prediction-coverage-1---alpha)
   - [Online Adaptive Conformal Risk Control](#online-adaptive-conformal-risk-control)
@@ -181,7 +181,7 @@ print(f"Extracted Value: '{res.extracted_value}' at span ({res.start_idx}, {res.
 ```
 
 ### 7. Cascade (Multi-Stage Workflows)
-Executes complex conditional decision pipelines in structured sequences.
+Evaluates a sequence of stages against the supplied state and returns their decisions and aggregate verdict.
 
 ```python
 workflow = [
@@ -196,126 +196,19 @@ print(f"Workflow Decisions: {res.decisions}, Confidence: {res.confidence:.4f}")
 
 ## Architecture Overview
 
-```
-                                    +-----------------------------------+
-                                    |     Environment State S           |
-                                    |   (JSON / Logs / Telemetry)       |
-                                    +-----------------+-----------------+
-                                                      |
-                   +----------------------------------+----------------------------------+
-                   |                                                                     |
-                   v                                                                     v
-       +-----------------------+                                             +-----------------------+
-       |   Branch 1: Q1 + Opts |                                             |   Branch 2: Q2 + Opts |
-       +-----------+-----------+                                             +-----------+-----------+
-                   |                                                                     |
-                   +----------------------------------+----------------------------------+
-                                                      |
-                                                      v
-                                    +-----------------------------------+
-                                    | 2D Block-Causal Sequence Packing  |
-                                    | [State || Branch 1 || Branch 2]   |
-                                    +-----------------+-----------------+
-                                                      |
-                                                      v
-                                    +-----------------------------------+
-                                    |   Transformer Encoder Backbone    |
-                                    |  (Looped Latent Core or HF Model) |
-                                    +-----------------+-----------------+
-                                                      |
-                                                      v
-                                    +-----------------------------------+
-                                    | Multi-Head Bilinear Pointer Head  |
-                                    |  - Head 0: Semantic Match         |
-                                    |  - Head 1: Policy Constraints     |
-                                    |  - Head 2: Severity Ordering      |
-                                    |  - Head 3: Entity Classification  |
-                                    +-----------------+-----------------+
-                                                      |
-                             +------------------------+------------------------+
-                             |                                                 |
-                             v                                                 v
-              +------------------------------+                  +------------------------------+
-              | Dynamic Temperature Tau(q)   |                  | Geometric Abstention Gate    |
-              | Calibrated Decision Output   |                  | Free Energy & Convex Hull    |
-              +------------------------------+                  +------------------------------+
-```
+The [runtime architecture guide](docs/architecture.md) traces the SDK, native backbone, external encoder adapter, and policy boundary. The [training and evaluation guide](docs/training-and-evaluation.md) follows the corresponding JSONL records, losses, checkpoint, and calibration report.
 
 ### 2D Block-Causal Sequence Packing
-RHEN packs state and branches into a single token stream using delimiter control tokens:
-- `<|state|>` ... `<|state_diff|>`: Delimits raw environment context. Delimiter spoofing in untrusted data is automatically neutralized (`<|` -> `<¦`).
-- `<|q|>` ... `<|decide|>`: Delimits decision questions. The representation at `<|decide|>` forms the query vector $h_q$.
-- `<|opt|>` ... `<|/opt|>`: Delimits candidate options. Representations at `<|/opt|>` form candidate representations $h_o$.
 
-```mermaid
-flowchart TD
-    subgraph AttentionMask["2D Block-Causal Attention Flow"]
-        direction TB
-        State["State Context Block<br/><code>&lt;|state|&gt; ... &lt;|/state|&gt;</code><br/>(Full Bidirectional Self-Attention)"]
-        
-        Branch1["Branch 1: Triage Noul<br/><code>&lt;|q|&gt; ... &lt;|decide|&gt;</code>"]
-        Branch2["Branch 2: Action Choice<br/><code>&lt;|q|&gt; ... &lt;|opt|&gt; ... &lt;|/opt|&gt;</code>"]
-        Branch3["Branch 3: Rate Range<br/><code>&lt;|q|&gt; ... &lt;|decide|&gt;</code>"]
-        
-        Branch1 -->|Attends Bidirectionally| State
-        Branch2 -->|Attends Bidirectionally| State
-        Branch3 -->|Attends Bidirectionally| State
-        
-        Branch1 -.-x|Isolated from| Branch2
-        Branch2 -.-x|Isolated from| Branch3
-        Branch1 -.-x|Isolated from| Branch3
-    end
-```
-
-The **2D Block-Causal Attention Mask** guarantees:
-1. Decision branches attend bidirectionally to the shared environment state.
-2. Individual branches are isolated from one another (no cross-branch pollution or ordering bias).
-3. The state cannot attend to speculative future options.
+`RhenPacker` lays out the state once followed by one token block per question. A native flat pack lets each state token see all state tokens and each branch token see the state plus its own causal prefix. The state cannot attend to the branches, and sibling branches have no direct attention links. The optional `isolate_branch_options` setting also masks attention between distinct option spans and resets rotary positions at each span. The decision token can still attend to the entire current branch. The dense mask grows with the square of the total sequence length.
 
 ### Multi-Head Factorized Bilinear Pointer Head
-Rather than projecting to a static vocabulary, RHEN uses low-rank factorized bilinear matching across $H=4$ specialized heads:
 
-```mermaid
-flowchart LR
-    subgraph Backbone["Transformer Hidden State"]
-        Hq["Query Hidden Rep h_q<br/>(at &lt;|decide|&gt;)"]
-        Ho["Candidate Option Reps h_o<br/>(at &lt;|/opt|&gt;)"]
-    end
-
-    subgraph PointerHeads["Multi-Head Factorized Bilinear Heads"]
-        Head0["Head 0: Semantic Match<br/>(RMSNorm(h_q W_q) • RMSNorm(h_o W_o))"]
-        Head1["Head 1: Policy Constraints"]
-        Head2["Head 2: Severity Ordering"]
-        Head3["Head 3: Entity Classification"]
-    end
-
-    subgraph Aggregation["Calibration & Gating"]
-        WeightedSum["Weighted Bilinear Fusion<br/>w_h = Softmax(head_logits)"]
-        TempScale["Entropy Temperature tau(q)<br/>Softmax(S / tau(q))"]
-        Conformal["Split-Conformal Set C(S)<br/>Target coverage 1 - alpha (not yet measured)"]
-        AbstentionGate["Geometric Abstention Gate<br/>Free Energy + Convex Hull"]
-    end
-
-    Hq --> Head0 & Head1 & Head2 & Head3
-    Ho --> Head0 & Head1 & Head2 & Head3
-
-    Head0 & Head1 & Head2 & Head3 --> WeightedSum
-    WeightedSum --> TempScale
-    TempScale --> Conformal
-    TempScale --> AbstentionGate
-```
-
-$$\mathcal{S}_h(q, o_i) = \frac{\left(\text{RMSNorm}(h_q W_{Q,h})\right) \left(\text{RMSNorm}(h_o W_{O,h})\right)^T}{\sqrt{d_{\text{rank}}}}$$
-
-Aggregated alignment score:
-$$\mathcal{S}(q, o_i) = \sum_{h=1}^H w_h \cdot \mathcal{S}_h(q, o_i), \quad w = \text{Softmax}(\text{head\_logits})$$
+For a categorical decision, the native head reads the query at `<|decide|>` and builds candidate representations from option spans. Each projection compares the normalized low-rank query and candidate representations, and learned head weights combine the scores. The other primitives have their own readouts, such as independent option probabilities for `MultiChoice` and start/end token scores for `Extract`.
 
 ### Question-Adaptive Temperature Calibration
-Overconfidence is actively tempered at the question level. RHEN computes an adaptive temperature $\tau(q)$ based on the semantic entropy of the query vector:
 
-$$\tau(q) = \tau_0 \cdot \exp\left(\beta \cdot \text{Entropy}(h_q)\right)$$
-
-$$P(o_i \mid q, S) = \frac{\exp\left(\mathcal{S}(q, o_i) / \tau(q)\right)}{\sum_j \exp\left(\mathcal{S}(q, o_j) / \tau(q)\right)}$$
+The head can scale scores using a question-dependent temperature before producing probabilities. The research evaluator also supports post-hoc temperature scaling and conformal prediction thresholds fitted on validation data. The [evaluation guide](docs/training-and-evaluation.md#evaluation-path) describes the assumptions behind the metrics.
 
 ---
 
@@ -337,8 +230,8 @@ engine = RhenEngine(config=config)
 result = engine.choice("CPU at 98%", "Remediation", ["Scale", "Reboot", "Wait"])
 ```
 
-### Mode 2: Attached to Any HuggingFace / PyTorch Model
-You do **not** need to retrain a base model to use RHEN. The `HuggingFaceEncoderAdapter` allows you to mount RHEN's non-autoregressive decision layer directly onto **BERT, RoBERTa, DeBERTa, LLaMA, Mistral, Qwen, Gemma, T5**, or any custom PyTorch encoder:
+### Mode 2: Attached to a HuggingFace / PyTorch Encoder
+`HuggingFaceEncoderAdapter` connects a compatible encoder to RHEN's pointer head. The encoder must expose hidden states at the expected width. Verify its mask support and use a head trained for the task when measuring decision quality.
 
 ```python
 from transformers import AutoModel, AutoTokenizer
@@ -539,14 +432,14 @@ print(ledger.calibration_report())
 | **`FeedbackLedger`** | Records decisions and outcomes. Reports pinball loss, interval coverage and Brier score against realized values. Round-trips through JSONL. |
 | **Error metrics** | `pinball_loss`, `interval_coverage`, `mase` and `brier_score`. |
 
-**Policy rules**, applied in order: no admissible option gives `BLOCKED`. Constraint predicates block options. Options are then ranked by `P(option) × utility(option, features)`. Utilities must be non-negative gains; a negative utility raises `ValueError`. This is a heuristic over the engine's option probabilities, not a full cost model. Confidence below `min_confidence`, forecast uncertainty above `max_forecast_uncertainty`, or the engine's own abstention gives `ABSTAIN`. A risk tier in `approval_required_tiers` gives `NEEDS_APPROVAL`. Otherwise the result is `EXECUTE`. The risk tier comes from `tier_fn` if you supply one. Otherwise it is gated on the breach upper bound, the union bound `min(1, Σ_t P(demand_t > threshold))`, against `tier_cutoffs` (0.2, 0.5, 0.8 by default). Gating on the upper bound means the tier is never understated.
+**Policy rules**, applied in order: no admissible option gives `BLOCKED`. Constraint predicates block options. Options are then ranked by `P(option) × utility(option, features)`. Utilities must be non-negative gains; a negative utility raises `ValueError`. This is a heuristic over the engine's option probabilities, not a full cost model. The engine confidence and the selected option probability must both meet `min_confidence`. Forecast uncertainty above `max_forecast_uncertainty` or the engine's own abstention also gives `ABSTAIN`. A risk tier in `approval_required_tiers` gives `NEEDS_APPROVAL`. Otherwise the result is `EXECUTE`. The risk tier comes from `tier_fn` if you supply one. Otherwise it is gated on the breach upper bound, the union bound `min(1, Σ_t P(demand_t > threshold))`, against `tier_cutoffs` (0.2, 0.5, 0.8 by default). Gating on the upper bound means the tier is never understated.
 
 **TimesFM 3.0 licence.** The TimesFM 3.0 source code is Apache-2.0, but the 3.0 pretrained weights (`google/timesfm-3.0-pytorch`) are released under `timesfm-non-commercial-license-v1.0`. They are restricted to non-commercial, non-production use. RHEN is MIT-licensed. `TimesFMForecaster` therefore raises `ValueError` unless you pass `license_acknowledged=True`, and you should pass it only if your use is non-commercial and non-production. The example needs both `--timesfm` and `--accept-noncommercial-license`. Nothing in RHEN is licensed to override the weights' terms.
 
 **Limits.**
 - RHEN's decision scorer has no trained weights in this repository. The pipeline conditions the decision on the forecast and gates actions on forecast risk. It does not show that the forecast improves decision accuracy, and no benchmark is claimed.
 - The policy's rules are deterministic and tested. The utility function, constraints and thresholds are yours to set. The default utility is a constant 1.0, which ranks options by engine probability alone.
-- Breach risk is reported as two bounds on P(the series exceeds its threshold at some step within the horizon). The lower bound, `breach_prob_step_max_lower`, is the largest single-step probability. The upper bound, `breach_prob_any_step_upper`, is the union bound, the sum of single-step probabilities capped at 1. The joint distribution across steps is not modelled, so the true probability lies between the two. The risk tier is gated on the upper bound.
+- Breach risk is reported as two bounds on P(the series exceeds its threshold at some step within the horizon). The lower bound, `breach_prob_step_max_lower`, is the largest single-step probability. The upper bound, `breach_prob_any_step_upper`, is the union bound, the sum of single-step probabilities capped at 1. The risk tier uses the upper bound. When available, `breach_prob_copula` estimates joint risk from dependence inferred from the supplied history.
 - The ledger's breach Brier scores are computed once under each bound, because neither bound is a calibrated probability on its own.
 - Quantile tails beyond the 0.1 and 0.9 levels are extrapolated, so exceedance probabilities far outside the band are approximate.
 - The ledger measures forecast calibration against realized values. It does not measure whether decisions were good.

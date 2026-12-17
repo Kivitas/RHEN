@@ -5,6 +5,8 @@ with numpy baselines and an **untrained** RHEN model. It is the first measured a
 this repository for decision quality. It does not train RHEN and does not compare against
 any other system on the same split.
 
+The [decision corpus guide](corpus.md) covers dataset generation, the 97-intent synthetic extension, candidate panels, label boundaries, and OOD evaluation.
+
 ## Reproduce
 
 ```bash

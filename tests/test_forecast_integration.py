@@ -21,6 +21,7 @@ import sys
 import tempfile
 import types
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -337,11 +338,12 @@ class TestDecisionPolicy(unittest.TestCase):
         self.assertIsNone(out.option)
         self.assertTrue(any("never" in r for r in out.reasons))
 
-    def test_blocked_option_is_skipped_for_the_next_admissible_one(self):
+    def test_policy_abstains_if_only_admissible_option_has_low_probability(self):
         policy = DecisionPolicy(utility=lambda o, f: 1.0, constraints=[("not_a", lambda o, f: o != "a")])
         out = policy.evaluate(_choice({"a": 0.8, "b": 0.2}), _features())
-        self.assertIs(out.status, PolicyStatus.EXECUTE)
+        self.assertIs(out.status, PolicyStatus.ABSTAIN)
         self.assertEqual(out.option, "b")
+        self.assertTrue(any("probability 0.200" in reason for reason in out.reasons))
 
     def test_abstain_on_low_confidence(self):
         policy = DecisionPolicy(utility=lambda o, f: 1.0, min_confidence=0.6)
@@ -380,6 +382,7 @@ class TestDecisionPolicy(unittest.TestCase):
         out = policy.evaluate(_choice({"a": 0.6, "b": 0.4}), _features())
         self.assertEqual(out.option, "b")  # 0.4 * 3 = 1.2 beats 0.6 * 1 = 0.6
         self.assertAlmostEqual(out.expected_utility, 1.2)
+        self.assertIs(out.status, PolicyStatus.ABSTAIN)
 
     def test_negative_utility_is_rejected(self):
         # Without the guard, a = 0.9 * -1 = -0.9 and b = 0.1 * -0.5 = -0.05 would pick b.
@@ -394,6 +397,7 @@ class TestDecisionPolicy(unittest.TestCase):
     def test_negative_utility_on_a_blocked_option_is_not_evaluated(self):
         policy = DecisionPolicy(
             utility=lambda o, f: -1.0 if o == "a" else 1.0,
+            min_confidence=0.2,
             constraints=[("not_a", lambda o, f: o != "a")],
         )
         out = policy.evaluate(_choice({"a": 0.8, "b": 0.2}), _features())
@@ -481,6 +485,30 @@ class TestDecideAndApprovalGate(unittest.TestCase):
         self.assertIs(passed_decision, decision)
         with self.assertRaises(DecisionGateError):
             decider.execute(decision, executor)
+
+    def test_execution_uses_the_issued_policy_and_reserves_the_plan_once(self):
+        decider, _ = self._decider(_choice({"restock": 0.8, "hold": 0.2}))
+        decision = self._decide(decider, {"demand": 0.0})
+        foreign, _ = self._decider(_choice({"restock": 0.8, "hold": 0.2}))
+        executor = mock.Mock()
+        with self.assertRaises(DecisionGateError):
+            foreign.execute(decision, executor)
+        with self.assertRaises(DecisionGateError):
+            decider.execute(replace(decision), executor)
+
+        decision.outcome.status = PolicyStatus.EXECUTE
+        decision.outcome.option = "hold"
+        with self.assertRaises(DecisionGateError):
+            decider.execute(decision, executor)
+        executor.assert_not_called()
+
+        decider.approve(decision.decision_id, "ops-lead")
+        decider.execute(decision, executor)
+        executor.assert_called_once_with("restock", decision)
+        decision.executed_at = None
+        with self.assertRaises(DecisionGateError):
+            decider.execute(decision, executor)
+        executor.assert_called_once()
 
     def test_unapproved_needs_approval_decision_is_refused(self):
         decider, _ = self._decider(_choice({"restock": 0.8, "hold": 0.2}))

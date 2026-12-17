@@ -74,12 +74,16 @@ def decision_records(
             for i, q in enumerate(ex.questions):
                 res = results[i]
                 probs = _probs_of(res)
+                label_is_placeholder = (
+                    q.metadata.get("label_is_placeholder")
+                    or q.metadata.get("ood_type") == "out_of_domain_query"
+                )
                 rec: Dict[str, Any] = {
                     "task": ex.task,
                     "split": ex.split,
                     "primitive": q.primitive,
                     "probs": probs,
-                    "label_index": q.class_index(),
+                    "label_index": None if label_is_placeholder else q.class_index(),
                     "free_energy": res.get("free_energy"),
                 }
                 if q.primitive == "score":

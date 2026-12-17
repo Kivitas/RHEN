@@ -188,8 +188,13 @@ def ood_detection(id_records: Sequence[Dict[str, Any]], ood_records: Sequence[Di
     ood_fe = [r["free_energy"] for r in ood_records if r.get("free_energy") is not None]
     if id_fe and ood_fe:
         out["auroc_free_energy"] = auroc(ood_fe, id_fe)  # higher energy = more OOD
-    id_unc = [1.0 - max(r["probs"]) for r in id_records if r.get("label_index") is not None]
-    ood_unc = [1.0 - max(r["probs"]) for r in ood_records if r.get("label_index") is not None]
+    def uncertainty(records: Sequence[Dict[str, Any]]) -> List[float]:
+        return [
+            1.0 - max(r["probs"]) for r in records
+            if r.get("probs") and (r.get("primitive") in SINGLE_LABEL or r.get("label_index") is not None)
+        ]
+
+    id_unc, ood_unc = uncertainty(id_records), uncertainty(ood_records)
     if id_unc and ood_unc:
         out["auroc_max_prob"] = auroc(ood_unc, id_unc)
     return out

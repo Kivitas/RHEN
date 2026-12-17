@@ -190,9 +190,9 @@ class CiWorkflowTests(unittest.TestCase):
     def test_lint_covers_all_tracked_python_files(self):
         self.assertIn("python -m pyflakes $(git ls-files '*.py')", self.text)
 
-    def test_battery_artifact_name_is_unique_per_leg(self):
+    def test_results_artifact_name_is_unique_per_leg(self):
         line = next((ln for ln in self.text.splitlines()
-                     if "name: battery-log-" in ln), "")
+                     if "name: test-results-" in ln), "")
         self.assertIn("matrix.os", line)
         self.assertIn("matrix.python-version", line)
 

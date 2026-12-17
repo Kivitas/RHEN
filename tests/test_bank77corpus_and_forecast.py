@@ -10,11 +10,14 @@ import sys
 from pathlib import Path
 
 import pytest
+import torch
 
 import bank77corpus
 from rhen.decision_pipeline import DecisionPolicy, ForecastAwareDecider
 from rhen.forecasting import Forecast, NaiveQuantileForecaster
+from cli.eval import format_summary_card
 from rhen.research.data import load_decision_jsonl
+from rhen.research.evaluate import decision_report
 from rhen.research.train import TrainConfig
 from rhen.rhen import ANSWER, AbstentionVerdict, ChoiceResult
 
@@ -158,6 +161,35 @@ def test_build_corpus_synthetic_all_modes_and_load_decision_jsonl(tmp_path: Path
         assert noul_labels == {True, False}
 
 
+def test_curated_scenario_families_do_not_cross_splits(tmp_path: Path):
+    kwargs = dict(seed=3, train_per_class=29, test_per_class=23)
+    raw = bank77corpus.generate_synthetic_banking77(**kwargs)
+    same_seed = bank77corpus.generate_synthetic_banking77(**kwargs)
+    another_seed = bank77corpus.generate_synthetic_banking77(**{**kwargs, "seed": 4})
+    development = raw["splits"]["train"]
+    test = raw["splits"]["test"]
+    assert development["texts"] == same_seed["splits"]["train"]["texts"]
+    assert development["texts"] != another_seed["splits"]["train"]["texts"]
+    assert len(set(development["texts"])) == 29 * 77
+    assert len(set(test["texts"])) == 23 * 77
+    assert set(development["texts"]).isdisjoint(test["texts"])
+
+    manifest = bank77corpus.build_corpus(
+        out_dir=tmp_path, mode="full77", seed=3, holdout_ood_intents=0, synthetic=True,
+        synthetic_train_per_class=29, synthetic_test_per_class=23,
+    )
+    source_info = manifest["synthetic_source"]
+    assert source_info["sha256_lf"] == raw["synthetic_examples_sha256"]
+    assert source_info["grouped_validation"] is True
+
+    groups = dict(zip(development["texts"], zip(development["labels"], development["scenario_groups"])))
+    train_groups = {groups[ex.state] for ex in load_decision_jsonl(str(tmp_path / "train.jsonl"))}
+    val_groups = {groups[ex.state] for ex in load_decision_jsonl(str(tmp_path / "val.jsonl"))}
+    assert len(train_groups) == 3 * 77
+    assert len(val_groups) == 77
+    assert train_groups.isdisjoint(val_groups)
+
+
 def test_build_corpus_zero_holdout_generates_off_domain_ood_queries(tmp_path: Path):
     out_dir = tmp_path / "b77_all77"
     manifest = bank77corpus.build_corpus(
@@ -182,6 +214,56 @@ def test_build_corpus_zero_holdout_generates_off_domain_ood_queries(tmp_path: Pa
     assert len(test_ex) == 77 * 2
     assert len(ood_ex) == len(bank77corpus.OOD_QUERIES)
     assert all(ex.questions[0].metadata.get("is_ood") is True for ex in ood_ex)
+
+
+def test_extended_intent_inventory_preserves_canonical_labels(tmp_path: Path):
+    with pytest.raises(ValueError, match="extended_intents requires synthetic=True"):
+        bank77corpus.build_corpus(out_dir=tmp_path, extended_intents=True)
+
+    labels = bank77corpus.EXTENDED_INTENT_LABELS
+    assert labels[:77] == bank77corpus.INTENT_LABELS
+    assert len(set(labels)) == 97
+
+    output = tmp_path / "extended"
+    cmd = [
+        sys.executable, str(REPO_ROOT / "bank77corpus.py"), "--synthetic",
+        "--extended-intents", "--mode", "full77", "--holdout-ood-intents", "0",
+        "--out-dir", str(output), "--synthetic-train-per-class", "2", "--synthetic-test-per-class", "1",
+    ]
+    subprocess.run(cmd, check=True, capture_output=True, text=True)
+    manifest = json.loads((output / "corpus_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["dataset"] == "synthetic/banking77-extended"
+    assert manifest["id_intents"] == list(labels)
+
+    records = load_decision_jsonl(str(output / "test.jsonl"))
+    assert len(records) == 97
+    assert all(ex.questions[0].options == list(labels) for ex in records)
+    assert {ex.questions[0].label for ex in records} == set(range(97))
+
+
+def test_off_domain_placeholder_preserves_detection_and_excludes_classification_metrics(tmp_path: Path):
+    bank77corpus.build_corpus(out_dir=tmp_path, mode="full77", synthetic=True, holdout_ood_intents=0)
+    id_example = load_decision_jsonl(str(tmp_path / "test.jsonl"))[0]
+    current, legacy = load_decision_jsonl(str(tmp_path / "test_ood.jsonl"))[:2]
+    assert current.questions[0].metadata["label_is_placeholder"] is True
+    del legacy.questions[0].metadata["label_is_placeholder"]
+
+    class FixedModel(torch.nn.Module):
+        def forward_rhen(self, packed, num_loops=None):
+            is_ood = packed.branches[0].metadata["is_ood"]
+            probabilities = torch.full((1, 77), 1.0 / 77) if is_ood else torch.tensor([[1.0] + [0.0] * 76])
+            return [{"probs_tensor": probabilities, "free_energy": 2.0 if is_ood else 1.0}]
+
+    report, _ = decision_report(
+        FixedModel(), {"test": [id_example], "test_ood": [current, legacy]}, order_check=False,
+    )
+    assert report["splits"]["test"]["raw"]["single_label"]["n"] == 1
+    assert report["splits"]["test_ood"]["raw"]["n_questions"] == 2
+    assert report["splits"]["test_ood"]["raw"]["single_label"] == {}
+    assert report["ood_detection"] == {"auroc_free_energy": 1.0, "auroc_max_prob": 1.0}
+    ood_line = next(line for line in format_summary_card({"decisions": report}).splitlines()
+                    if line.startswith("test_ood"))
+    assert [value.strip() for value in ood_line.split("|")[1:]] == ["-"] * 5
 
 
 def test_build_corpus_hard_negatives_eval_match_k(tmp_path: Path):
