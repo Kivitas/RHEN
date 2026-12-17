@@ -19,10 +19,12 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
+from rhen.engine import ABSTAIN, ANSWER, NEED_CLARIFICATION, Choice, JointChoice, RhenEngine
+
 from rhen.research import device as devmod
 from rhen.research import distributed as distmod
 from rhen.research.calibration import DecisionCalibration, calibrate_records, fit_decision_calibration
-from rhen.research.data import DecisionExample, TokenWindows, lm_inputs, load_decision_jsonl
+from rhen.research.data import DecisionExample, DecisionQuestion, TokenWindows, lm_inputs, load_decision_jsonl
 from rhen.research.manifest import write_json
 from rhen.research.metrics import ood_detection, summarize
 from rhen_loss import ORDER_FREE_PRIMITIVES, sample_option_permutation
@@ -33,6 +35,12 @@ def _probs_of(result: Dict[str, Any]) -> List[float]:
     if tensor is not None:
         return [float(p) for p in tensor[0].detach().float().cpu().tolist()]
     return [float(p) for p in result.get("probabilities", [])]
+
+
+def _evaluation_label(question: DecisionQuestion) -> Optional[int]:
+    if question.metadata.get("label_is_placeholder") or question.metadata.get("ood_type") == "out_of_domain_query":
+        return None
+    return question.class_index()
 
 
 @torch.no_grad()
@@ -74,16 +82,12 @@ def decision_records(
             for i, q in enumerate(ex.questions):
                 res = results[i]
                 probs = _probs_of(res)
-                label_is_placeholder = (
-                    q.metadata.get("label_is_placeholder")
-                    or q.metadata.get("ood_type") == "out_of_domain_query"
-                )
                 rec: Dict[str, Any] = {
                     "task": ex.task,
                     "split": ex.split,
                     "primitive": q.primitive,
                     "probs": probs,
-                    "label_index": None if label_is_placeholder else q.class_index(),
+                    "label_index": _evaluation_label(q),
                     "free_energy": res.get("free_energy"),
                 }
                 if q.primitive == "score":
@@ -196,6 +200,83 @@ def decision_report(
         report["ood_detection"] = ood_detection(records["test"], records["test_ood"])
     return report, calibration
 
+
+def _selective_summary(records: Sequence[Tuple[str, Optional[bool]]]) -> Dict[str, Any]:
+    labeled = [correct for _, correct in records if correct is not None]
+    answered = [correct for verdict, correct in records if verdict == ANSWER and correct is not None]
+    unlabeled = [verdict for verdict, correct in records if correct is None]
+    dispositions = {name: sum(verdict == name for verdict, _ in records)
+                    for name in (ANSWER, NEED_CLARIFICATION, ABSTAIN)}
+    return {
+        "questions": len(records),
+        "labeled_questions": len(labeled),
+        "dispositions": dispositions,
+        "proposal_accuracy": sum(labeled) / len(labeled) if labeled else None,
+        "labeled_coverage": len(answered) / len(labeled) if labeled else None,
+        "accuracy_when_answered": sum(answered) / len(answered) if answered else None,
+        "unlabeled_questions": len(unlabeled),
+        "unlabeled_answer_rate": unlabeled.count(ANSWER) / len(unlabeled) if unlabeled else None,
+    }
+
+
+@torch.no_grad()
+def joint_choice_report(
+    engine: RhenEngine,
+    splits: Dict[str, Sequence[DecisionExample]],
+    *,
+    order_strategy: str = "reverse",
+    min_panel_margin: float = 0.0,
+    min_panel_probability: float = 0.0,
+    num_loops: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Compare deployed SDK verdicts on the same eligible choice questions."""
+    settings = {
+        "order_strategy": order_strategy,
+        "min_panel_margin": min_panel_margin,
+        "min_panel_probability": min_panel_probability,
+    }
+    report: Dict[str, Any] = {"settings": settings, "splits": {}}
+    for name, examples in splits.items():
+        plain_records: List[Tuple[str, Optional[bool]]] = []
+        joint_records: List[Tuple[str, Optional[bool]]] = []
+        skipped = 0
+        for example in examples:
+            eligible = []
+            for question in example.questions:
+                if question.primitive != "choice":
+                    continue
+                if len(set(question.options)) != len(question.options) or len(question.options) < 2 or any(
+                    not option.strip() for option in question.options
+                ):
+                    skipped += 1
+                    continue
+                eligible.append(question)
+            if not eligible:
+                continue
+
+            plain = engine.evaluate(
+                example.state, [Choice(q.question, q.options) for q in eligible], num_loops=num_loops,
+            )
+            joint = engine.evaluate(
+                example.state, [JointChoice(q.question, q.options, **settings) for q in eligible], num_loops=num_loops,
+            )
+            if len(plain) != len(eligible) or len(joint) != len(eligible):
+                raise RuntimeError("Choice comparison returned an unexpected number of decisions")
+            for question, single, consensus in zip(eligible, plain, joint):
+                label = _evaluation_label(question)
+                plain_records.append((
+                    single.abstention_verdict.decision, None if label is None else single.choice_index == label,
+                ))
+                joint_records.append((
+                    consensus.abstention_verdict.decision, None if label is None else consensus.choice_index == label,
+                ))
+
+        report["splits"][name] = {
+            "ineligible_choice_questions": skipped,
+            "choice": _selective_summary(plain_records),
+            "joint_choice": _selective_summary(joint_records),
+        }
+    return report
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="Evaluate an EOS checkpoint.")

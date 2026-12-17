@@ -26,6 +26,27 @@ Two dataset modes can exercise different parts of the same architecture. A singl
 
 The evaluation report's `decision_calibration.json` can be inspected alongside run artifacts. The SDK uses its own configured scoring and abstention path. A trained checkpoint, calibration file, and deployed policy therefore need explicit versioning when comparing offline results with application behavior.
 
+## Compare Choice and JointChoice
+
+Use the same trained checkpoint and labeled decision rows for both policies.
+
+```bash
+rhen-eval --checkpoint runs/example/checkpoints/step_00000100 \
+  --decision-dir data/shortlist --joint-choice balanced \
+  --joint-min-panel-margin 0.10 --out runs/example/joint-comparison.json
+```
+
+The additional report compares the ordinary SDK `Choice` verdict with the packed `JointChoice` verdict on the same categorical questions. The comparison uses raw SDK outputs and the supplied decision thresholds. It leaves the separately reported post-hoc calibration metrics in place. The comparison evaluates option ordering and consensus. Questions do not get source requirements from the labeled corpus.
+
+| Metric | Denominator |
+| --- | --- |
+| Proposal accuracy | All labeled questions, including proposals the SDK withheld |
+| Labeled coverage | All labeled questions. An `Answer` contributes to coverage. |
+| Accuracy when answered | Labeled questions with an `Answer` verdict |
+| Unlabeled answer rate | Questions with placeholder labels, such as off-domain examples |
+
+The report also counts each verdict and the categorical questions excluded for unusable candidate lists. Empty denominators produce null metrics in JSON. Compare accuracy when answered together with coverage. A stricter policy may answer fewer questions even when its remaining answers are more accurate. Start with `--joint-choice reverse` on wide candidate lists such as the full Banking77 inventory, and use `balanced` on shorter lists.
+
 ## Failure modes worth checking
 
 | Symptom | Inspect |

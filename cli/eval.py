@@ -16,10 +16,11 @@ import os
 import sys
 from typing import Any, Dict, Optional, Sequence
 
+from rhen import RhenEngine
 from rhen.research import device as devmod
 from rhen.research.checkpointing import load_model_from_checkpoint
 from rhen.research.data import DecisionExample, load_decision_jsonl
-from rhen.research.evaluate import decision_report
+from rhen.research.evaluate import decision_report, joint_choice_report
 from rhen.research.manifest import write_json
 from rhen.research.presets import preset_config
 try:
@@ -105,6 +106,19 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="Random seed for permutation evaluation (default: 0).",
+    )
+
+    parser.add_argument(
+        "--joint-choice", choices=["reverse", "balanced"],
+        help="Compare SDK Choice and JointChoice coverage and accuracy on categorical questions.",
+    )
+    parser.add_argument(
+        "--joint-min-panel-margin", type=float, default=0.0,
+        help="Require this winner-to-runner-up margin in every JointChoice panel.",
+    )
+    parser.add_argument(
+        "--joint-min-panel-probability", type=float, default=0.0,
+        help="Require this winner probability in every JointChoice panel.",
     )
 
     # Hardware & System
@@ -202,6 +216,19 @@ def format_summary_card(report: Dict[str, Any]) -> str:
         lines.append(f"  * Argmax Flip Rate       : {tv_info.get('argmax_flip_rate', 0.0):.2%}")
         lines.append("-" * 72)
 
+    comparison = report.get("joint_choice")
+    if comparison:
+        lines.append("SDK Choice comparison (labeled coverage / accuracy when answered)")
+        for split_name, split in comparison["splits"].items():
+            for method in ("choice", "joint_choice"):
+                metrics = split[method]
+                values = [
+                    f"{metrics[key]:.1%}" if metrics[key] is not None else "-"
+                    for key in ("labeled_coverage", "accuracy_when_answered")
+                ]
+                lines.append(f"  {split_name:<12} {method:<13} {' / '.join(values)}")
+        lines.append("-" * 72)
+
     lines.append("=" * 72)
     return "\n".join(lines)
 
@@ -261,6 +288,15 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
         order_check=not args.no_order_check,
         seed=args.seed,
     )
+
+    if args.joint_choice:
+        engine = RhenEngine(model=model, tokenizer=tokenizer, device=device)
+        report["joint_choice"] = joint_choice_report(
+            engine, splits, order_strategy=args.joint_choice,
+            min_panel_margin=args.joint_min_panel_margin,
+            min_panel_probability=args.joint_min_panel_probability,
+            num_loops=args.num_loops,
+        )
 
     if calibration is not None and args.checkpoint:
         cal_path = os.path.join(args.checkpoint, "decision_calibration.json")

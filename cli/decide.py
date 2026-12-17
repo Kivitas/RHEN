@@ -89,7 +89,9 @@ def _dict_to_primitive(item: Dict[str, Any]) -> Any:
         return JointChoice(
             question, item.get("options", []), requirements=item.get("requirements", {}),
             min_margin=item.get("min_margin", 0.10), max_order_tv=item.get("max_order_tv", 0.20),
-            min_support=item.get("min_support", 0.65),
+            min_support=item.get("min_support", 0.65), order_strategy=item.get("order_strategy", "reverse"),
+            min_panel_margin=item.get("min_panel_margin", 0.0),
+            min_panel_probability=item.get("min_panel_probability", 0.0),
         )
     elif kind == "score":
         levels = item.get("levels", [])

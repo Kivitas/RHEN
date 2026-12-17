@@ -82,9 +82,11 @@ The adapter attempts a packed 4D mask first. An encoder that rejects it may rece
 
 ## Joint choice with source checks
 
-[`JointChoice`](../rhen/joint_choice.py) evaluates a categorical question in the supplied candidate order and in reverse. Both panels and any required source checks are packed into one model call over shared state. The engine aligns the panels by option label, averages the distributions, and reports the selected candidate, top-two margin, total variation between the panels, and decision perplexity. Decision perplexity is `exp(entropy)` of the averaged distribution. It ranges from 1 for a concentrated distribution to K for a uniform distribution across K options.
+[`JointChoice`](../rhen/joint_choice.py) evaluates a categorical question across candidate orderings. The default uses the supplied order and its reverse. With `order_strategy="balanced"`, the engine sorts option labels and evaluates their cyclic rotations. Every candidate then appears once in every position, and permuting the input list leaves the set of panels identical. This can expose position bias that reversal misses, such as an option that stays in the middle of a three-option list.
 
-A unique, consistent winner must clear the configured margin and order-variation thresholds. A model abstention takes precedence. If you provide source requirements, the leading candidate must have its own requirements and each must clear the support threshold. A missing or inconclusive source requests clarification. A source that the model rates clearly unsupported makes the system abstain. The result always retains the proposed candidate and its diagnostics, so callers should use `should_answer` before acting on it.
+The panels and any required source checks are packed into one model call over shared state. The engine aligns panels by option label and averages their distributions. It reports the proposed candidate, top-two margin, largest pairwise total variation across panels, lowest panel probability for the proposed candidate, weakest panel margin, and decision perplexity. Decision perplexity is `exp(entropy)` of the averaged distribution. It ranges from 1 for a concentrated distribution to K for a uniform distribution across K options.
+
+A unique, consistent winner must clear the configured margin and order-variation thresholds. Set `min_panel_margin` or `min_panel_probability` when every panel must give the candidate a minimum level of support. A model abstention takes precedence. If you provide source requirements, the leading candidate must have its own requirements and each must clear the support threshold. A missing or inconclusive source requests clarification. A source that the model rates clearly unsupported makes the system abstain. The result always retains the proposed candidate and its diagnostics, so callers should use `should_answer` before acting on it.
 
 ```python
 from rhen import JointChoice, RhenEngine
@@ -100,7 +102,9 @@ state = {
 }
 question = JointChoice(
     "What is the next step for the order?",
-    ["Ship today", "Hold for dispatch"],
+    ["Ship today", "Hold for dispatch", "Ask for an inventory recount"],
+    order_strategy="balanced",
+    min_panel_margin=0.10,
     requirements={
         "Ship today": {
             "inventory-count": "At least one unit is available.",
@@ -118,9 +122,9 @@ else:
     print(result.abstention_verdict.decision, result.abstention_verdict.reasons)
 ```
 
-With `rhen-decide`, supply the same structured state and use `"type": "joint_choice"` in the JSON question definition. The optional fields are `requirements`, `min_margin` (0.10), `max_order_tv` (0.20), and `min_support` (0.65). The CLI includes both aligned probability panels and the per-source support checks in its JSON output. `decide` and `RhenEngine.evaluate` also accept `JointChoice` alongside ordinary questions over unpacked state.
+With `rhen-decide`, supply the same structured state and use `"type": "joint_choice"` in the JSON question definition. The optional fields are `requirements`, `min_margin` (0.10), `max_order_tv` (0.20), `min_support` (0.65), `order_strategy` (reverse), `min_panel_margin` (0.0), and `min_panel_probability` (0.0). The CLI includes the candidate order, aligned probabilities, and per-source support checks in its JSON output. `decide` and `RhenEngine.evaluate` also accept `JointChoice` alongside ordinary questions over unpacked state.
 
-The probabilities and source support estimates come from the same model. Source IDs refer to text provided in `state["sources"]`. The order, margin, and source thresholds are heuristics. Measure risk and coverage on labeled examples before relying on them for a given dataset. Extra branches also increase packed sequence length and dense attention cost.
+The probabilities and source support estimates come from the same model. Source IDs refer to text provided in `state["sources"]`. The order, margin, and source thresholds are heuristics. Measure risk and coverage on labeled examples before relying on them for a given dataset. Extra branches increase packed sequence length and dense attention cost. Balanced evaluation creates K panels for K candidates and is best suited to shortlists. Cyclic rotations cover each position and leave many possible neighbor arrangements untested. Use the [evaluation comparison](training-and-evaluation.md#compare-choice-and-jointchoice) to measure the coverage trade-off.
 
 ## Forecast policy and execution state
 

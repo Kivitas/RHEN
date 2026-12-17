@@ -293,6 +293,9 @@ class JointChoice:
     min_margin: float = 0.10
     max_order_tv: float = 0.20
     min_support: float = 0.65
+    order_strategy: str = "reverse"
+    min_panel_margin: float = 0.0
+    min_panel_probability: float = 0.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.question, str) or not self.question.strip():
@@ -311,7 +314,12 @@ class JointChoice:
                 for check in checks.items() for value in check
             ):
                 raise ValueError("JointChoice checks must map non-empty source IDs to propositions")
-        for name, minimum in (("min_margin", 0.0), ("max_order_tv", 0.0), ("min_support", 0.5)):
+        if self.order_strategy not in ("reverse", "balanced"):
+            raise ValueError("order_strategy must be 'reverse' or 'balanced'")
+        for name, minimum in (
+            ("min_margin", 0.0), ("max_order_tv", 0.0), ("min_support", 0.5),
+            ("min_panel_margin", 0.0), ("min_panel_probability", 0.0),
+        ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (float, int)) or not minimum <= value <= 1.0:
                 raise ValueError(f"{name} must be in [{minimum}, 1]")
@@ -334,6 +342,9 @@ class JointChoiceResult(ResultBase):
     order_probabilities: List[Dict[str, float]]
     source_checks: Dict[str, List[Dict[str, Any]]]
     abstention_verdict: "AbstentionVerdict"
+    worst_panel_margin: Optional[float] = None
+    worst_panel_probability: Optional[float] = None
+    option_orders: List[List[str]] = field(default_factory=list)
 
 
 @dataclass

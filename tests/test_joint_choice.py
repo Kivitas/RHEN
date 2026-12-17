@@ -6,6 +6,8 @@ import pytest
 import torch
 
 from cli.decide import run
+from rhen.research.data import DecisionExample, DecisionQuestion
+from rhen.research.evaluate import joint_choice_report
 from rhen import ABSTAIN, ANSWER, NEED_CLARIFICATION, JointChoice, JointChoiceResult, Noul, RhenEngine, decide
 
 
@@ -143,3 +145,67 @@ def test_invalid_candidates_and_model_probabilities_fail_closed():
     engine, _ = _engine(original=float("nan"))
     with pytest.raises(ValueError, match="finite categorical"):
         engine.joint_choice("Stock update", _question())
+
+
+
+def test_balanced_orderings_find_a_flip_that_reverse_misses():
+    a, b, c = "Hold", "Ship", "Review"
+    options = [a, b, c]
+    # Ship stays in the middle when reversed. A position-sensitive head favors
+    # it in those two panels, but disagrees when it moves out of the middle.
+    model = ScriptedModel({
+        (a, b, c): {a: 0.10, b: 0.80, c: 0.10},
+        (c, b, a): {a: 0.10, b: 0.80, c: 0.10},
+        (b, a, c): {a: 0.65, b: 0.25, c: 0.10},
+        (a, c, b): {a: 0.15, b: 0.25, c: 0.60},
+    })
+    engine = RhenEngine(model=model, device=torch.device("cpu"))
+    standard = engine.joint_choice("Stock update", JointChoice("Next step?", options))
+    balanced = engine.joint_choice("Stock update", JointChoice("Next step?", options, order_strategy="balanced"))
+    reordered = engine.joint_choice(
+        "Stock update", JointChoice("Next step?", [c, a, b], order_strategy="balanced"),
+    )
+    assert standard.should_answer
+    assert balanced.abstention_verdict.decision == NEED_CLARIFICATION
+    assert balanced.probabilities == reordered.probabilities
+    assert balanced.option_orders == reordered.option_orders
+    assert all({order[position] for order in balanced.option_orders} == set(options) for position in range(3))
+    assert balanced.worst_panel_margin < 0
+    assert balanced.order_tv == pytest.approx(0.55)
+    assert all(len(panels) == expected for (panels, _), expected in zip(model.calls, (2, 3, 3)))
+
+
+@pytest.mark.parametrize(
+    ("threshold", "reason"),
+    [({"min_panel_margin": 0.20}, "Weakest panel margin"),
+     ({"min_panel_probability": 0.65}, "Weakest panel probability")],
+)
+def test_worst_panel_threshold_is_applied_even_when_the_average_passes(threshold, reason):
+    engine, _ = _engine(original=0.78, reverse=0.58)
+    result = engine.joint_choice("Stock update", _question(**threshold))
+    assert result.confidence == pytest.approx(0.68)
+    assert result.worst_panel_probability == pytest.approx(0.58)
+    assert result.worst_panel_margin == pytest.approx(0.16)
+    assert result.abstention_verdict.decision == NEED_CLARIFICATION
+    assert any(reason in item for item in result.abstention_verdict.reasons)
+
+
+def test_choice_comparison_distinguishes_labeled_accuracy_from_placeholder_answers():
+    engine, _ = _engine(original=0.90, reverse=0.40)
+    question = DecisionQuestion("Next step?", ["Ship", "Wait"], "choice", 0)
+    ood = DecisionQuestion("Next step?", ["Ship", "Wait"], "choice", 1, {"label_is_placeholder": True})
+    invalid = DecisionQuestion("Next step?", ["Wait"], "choice", 0)
+    report = joint_choice_report(engine, {
+        "test": [DecisionExample("Stock update", [question, invalid])],
+        "test_ood": [DecisionExample("Unrelated question", [ood])],
+    })
+    test = report["splits"]["test"]
+    assert test["ineligible_choice_questions"] == 1
+    assert test["choice"]["accuracy_when_answered"] == 1.0
+    assert test["joint_choice"]["proposal_accuracy"] == 1.0
+    assert test["joint_choice"]["labeled_coverage"] == 0.0
+    assert test["joint_choice"]["accuracy_when_answered"] is None
+    outside = report["splits"]["test_ood"]
+    assert outside["choice"]["proposal_accuracy"] is None
+    assert outside["choice"]["unlabeled_answer_rate"] == 1.0
+    assert outside["joint_choice"]["unlabeled_answer_rate"] == 0.0
