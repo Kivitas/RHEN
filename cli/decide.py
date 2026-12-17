@@ -33,6 +33,8 @@ from rhen import (
     ChoiceResult,
     Extract,
     ExtractResult,
+    JointChoice,
+    JointChoiceResult,
     MultiChoice,
     MultiChoiceResult,
     Noul,
@@ -83,6 +85,12 @@ def _dict_to_primitive(item: Dict[str, Any]) -> Any:
     elif kind == "choice":
         options = item.get("options", [])
         return Choice(question=question, options=options)
+    elif kind == "joint_choice":
+        return JointChoice(
+            question, item.get("options", []), requirements=item.get("requirements", {}),
+            min_margin=item.get("min_margin", 0.10), max_order_tv=item.get("max_order_tv", 0.20),
+            min_support=item.get("min_support", 0.65),
+        )
     elif kind == "score":
         levels = item.get("levels", [])
         min_s = float(item.get("min_score", 0.0))
@@ -118,6 +126,12 @@ def _serialize_result(res: Any, engine: Optional[RhenEngine] = None, check_abste
             "p_true": float(res.p_true),
             "confidence": float(res.confidence),
         }
+    elif isinstance(res, JointChoiceResult):
+        data = res.to_dict()
+        data["primitive"] = "joint_choice"
+        verdict = data.pop("abstention_verdict")
+        data["abstention"] = {"action": verdict["decision"], "reasons": verdict["reasons"]}
+        return data
     elif isinstance(res, ChoiceResult):
         data = {
             "primitive": "choice",
@@ -175,11 +189,11 @@ def _serialize_result(res: Any, engine: Optional[RhenEngine] = None, check_abste
         probs = getattr(res, "probabilities", None)
         if probs is None and hasattr(res, "p_true"):
             probs = [float(res.p_true), 1.0 - float(res.p_true)]
-        verdict = engine.abstention_verdict(
-            probabilities=probs,
-            free_energy=free_energy,
-            conformal_set=conformal_set,
-        )
+        verdict = getattr(res, "abstention_verdict", None)
+        if verdict is None:
+            verdict = engine.abstention_verdict(
+                probabilities=probs, free_energy=free_energy, conformal_set=conformal_set,
+            )
         data["abstention"] = {
             "action": verdict.decision,
             "reasons": verdict.reasons,

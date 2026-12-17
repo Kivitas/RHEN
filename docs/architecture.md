@@ -80,6 +80,48 @@ The adapter attempts a packed 4D mask first. An encoder that rejects it may rece
 - **Policy and audit.** [Action cards](../rhen/agent_tools.py) provide a separate staging and verification path. [Forecast-aware decisions](../rhen/decision_pipeline.py) add forecast features before scoring, apply constraints, rank admissible options, and gate approval based on risk. The default forecast policy uses the union bound for threshold risk across a horizon. A copula estimate is available when its inputs permit one. The in-process approval registry and the ledger embody application workflow and audit state.
 - **Measurement.** The [research evaluator](../rhen/research/evaluate.py) collects native model outputs. It reports model metrics, while application policy behavior and SDK abstention require their respective evaluation paths.
 
+## Joint choice with source checks
+
+[`JointChoice`](../rhen/joint_choice.py) evaluates a categorical question in the supplied candidate order and in reverse. Both panels and any required source checks are packed into one model call over shared state. The engine aligns the panels by option label, averages the distributions, and reports the selected candidate, top-two margin, total variation between the panels, and decision perplexity. Decision perplexity is `exp(entropy)` of the averaged distribution. It ranges from 1 for a concentrated distribution to K for a uniform distribution across K options.
+
+A unique, consistent winner must clear the configured margin and order-variation thresholds. A model abstention takes precedence. If you provide source requirements, the leading candidate must have its own requirements and each must clear the support threshold. A missing or inconclusive source requests clarification. A source that the model rates clearly unsupported makes the system abstain. The result always retains the proposed candidate and its diagnostics, so callers should use `should_answer` before acting on it.
+
+```python
+from rhen import JointChoice, RhenEngine
+
+# Supply a model trained for the task when assessing decision quality.
+engine = RhenEngine.from_effort("low")
+state = {
+    "request": "Send an available unit to the customer",
+    "sources": {
+        "inventory-count": "The morning inventory count shows three available units.",
+        "dispatch-log": "The dispatch desk paused new shipments until tomorrow.",
+    },
+}
+question = JointChoice(
+    "What is the next step for the order?",
+    ["Ship today", "Hold for dispatch"],
+    requirements={
+        "Ship today": {
+            "inventory-count": "At least one unit is available.",
+            "dispatch-log": "The desk is accepting new shipments today.",
+        },
+        "Hold for dispatch": {
+            "dispatch-log": "New shipments are paused until tomorrow.",
+        },
+    },
+)
+result = engine.joint_choice(state, question)
+if result.should_answer:
+    print(result.choice_label)
+else:
+    print(result.abstention_verdict.decision, result.abstention_verdict.reasons)
+```
+
+With `rhen-decide`, supply the same structured state and use `"type": "joint_choice"` in the JSON question definition. The optional fields are `requirements`, `min_margin` (0.10), `max_order_tv` (0.20), and `min_support` (0.65). The CLI includes both aligned probability panels and the per-source support checks in its JSON output. `decide` and `RhenEngine.evaluate` also accept `JointChoice` alongside ordinary questions over unpacked state.
+
+The probabilities and source support estimates come from the same model. Source IDs refer to text provided in `state["sources"]`. The order, margin, and source thresholds are heuristics. Measure risk and coverage on labeled examples before relying on them for a given dataset. Extra branches also increase packed sequence length and dense attention cost.
+
 ## Forecast policy and execution state
 
 The forecast pipeline appends a deterministic forecast summary to the state and scores the available choices. It filters inadmissible options and ranks the rest by `P(option) × utility(option, features)`. Suppose a model assigns 0.8 to “restock” and 0.2 to “hold.” If a constraint rules out restocking, the candidate becomes “hold.” With a minimum of 0.6, the policy abstains because the selected candidate carries only 0.2 support. Risk-tier approval runs after the confidence checks.

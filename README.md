@@ -198,6 +198,8 @@ print(f"Workflow Decisions: {res.decisions}, Confidence: {res.confidence:.4f}")
 
 The [runtime architecture guide](docs/architecture.md) traces the SDK, native backbone, external encoder adapter, and policy boundary. The [training and evaluation guide](docs/training-and-evaluation.md) follows the corresponding JSONL records, losses, checkpoint, and calibration report.
 
+For an opt-in decision path with stricter evidence and uncertainty handling, use [`JointChoice`](docs/architecture.md#joint-choice-with-source-checks). It scores the same options in two orderings, can check caller-supplied sources, and returns the proposed choice alongside the reasons to answer, ask for clarification, or abstain.
+
 ### 2D Block-Causal Sequence Packing
 
 `RhenPacker` lays out the state once followed by one token block per question. A native flat pack lets each state token see all state tokens and each branch token see the state plus its own causal prefix. The state cannot attend to the branches, and sibling branches have no direct attention links. The optional `isolate_branch_options` setting also masks attention between distinct option spans and resets rotary positions at each span. The decision token can still attend to the entire current branch. The dense mask grows with the square of the total sequence length.

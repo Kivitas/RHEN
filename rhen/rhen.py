@@ -12,6 +12,7 @@ High-level interface for non-autoregressive parallel decisions over structured s
 - RhenEngine: Main orchestration engine for O(1) state forward passes
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 import hashlib
@@ -275,6 +276,64 @@ class ChoiceResult(ResultBase):
     free_energy: Optional[float] = None
     schema_mutation: Optional[SchemaMutation] = None
     abstention_verdict: Optional["AbstentionVerdict"] = None
+
+
+@dataclass
+class JointChoice:
+    """Compare candidate orderings and optionally require named source support.
+
+    ``requirements`` maps option labels to source IDs and propositions. The text
+    for each source comes from ``state["sources"]``. When requirements are given,
+    an option needs its own supporting checks to receive an Answer verdict.
+    """
+
+    question: str
+    options: List[str]
+    requirements: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    min_margin: float = 0.10
+    max_order_tv: float = 0.20
+    min_support: float = 0.65
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.question, str) or not self.question.strip():
+            raise ValueError("JointChoice requires a question")
+        if not isinstance(self.options, (list, tuple)) or len(self.options) < 2 or any(
+            not isinstance(option, str) or not option.strip() for option in self.options
+        ):
+            raise ValueError("JointChoice requires at least two non-empty string options")
+        if len(set(self.options)) != len(self.options):
+            raise ValueError("JointChoice options must be unique")
+        if not isinstance(self.requirements, Mapping) or not self.requirements.keys() <= set(self.options):
+            raise ValueError("JointChoice requirements must be keyed by known options")
+        for checks in self.requirements.values():
+            if not isinstance(checks, Mapping) or any(
+                not isinstance(value, str) or not value.strip()
+                for check in checks.items() for value in check
+            ):
+                raise ValueError("JointChoice checks must map non-empty source IDs to propositions")
+        for name, minimum in (("min_margin", 0.0), ("max_order_tv", 0.0), ("min_support", 0.5)):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (float, int)) or not minimum <= value <= 1.0:
+                raise ValueError(f"{name} must be in [{minimum}, 1]")
+        if self.min_support == 0.5:
+            raise ValueError("min_support must exceed 0.5")
+
+
+@dataclass
+class JointChoiceResult(ResultBase):
+    """A ranked proposal, its diagnostics, and its disposition."""
+
+    question: str
+    choice_label: str
+    choice_index: int
+    probabilities: Dict[str, float]
+    confidence: float
+    margin: float
+    order_tv: float
+    decision_perplexity: float
+    order_probabilities: List[Dict[str, float]]
+    source_checks: Dict[str, List[Dict[str, Any]]]
+    abstention_verdict: "AbstentionVerdict"
 
 
 @dataclass
@@ -2079,6 +2138,16 @@ class RhenEngine:
             state, [Choice(question=question, options=options)], effort=effort, num_loops=num_loops
         )[0]
 
+    def joint_choice(
+        self,
+        state: Any,
+        question: JointChoice,
+        effort: Optional[str] = None,
+        num_loops: Optional[int] = None,
+    ) -> JointChoiceResult:
+        """Compare option orderings and evaluate source requirements in one packed call."""
+        return self.evaluate(state, [question], effort=effort, num_loops=num_loops)[0]
+
     def score(
         self,
         state: Any,
@@ -2155,11 +2224,11 @@ class RhenEngine:
     def decide_parallel(
         self,
         state: Any,
-        questions: List[Union[Noul, Choice, Score, MultiChoice, Range, Extract, Cascade, Tuple[str, List[str]]]],
+        questions: List[Union[Noul, Choice, JointChoice, Score, MultiChoice, Range, Extract, Cascade, Tuple[str, List[str]]]],
         effort: Optional[str] = None,
         num_loops: Optional[int] = None,
         **kwargs: Any,
-    ) -> List[Union[NoulResult, ChoiceResult, ScoreResult, MultiChoiceResult, RangeResult, ExtractResult, CascadeResult, Dict[str, Any]]]:
+    ) -> List[Union[NoulResult, ChoiceResult, JointChoiceResult, ScoreResult, MultiChoiceResult, RangeResult, ExtractResult, CascadeResult, Dict[str, Any]]]:
         """Evaluates multiple typed decision questions concurrently over shared state."""
         return self.evaluate(
             state, questions, effort=effort, num_loops=num_loops, **kwargs
@@ -2168,14 +2237,14 @@ class RhenEngine:
     def evaluate(
         self,
         state: Any,
-        questions: List[Union[Noul, Choice, Score, MultiChoice, Range, Extract, Cascade, Tuple[str, List[str]]]],
+        questions: List[Union[Noul, Choice, JointChoice, Score, MultiChoice, Range, Extract, Cascade, Tuple[str, List[str]]]],
         delta_state: Optional[Any] = None,
         is_delta: bool = False,
         latent_tensors: Optional[Dict[str, Any]] = None,
         effort: Optional[str] = None,
         num_loops: Optional[int] = None,
         **kwargs: Any,
-    ) -> List[Union[NoulResult, ChoiceResult, ScoreResult, MultiChoiceResult, RangeResult, ExtractResult, CascadeResult, Dict[str, Any]]]:
+    ) -> List[Union[NoulResult, ChoiceResult, JointChoiceResult, ScoreResult, MultiChoiceResult, RangeResult, ExtractResult, CascadeResult, Dict[str, Any]]]:
         """
         Evaluates a batch of mixed decision primitives concurrently over a single state
         in one forward pass ($O(1)$ state compute). Supports state deltas via pack_delta
@@ -2183,15 +2252,23 @@ class RhenEngine:
 
         Args:
             state: Any structured state object (dict, list, str, JSON, or PackedRhenSequence).
-            questions: List of Noul, Choice, Score, MultiChoice, Range, Extract, Cascade, or raw tuple primitives.
+            questions: List of Noul, Choice, JointChoice, Score, MultiChoice, Range, Extract, Cascade, or raw tuples.
             delta_state: Optional delta state object for incremental state evaluation.
             is_delta: Boolean flag indicating if state represents a delta against base_state.
             latent_tensors: Optional dictionary of continuous feature tensors to ground into latent slots.
             **kwargs: Optional additional packaging arguments (e.g. base_state).
 
         Returns:
-            List of typed results (NoulResult, ChoiceResult, ScoreResult, MultiChoiceResult, RangeResult, ExtractResult, CascadeResult, or dict).
+            List of typed results, including JointChoiceResult for joint categorical questions.
         """
+        if any(isinstance(question, JointChoice) for question in questions):
+            from .joint_choice import evaluate_joint_choices
+
+            return evaluate_joint_choices(
+                self.evaluate, state, questions, delta_state=delta_state, is_delta=is_delta,
+                latent_tensors=latent_tensors, effort=effort, num_loops=num_loops, **kwargs,
+            )
+
         tuples = []
         types = []
         for q in questions:
@@ -2924,7 +3001,9 @@ def decide(
     except ImportError:
         from context_builder import ContextBuilder
 
-    if isinstance(state, (dict, list)):
+    if any(isinstance(question, JointChoice) for question in q_list):
+        normalized_state = state
+    elif isinstance(state, (dict, list)):
         normalized_state = ContextBuilder.from_data(state).build_state_string()
     elif isinstance(state, str) and not isinstance(state, PackedRhenSequence):
         stripped = state.strip()

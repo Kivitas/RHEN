@@ -26,6 +26,8 @@ from .rhen import (
     NoulResult,
     Choice,
     ChoiceResult,
+    JointChoice,
+    JointChoiceResult,
     Score,
     ScoreResult,
     MultiChoice,
@@ -44,6 +46,7 @@ from .rhen import (
 )
 
 __all__ = [
+    "JointChoice", "JointChoiceResult",
     "RhenEngine",
     "AdvancedRhenEngine",
     "LatentSearchEngine",

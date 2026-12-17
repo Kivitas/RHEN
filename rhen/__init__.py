@@ -21,6 +21,7 @@ __version__ = "1.0.0"
 from .rhen import (
     Noul, NoulResult,
     Choice, ChoiceResult,
+    JointChoice, JointChoiceResult,
     Score, ScoreResult,
     MultiChoice, MultiChoiceResult,
     Range, RangeResult,
@@ -157,6 +158,7 @@ from .decision_pipeline import (
 )
 
 __all__ = [
+    "JointChoice", "JointChoiceResult",
     "Noul", "NoulResult",
     "Choice", "ChoiceResult",
     "Score", "ScoreResult",
