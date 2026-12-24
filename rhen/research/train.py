@@ -21,9 +21,13 @@ numbers an uninterrupted run would have used.
 from __future__ import annotations
 
 import argparse
+import difflib
+import inspect
 import json
 import math
 import os
+import signal
+import threading
 import time
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -43,11 +47,43 @@ from rhen.research.data import (
     read_meta,
     sample_decision_batch,
 )
-from rhen.research.manifest import build_manifest, write_json
-from rhen.research.presets import preset_config
+from rhen.research.manifest import build_manifest, canonical_hash, write_json
+from rhen.research.presets import PRESETS, preset_config
 
 SCHEDULES = ("cosine", "wsd", "constant")
 OPTIMIZERS = ("adamw", "muon")
+
+# Smallest accepted value per integer field (None: any integer).
+_INT_FIELDS: Dict[str, Optional[int]] = {
+    "seed": None, "keep_last": None, "seq_len": 1, "micro_batch_size": 1, "grad_accum_steps": 1,
+    "decision_batch_size": 1, "decision_every": 1, "warmup_steps": 0, "max_steps": 1, "log_every": 1,
+    "eval_every": 0, "eval_lm_batches": 1, "eval_decision_examples": 0, "save_every": 0,
+}
+# Accepted range per float field: (test, description).
+_POSITIVE = (lambda v: v > 0, "> 0")
+_NON_NEGATIVE = (lambda v: v >= 0, ">= 0")
+_UNIT = (lambda v: 0 <= v <= 1, "in [0, 1]")
+_BETA = (lambda v: 0 <= v < 1, "in [0, 1)")
+_FLOAT_FIELDS = {
+    "lr": _POSITIVE, "muon_lr": _POSITIVE, "grad_clip": _POSITIVE, "weight_decay": _NON_NEGATIVE,
+    "lm_loss_coef": _NON_NEGATIVE, "decision_loss_coef": _NON_NEGATIVE,
+    "order_consistency_coef": _NON_NEGATIVE, "beta1": _BETA, "beta2": _BETA,
+    "min_lr_ratio": _UNIT, "decay_fraction": _UNIT,
+}
+_BOOL_FIELDS = ("deterministic", "compile", "gradient_checkpointing", "tensorboard")
+
+
+def _model_override_keys() -> set:
+    """Every keyword ``EOSConfig`` accepts from a JSON ``model_overrides`` dict."""
+    from config import _REMOVED_LEGACY_KEYS, EOSConfig
+
+    keys = set(inspect.signature(EOSConfig.__init__).parameters) - {"self", "kwargs"}
+    # The nested group objects cannot be written in JSON; their flat keys can.
+    keys -= {"recurrent", "moe", "attention", "yarn", "act_budget", "rhen_engine", "loop_control", "orchestrator"}
+    keys |= {"isolate_branch_options", "effort"}  # read from **kwargs
+    keys |= set(_REMOVED_LEGACY_KEYS)  # still accepted, with a FutureWarning
+    keys |= {k for k in getattr(EOSConfig, "__dataclass_fields__", {}) if not k.startswith("_")}
+    return keys
 
 
 @dataclass
@@ -105,7 +141,12 @@ class TrainConfig:
     tensorboard: bool = False
     wandb_project: Optional[str] = None
 
-    def validate(self) -> None:
+    def validate(self, check_paths: bool = False) -> None:
+        """Raise ``ValueError`` for settings that would crash or silently train nonsense.
+
+        ``check_paths=True`` (used by the trainer and ``rhen-train``) also requires every input
+        path to exist and refuses ``resume="never"`` in a run directory with checkpoints.
+        """
         if not self.lm_data and not self.decision_train:
             raise ValueError("set lm_data, decision_train or both")
         if self.schedule not in SCHEDULES:
@@ -116,9 +157,83 @@ class TrainConfig:
             raise ValueError(f"strategy must be one of {distmod.STRATEGIES}")
         if self.optimizer == "muon" and self.strategy == "fsdp":
             raise ValueError("Muon orthogonalises whole matrices and cannot run on FSDP-sharded parameters")
-        for name in ("grad_accum_steps", "micro_batch_size", "decision_batch_size", "decision_every", "max_steps"):
-            if getattr(self, name) < 1:
-                raise ValueError(f"{name} must be >= 1")
+        if self.preset not in PRESETS:
+            raise ValueError(f"preset must be one of {sorted(PRESETS)}, got {self.preset!r}")
+        if self.precision not in devmod.PRECISIONS:
+            raise ValueError(f"precision must be one of {devmod.PRECISIONS}, got {self.precision!r}")
+        self._validate_device()
+        self._validate_numbers()
+        self._validate_model_overrides()
+        for name in ("run_dir", "resume"):
+            value = getattr(self, name)
+            if not isinstance(value, str) and not (name == "resume" and value is None):
+                raise ValueError(f"{name} must be a string, got {value!r}")
+        if not self.run_dir:
+            raise ValueError("run_dir must not be empty")
+        if check_paths:
+            self._validate_paths()
+
+    def _validate_device(self) -> None:
+        # Membership only: a config may be checked on a machine without its accelerator.
+        spec = self.device.strip().lower() if isinstance(self.device, str) else None
+        kind, sep, index = (spec or "").partition(":")
+        if spec is None or kind not in ("", "auto", *devmod.DEVICE_TYPES) or (sep and not index.isdigit()):
+            raise ValueError(f"device must be 'auto' or one of {devmod.DEVICE_TYPES}[:index], got {self.device!r}")
+
+    def _validate_numbers(self) -> None:
+        for name in _BOOL_FIELDS:
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be true or false, got {getattr(self, name)!r}")
+        int_fields = dict(_INT_FIELDS)
+        if self.decision_num_loops is not None:
+            int_fields["decision_num_loops"] = 1
+        for name, minimum in int_fields.items():
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"{name} must be an integer, got {value!r}")
+            if minimum is not None and value < minimum:
+                raise ValueError(f"{name} must be >= {minimum}, got {value}")
+        for name, (in_range, description) in _FLOAT_FIELDS.items():
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{name} must be a number, got {value!r}")
+            # An infinite grad_clip disables clipping; everything else must be finite.
+            finite = math.isfinite(value) or (name == "grad_clip" and value == math.inf)
+            if not finite or not in_range(value):
+                raise ValueError(f"{name} must be {description}, got {value!r}")
+
+    def _validate_model_overrides(self) -> None:
+        if not isinstance(self.model_overrides, dict):
+            raise ValueError(f"model_overrides must be a dict, got {self.model_overrides!r}")
+        if not self.model_overrides:
+            return
+        known = _model_override_keys()
+        problems = []
+        for key in sorted(set(self.model_overrides) - known):
+            close = difflib.get_close_matches(key, known, n=3)
+            problems.append(f"{key!r}" + (f" (did you mean {', '.join(close)}?)" if close else ""))
+        if problems:
+            raise ValueError(f"unknown model_overrides key(s): {'; '.join(problems)}")
+
+    def _validate_paths(self) -> None:
+        for name in ("decision_train", "decision_val"):
+            path = getattr(self, name)
+            if path and not os.path.isfile(path):
+                raise ValueError(f"{name}: no such file: {path}")
+        if self.lm_data and not os.path.isfile(os.path.join(self.lm_data, "meta.json")):
+            raise ValueError(f"lm_data: not a prepared corpus directory (no meta.json): {self.lm_data}")
+        if self.tokenizer_path and not os.path.exists(self.tokenizer_path):
+            raise ValueError(f"tokenizer_path: no such path: {self.tokenizer_path}")
+        if self.init_from and not os.path.isfile(os.path.join(self.init_from, "model.pt")):
+            raise ValueError(f"init_from: not a checkpoint directory (no model.pt): {self.init_from}")
+        if self.resume not in ("auto", "never", "", None):
+            if not os.path.isfile(os.path.join(self.resume, "trainer_state.json")):
+                raise ValueError(f"resume: expected 'auto', 'never' or a checkpoint directory, got {self.resume!r}")
+        if self.resume in ("never", "", None) and ckpt.has_checkpoints(self.run_dir):
+            raise ValueError(
+                f"resume={self.resume!r} but {self.run_dir} already holds checkpoints; "
+                "choose another run_dir, delete them, or resume"
+            )
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "TrainConfig":
@@ -372,7 +487,7 @@ def _flatten(prefix: str, value: Any, out: Dict[str, Any]) -> None:
 
 class Trainer:
     def __init__(self, cfg: TrainConfig):
-        cfg.validate()
+        cfg.validate(check_paths=True)
         self.cfg = cfg
         self.ctx = distmod.init_distributed(cfg.device)
         self.device = self.ctx.device
@@ -386,6 +501,9 @@ class Trainer:
         self.lm_val = self._optional_windows("val")
         self.decision_train = load_decision_jsonl(cfg.decision_train) if cfg.decision_train else []
         self.decision_val = load_decision_jsonl(cfg.decision_val) if cfg.decision_val else []
+        for name, examples in (("decision_train", self.decision_train), ("decision_val", self.decision_val)):
+            if getattr(cfg, name) and not examples:
+                raise ValueError(f"{name}: no examples in {getattr(cfg, name)}")
 
         self.model = self._build_model()
         self.module = TrainingModule(self.model, self.tokenizer, cfg.order_consistency_coef, cfg.decision_num_loops)
@@ -398,6 +516,8 @@ class Trainer:
         ]
         self.scaler = devmod.make_grad_scaler(self.device, self.policy)
         self.step = 0
+        #: Checkpoint written because of Ctrl-C during ``fit`` (None otherwise).
+        self.interrupted_checkpoint: Optional[str] = None
         self.logger = MetricsLogger(cfg, self.ctx)
         self._resume()
 
@@ -449,19 +569,69 @@ class Trainer:
         elif cfg.resume not in ("never", "", None):
             path = cfg.resume
         if path:
+            with open(os.path.join(path, "trainer_state.json"), "r", encoding="utf-8") as fh:
+                saved = json.load(fh).get("train_config") or {}
+            if saved.get("optimizer", cfg.optimizer) != cfg.optimizer:
+                raise ValueError(
+                    f"cannot change optimizer on resume ({saved['optimizer']!r} -> {cfg.optimizer!r}); "
+                    "use init_from to start a new run from these weights"
+                )
+            # Freshly built hyperparameters; loading the checkpoint overwrites them with the old ones.
+            groups = [[{k: v for k, v in g.items() if k != "params"} for g in o.param_groups] for o in self.optimizers]
             state = ckpt.load_checkpoint(
                 path, self.wrapped, self.model, self.optimizers, self.schedulers, self.scaler, self.ctx
             )
             self.step = int(state["step"])
+            self._apply_hyperparameters(groups)
             if self.ctx.is_main:
                 print(f"resumed from {path} at step {self.step}")
+                self._record_resume(path, saved)
         elif self.ctx.is_main:
-            manifest = build_manifest(
-                asdict(cfg), self.model.config.to_dict(), self.device, self.ctx.world_size,
-                extra={"parameters": self.model.count_parameters(), "precision": self.policy.to_dict()},
-            )
-            write_json(os.path.join(cfg.run_dir, "manifest.json"), manifest)
+            write_json(os.path.join(cfg.run_dir, "manifest.json"), self._manifest())
             write_json(os.path.join(cfg.run_dir, "train_config.json"), asdict(cfg))
+
+    def _apply_hyperparameters(self, groups: List[List[Dict[str, Any]]]) -> None:
+        """Make the current config, not the checkpoint, decide lr, betas and weight decay."""
+        factor = lr_factor(self.step, self.cfg)
+        for opt, sched, fresh in zip(self.optimizers, self.schedulers, groups):
+            for group, new in zip(opt.param_groups, fresh):
+                group.update(new)
+                group["lr"] = new["initial_lr"] * factor
+            sched.base_lrs = [new["initial_lr"] for new in fresh]
+            sched._last_lr = [group["lr"] for group in opt.param_groups]
+
+    def _manifest(self) -> Dict[str, Any]:
+        return build_manifest(
+            asdict(self.cfg), self.model.config.to_dict(), self.device, self.ctx.world_size,
+            extra={"parameters": self.model.count_parameters(), "precision": self.policy.to_dict()},
+        )
+
+    def _record_resume(self, path: str, saved: Dict[str, Any]) -> None:
+        """Report settings that differ from the checkpoint's and keep the run's records current."""
+        current = json.loads(json.dumps(asdict(self.cfg)))
+        changed = {
+            k: [saved[k], v] for k, v in current.items()
+            if k in saved and k not in ("run_dir", "resume") and saved[k] != v
+        }
+        if changed:
+            print("config changed since the checkpoint: "
+                  + ", ".join(f"{k}: {old!r} -> {new!r}" for k, (old, new) in changed.items()))
+        manifest_path = os.path.join(self.cfg.run_dir, "manifest.json")
+        if os.path.exists(manifest_path):
+            if not changed:
+                return
+            with open(manifest_path, "r", encoding="utf-8") as fh:
+                manifest = json.load(fh)
+        else:
+            manifest = self._manifest()
+        manifest["train_config"] = current
+        manifest["train_config_sha256"] = canonical_hash(current)
+        if changed:
+            manifest.setdefault("resumes", []).append(
+                {"step": self.step, "checkpoint": path, "changed": changed}
+            )
+        write_json(manifest_path, manifest)
+        write_json(os.path.join(self.cfg.run_dir, "train_config.json"), current)
 
     # -- one optimizer step ------------------------------------------------------------------
     def _micro_tasks(self, step: int) -> List[Tuple[str, int]]:
@@ -539,7 +709,7 @@ class Trainer:
                 self.model, self.lm_val, self.cfg.micro_batch_size, self.cfg.eval_lm_batches,
                 self.device, self.policy, self.ctx,
             ))
-        if self.decision_val and self.ctx.is_main:
+        if self.decision_val and self.cfg.eval_decision_examples and self.ctx.is_main:
             examples = self.decision_val[: self.cfg.eval_decision_examples]
             with devmod.autocast(self.device, self.policy):
                 records = decision_records(self.model, examples, self.tokenizer, self.cfg.decision_num_loops, order_check=True)
@@ -554,12 +724,70 @@ class Trainer:
         )
 
     # -- main loop ---------------------------------------------------------------------------
+    def _eval_and_log(self) -> Dict[str, Any]:
+        results = self.evaluate()
+        flat: Dict[str, Any] = {}
+        _flatten("", results, flat)
+        self.logger.log(self.step, flat, kind="eval")
+        return results
+
+    def _finished_metrics(self) -> Optional[Dict[str, Any]]:
+        """``final_metrics.json`` of this run if it already describes the current step."""
+        path = os.path.join(self.cfg.run_dir, "final_metrics.json")
+        final = None
+        if self.ctx.is_main and os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                final = json.load(fh)
+        final = distmod.broadcast_object(final, self.ctx)
+        return final if final and final.get("steps") == self.step else None
+
     def fit(self) -> Dict[str, Any]:
+        """Train to ``max_steps``.
+
+        Ctrl-C (SIGINT) finishes the current step, saves a checkpoint and raises
+        ``KeyboardInterrupt``; a second Ctrl-C aborts at once without saving.
+        """
+        interrupted = [False]
+
+        def on_sigint(signum, frame):
+            if interrupted[0]:
+                raise KeyboardInterrupt
+            interrupted[0] = True
+            os.write(2, b"\ninterrupt received: saving after this step (Ctrl-C again to abort)\n")
+
+        # Leave an ignored or caller-installed handler alone; only the main thread may set one.
+        install = (threading.current_thread() is threading.main_thread()
+                   and signal.getsignal(signal.SIGINT) is signal.default_int_handler)
+        if install:
+            signal.signal(signal.SIGINT, on_sigint)
+        try:
+            return self._fit(interrupted)
+        finally:
+            if install:
+                signal.signal(signal.SIGINT, signal.default_int_handler)
+            self.logger.close()
+
+    def _interrupt_agreed(self, interrupted: List[bool]) -> bool:
+        """True when any rank was interrupted, so all ranks save at the same step."""
+        if not self.ctx.enabled:
+            return interrupted[0]
+        flag = torch.tensor(float(interrupted[0]), device=self.device)
+        return float(distmod.all_reduce_mean(flag, self.ctx)) > 0
+
+    def _fit(self, interrupted: List[bool]) -> Dict[str, Any]:
         cfg = self.cfg
         window: Dict[str, float] = {}
         window_steps, window_start = 0, time.perf_counter()
         last_eval: Dict[str, Any] = {}
         run_start = time.perf_counter()
+        if self.step >= cfg.max_steps:
+            final = self._finished_metrics()
+            if final is not None:
+                if self.ctx.is_main:
+                    print(f"run already finished at step {self.step}; final_metrics.json left unchanged")
+                return final
+            if cfg.eval_every > 0:
+                last_eval = self._eval_and_log()
         while self.step < cfg.max_steps:
             stats = self.train_step()
             for k, v in stats.items():
@@ -579,12 +807,15 @@ class Trainer:
                     print(f"step {self.step}: {shown}", flush=True)
                 window, window_steps, window_start = {}, 0, time.perf_counter()
             if cfg.eval_every > 0 and (self.step % cfg.eval_every == 0 or self.step == cfg.max_steps):
-                last_eval = self.evaluate()
-                flat: Dict[str, Any] = {}
-                _flatten("", last_eval, flat)
-                self.logger.log(self.step, flat, kind="eval")
-            if cfg.save_every > 0 and (self.step % cfg.save_every == 0 or self.step == cfg.max_steps):
+                last_eval = self._eval_and_log()
+            saved = self.step == cfg.max_steps or (cfg.save_every > 0 and self.step % cfg.save_every == 0)
+            if saved:
                 self.save()
+            if self.step < cfg.max_steps and self._interrupt_agreed(interrupted):
+                self.interrupted_checkpoint = (
+                    ckpt.checkpoint_dir(cfg.run_dir, self.step) if saved else self.save()
+                )
+                raise KeyboardInterrupt
 
         final = {
             "steps": self.step,
@@ -594,7 +825,6 @@ class Trainer:
         }
         if self.ctx.is_main:
             write_json(os.path.join(cfg.run_dir, "final_metrics.json"), final)
-        self.logger.close()
         return final
 
 
