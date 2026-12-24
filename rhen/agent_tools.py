@@ -7,15 +7,24 @@ Inspired by Laya command center and Open-Jev agent verification paradigms:
   before execution boundaries are crossed.
 - Every Action Card carries an HMAC-SHA256 digest over its signed fields (version tag,
   id, risk tier, action type, title, persona, sorted required permissions, canonical
-  payload JSON, confidence and timestamp at 6 decimals). Any change to a signed field
-  breaks verification. Metadata is deliberately outside the digest.
+  payload JSON, confidence and timestamp at 6 decimals and, from ``eos-action-v3`` on,
+  the canonical decision certificate). Any change to a signed field breaks verification.
+  Metadata is deliberately outside the digest: it is read as a source only at staging.
+- The decision certificate records the decision's abstention verdict and conformal set.
+  Abstained decisions are staged but fail the "Decision Abstention Gate" preflight check.
+- Cards expire: preflight refuses a card older than ``max_card_age_s`` (default one day)
+  or stamped more than 300 s in the future. Executed ids go to a pluggable store, so a
+  shared store refuses replays across engines and restarts.
 - There is no built-in signing key. It must be passed explicitly, generated per process
   (``ephemeral_key=True``) or supplied through ``EOS_ACTION_SIGNING_KEY``.
 - Execution always re-runs preflight verification unless a caller explicitly bypasses it,
   and the bypass is recorded in the card's metadata.
 - CRITICAL risk-tier transitions require three mandatory checks: dual-custody co-signing by
   a pre-registered secondary agent (distinct from the card's persona), a BFT quorum of
-  pre-registered agents, and a singleton conformal set. Missing evidence fails each check.
+  pre-registered agents, and a signed v3 decision certificate whose conformal set is a
+  singleton and not marked uncalibrated. Missing evidence fails each check.
+- All engine state transitions hold one re-entrant lock; a card is claimed atomically
+  before its executor runs (outside the lock), so it can execute at most once.
 - Lifecycle transitions (stage, approve, execute, reject) are recorded in a domain-separated
   Merkle ledger.
 """
@@ -25,6 +34,7 @@ import hmac
 import json
 import math
 import os
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field, fields
@@ -81,7 +91,11 @@ _DEFAULT_GRANTED_PERMISSIONS: Tuple[str, ...] = (
     "read", "write", "execute", "query", "stage", "notify", "execute_privileged",
 )
 
-_DIGEST_VERSION = "eos-action-v2"
+_DIGEST_VERSION = "eos-action-v3"  # signs the decision certificate as well
+_LEGACY_DIGEST_VERSION = "eos-action-v2"  # cards without a certificate; never critical
+DEFAULT_MAX_CARD_AGE_S = 86400.0
+MAX_FUTURE_SKEW_S = 300.0
+DECISION_CERTIFICATE_VERSION = 1
 _ENV_SIGNING_KEY = "RHEN_ACTION_SIGNING_KEY"
 _FALLBACK_ENV_SIGNING_KEY = "EOS_ACTION_SIGNING_KEY"
 _MIN_KEY_BYTES = 16
@@ -219,6 +233,232 @@ def _effective_permissions(risk_tier: str, requested: Any) -> List[str]:
     return sorted(set(_TIER_DEFAULT_PERMISSIONS[risk_tier]) | extra)
 
 
+def _permission_set(granted: Any, name: str = "granted_permissions") -> Set[str]:
+    """Validate a list of permission names. A bare string is refused, not split into chars."""
+    if isinstance(granted, (str, bytes)) or not isinstance(granted, (list, tuple, set, frozenset)):
+        raise TypeError(f"{name} must be a list of permission names, got {type(granted).__name__}")
+    for permission in granted:
+        if not isinstance(permission, str):
+            raise TypeError(f"{name} entries must be strings, got {permission!r}")
+    return set(granted)
+
+
+class ExecutedIdStore:
+    """Protocol for the store of executed card ids (duck-typed; subclassing is optional).
+
+    Required: ``seen(card_id) -> bool`` and ``add(card_id) -> None``. Optional:
+    ``claim(card_id) -> bool``, which atomically records the id and returns False if it
+    was already present. Without ``claim`` the engine calls ``seen`` then ``add`` under its
+    own lock, which is atomic within one engine but not across engines sharing the store;
+    implement ``claim`` (e.g. an INSERT on a unique key) for cross-process exclusivity.
+
+    An id is recorded when its card is claimed for execution, before the executor runs,
+    so an executor that raises still consumes the id (fail closed).
+    """
+
+    def seen(self, card_id: str) -> bool:  # pragma: no cover - protocol
+        raise NotImplementedError
+
+    def add(self, card_id: str) -> None:  # pragma: no cover - protocol
+        raise NotImplementedError
+
+
+class InMemoryExecutedIdStore(ExecutedIdStore):
+    """Default executed-id store: a thread-safe in-process set.
+
+    Share one instance between engines to refuse replays across them. It does not survive
+    a process restart; supply a persistent store for that.
+    """
+
+    def __init__(self) -> None:
+        self._ids: Set[str] = set()
+        self._lock = threading.Lock()
+
+    def seen(self, card_id: str) -> bool:
+        with self._lock:
+            return card_id in self._ids
+
+    def add(self, card_id: str) -> None:
+        with self._lock:
+            self._ids.add(card_id)
+
+    def claim(self, card_id: str) -> bool:
+        with self._lock:
+            if card_id in self._ids:
+                return False
+            self._ids.add(card_id)
+            return True
+
+    def __contains__(self, card_id: object) -> bool:
+        return self.seen(card_id)  # type: ignore[arg-type]
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._ids)
+
+
+def _check_executed_id_store(store: Any) -> Any:
+    if store is None:
+        return InMemoryExecutedIdStore()
+    if not callable(getattr(store, "seen", None)) or not callable(getattr(store, "add", None)):
+        raise TypeError("executed_id_store must provide seen(card_id) and add(card_id)")
+    return store
+
+
+def _check_max_card_age(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    if not _is_number(value):
+        raise TypeError(f"max_card_age_s must be a number of seconds or None, got {value!r}")
+    value = float(value)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"max_card_age_s must be finite and > 0 (or None to disable), got {value!r}")
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Decision certificate
+# ---------------------------------------------------------------------------
+#
+# A decision certificate is a plain dict signed into every eos-action-v3 card:
+#
+#   {
+#     "version": 1,                       # DECISION_CERTIFICATE_VERSION
+#     "abstained": bool,                  # the decision abstained or asked for clarification
+#     "abstention_verdict": str | None,   # "Answer" / "Abstain" / "NeedClarification"
+#     "abstention_reasons": [str, ...],   # detectors that fired
+#     "conformal_set": dict | None,       # e.g. {"is_singleton", "set_size", "calibrated",
+#                                         #       "prediction_set", ...}
+#     "free_energy": float | None,
+#     ...                                 # further canonical-JSON keys from the caller
+#   }
+#
+# Sources, highest priority first: the ``decision_certificate=`` argument of
+# ``stage_action``; ``metadata["conformal_set"]`` (staging time only); the decision
+# result's ``conformal_set``, ``should_abstain``, ``abstention_verdict`` and
+# ``free_energy``. An abstention derived from the decision cannot be cleared by an
+# explicit certificate. Values must be canonical JSON (finite floats, str keys).
+
+
+def _field(source: Any, name: str) -> Any:
+    if isinstance(source, dict):
+        return source.get(name)
+    return getattr(source, name, None)
+
+
+def _sanitise_json(value: Any) -> Any:
+    """Best-effort conversion of derived data to canonical JSON (non-finite floats -> None)."""
+    value = _robust_serialize_value(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {str(k): _sanitise_json(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitise_json(v) for v in value]
+    return value
+
+
+def _finite_or_none(value: Any) -> Optional[float]:
+    value = _robust_serialize_value(value)
+    if _is_number(value) and math.isfinite(value):
+        return float(value)
+    return None
+
+
+def _derive_decision_certificate(decision_result: Any, metadata: Dict[str, Any]) -> Dict[str, Any]:
+    """Build a certificate from a decision result and staging metadata. Fails closed."""
+    abstained = False
+    reasons: List[str] = []
+    verdict_name: Optional[str] = None
+    free_energy = None
+
+    verdict = _field(decision_result, "abstention_verdict")
+    if verdict is not None:
+        if isinstance(verdict, str):
+            verdict_name = verdict
+        else:
+            name = _field(verdict, "decision")
+            verdict_name = name if isinstance(name, str) else None
+            raw_reasons = _field(verdict, "reasons")
+            if isinstance(raw_reasons, (list, tuple)):
+                reasons.extend(str(r) for r in raw_reasons)
+            free_energy = _finite_or_none(_field(verdict, "free_energy"))
+        if verdict_name is not None and verdict_name != "Answer":
+            abstained = True
+
+    if decision_result is not None and not isinstance(decision_result, (int, float, str, bytes)):
+        try:
+            flag = _field(decision_result, "should_abstain")
+        except Exception as exc:  # the result's own gate failed: fail closed
+            abstained = True
+            reasons.append(f"abstention status could not be determined: {type(exc).__name__}")
+        else:
+            if flag is not None and bool(flag):
+                abstained = True
+
+    if free_energy is None:
+        free_energy = _finite_or_none(_field(decision_result, "free_energy"))
+
+    if "conformal_set" in metadata:
+        conformal = metadata.get("conformal_set")
+    else:
+        conformal = _field(decision_result, "conformal_set")
+    conformal = _sanitise_json(conformal) if conformal is not None else None
+    if not isinstance(conformal, dict):
+        conformal = None
+
+    if abstained and not reasons and verdict_name is None:
+        reasons.append("decision result reports should_abstain")
+    return {
+        "version": DECISION_CERTIFICATE_VERSION,
+        "abstained": abstained,
+        "abstention_verdict": verdict_name,
+        "abstention_reasons": reasons,
+        "conformal_set": conformal,
+        "free_energy": free_energy,
+    }
+
+
+def _check_explicit_certificate(certificate: Any) -> Dict[str, Any]:
+    if not isinstance(certificate, dict):
+        raise TypeError(f"decision_certificate must be a dict, got {type(certificate).__name__}")
+    _require_canonical_json(certificate, "decision_certificate")
+    if "abstained" in certificate and not isinstance(certificate["abstained"], bool):
+        raise TypeError("decision_certificate['abstained'] must be a bool")
+    conformal = certificate.get("conformal_set")
+    if conformal is not None and not isinstance(conformal, dict):
+        raise TypeError("decision_certificate['conformal_set'] must be a dict or None")
+    reasons = certificate.get("abstention_reasons")
+    if reasons is not None and (
+        not isinstance(reasons, list) or not all(isinstance(r, str) for r in reasons)
+    ):
+        raise TypeError("decision_certificate['abstention_reasons'] must be a list of strings")
+    verdict = certificate.get("abstention_verdict")
+    if verdict is not None and not isinstance(verdict, str):
+        raise TypeError("decision_certificate['abstention_verdict'] must be a string or None")
+    return json.loads(json.dumps(certificate))  # private deep copy
+
+
+def build_decision_certificate(
+    decision_result: Any = None,
+    metadata: Optional[Dict[str, Any]] = None,
+    explicit: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Return the decision certificate ``stage_action`` would sign (see the shape above)."""
+    certificate = _derive_decision_certificate(decision_result, metadata or {})
+    if explicit is not None:
+        extra = _check_explicit_certificate(explicit)
+        derived_abstained = certificate["abstained"]
+        derived_reasons = certificate["abstention_reasons"]
+        certificate.update(extra)
+        certificate["version"] = DECISION_CERTIFICATE_VERSION
+        certificate["abstained"] = bool(derived_abstained or extra.get("abstained", False))
+        merged = list(extra.get("abstention_reasons", []))
+        merged += [r for r in derived_reasons if r not in merged]
+        certificate["abstention_reasons"] = merged
+    return certificate
+
+
 @dataclass
 class ActionCard:
     """Structured representation of a proposed agent action or tool invocation."""
@@ -238,6 +478,9 @@ class ActionCard:
     signature: Optional[str] = None  # HMAC-SHA256 signature
     cosigner_agent_id: Optional[str] = None  # Dual-custody co-signer
     cosigner_signature: Optional[str] = None  # Co-signer HMAC-SHA256 signature
+    # Signed (eos-action-v3) record of the decision's abstention verdict and conformal set.
+    # None marks a legacy eos-action-v2 card, which can never pass the critical tier.
+    decision_certificate: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert action card to dictionary format."""
@@ -258,6 +501,7 @@ class ActionCard:
             "signature": self.signature,
             "cosigner_agent_id": self.cosigner_agent_id,
             "cosigner_signature": self.cosigner_signature,
+            "decision_certificate": _robust_serialize_value(self.decision_certificate),
         }
 
     def to_json(self, indent: Optional[int] = None) -> str:
@@ -303,6 +547,12 @@ class ActionCard:
             f"- **Required Permissions**: `{', '.join(self.required_permissions) or 'None'}`",
             f"- **HMAC Signature**: `{self.signature or 'UNSIGNED'}`",
         ]
+        if isinstance(self.decision_certificate, dict):
+            cert = self.decision_certificate
+            lines.append(
+                f"- **Decision Certificate**: abstained=`{cert.get('abstained')}` "
+                f"verdict=`{cert.get('abstention_verdict')}` conformal=`{cert.get('conformal_set')}`"
+            )
         if self.cosigner_agent_id:
             lines.append(f"- **Dual-Custody Co-Signer**: `{self.cosigner_agent_id}` (Signature: `{self.cosigner_signature}`)")
 
@@ -662,6 +912,8 @@ class ActionStagingEngine:
         secret_key: Optional[bytes] = None,
         registered_bft_agents: Optional[Dict[str, bytes]] = None,
         ephemeral_key: bool = False,
+        max_card_age_s: Optional[float] = DEFAULT_MAX_CARD_AGE_S,
+        executed_id_store: Optional[Any] = None,
     ):
         """
         Args:
@@ -675,21 +927,32 @@ class ActionStagingEngine:
                 so no critical card can reach quorum.
             ephemeral_key: generate a random per-instance signing key. Cards signed by one
                 instance cannot be verified by another.
+            max_card_age_s: preflight refuses a card whose signed timestamp is older than this
+                many seconds, or more than ``MAX_FUTURE_SKEW_S`` (300 s) in the future. Default
+                86400 (one day); ``None`` disables the age check (the future check stays).
+            executed_id_store: where executed card ids are recorded (see ``ExecutedIdStore``).
+                Default: a fresh ``InMemoryExecutedIdStore``. Share one store, or use a
+                persistent one, to refuse replays across engines and restarts.
         """
         if default_granted_permissions is None:
             self.granted_permissions = set(_DEFAULT_GRANTED_PERMISSIONS)
         else:
             self.granted_permissions = set(default_granted_permissions)
         self.secret_key = self._resolve_signing_key(secret_key, ephemeral_key)
+        self.max_card_age_s = _check_max_card_age(max_card_age_s)
+        self.executed_id_store = _check_executed_id_store(executed_id_store)
+        # One re-entrant lock guards every state transition. Executors run outside it.
+        self._lock = threading.RLock()
         self.staged_cards: Dict[str, ActionCard] = {}
         self.history: List[ActionCard] = []
         # Dual-custody registry: a co-signer must be registered here before it can sign.
         # Nothing is provisioned on first use.
         self.trusted_cosigners: Dict[str, bytes] = {}
         self._seen_ids: Set[str] = set()  # every id ever staged; ids are never reused
-        self._executed_ids: Set[str] = set()
         # card id -> signature at its last passing preflight. Approval requires a match.
         self._preflight_passed: Dict[str, str] = {}
+        # card id -> narrowed grant from preflight/execute calls. It only ever shrinks.
+        self._card_grants: Dict[str, Set[str]] = {}
 
         # Cryptographic Merkle Action Ledger & Multi-Agent BFT Consensus
         self.merkle_ledger = MerkleActionLedger()
@@ -722,6 +985,10 @@ class ActionStagingEngine:
     def _digest_material(card: ActionCard) -> str:
         """Canonical JSON array of the signed fields. Metadata is excluded by design.
 
+        A card with a ``decision_certificate`` is signed as ``eos-action-v3`` with the
+        certificate's canonical JSON appended; a card without one uses the legacy
+        ``eos-action-v2`` layout. Removing a certificate therefore breaks the signature.
+
         Raises TypeError or ValueError when the card is not in canonical form, so callers
         treat such a card as unverifiable rather than comparing partial data.
         """
@@ -735,27 +1002,33 @@ class ActionStagingEngine:
             raise ValueError("card.confidence must be finite and on the 6-decimal grid")
         if not _is_number(card.timestamp) or not math.isfinite(card.timestamp):
             raise ValueError("card.timestamp must be a finite number")
-        return json.dumps(
-            [
-                _DIGEST_VERSION,
-                card.id,
-                card.risk_tier,
-                card.action_type,
-                card.title,
-                card.persona,
-                sorted(permissions),
-                canonical_payload_json(card.payload),
-                f"{float(card.confidence):.6f}",
-                f"{float(card.timestamp):.6f}",
-            ],
-            separators=(",", ":"),
-        )
+        certificate = getattr(card, "decision_certificate", None)
+        if certificate is not None and not isinstance(certificate, dict):
+            raise TypeError("card.decision_certificate must be a dict or None")
+        fields_ = [
+            _DIGEST_VERSION if certificate is not None else _LEGACY_DIGEST_VERSION,
+            card.id,
+            card.risk_tier,
+            card.action_type,
+            card.title,
+            card.persona,
+            sorted(permissions),
+            canonical_payload_json(card.payload),
+            f"{float(card.confidence):.6f}",
+            f"{float(card.timestamp):.6f}",
+        ]
+        if certificate is not None:
+            _require_canonical_json(certificate, "card.decision_certificate")
+            fields_.append(json.dumps(certificate, **_CANONICAL_JSON_KWARGS))
+        # ensure_ascii keeps the material ASCII even when the certificate holds non-ASCII text.
+        return json.dumps(fields_, separators=(",", ":"))
 
     def generate_action_digest(self, card: ActionCard, key: Optional[bytes] = None) -> str:
         """HMAC-SHA256 digest over an Action Card's signed fields.
 
         Covers the version tag, id, risk tier, action type, title, persona, sorted required
-        permissions, canonical payload JSON, confidence (6 decimals) and timestamp (6 decimals).
+        permissions, canonical payload JSON, confidence (6 decimals), timestamp (6 decimals)
+        and, for ``eos-action-v3`` cards, the canonical decision certificate.
         Each field is encoded inside one JSON array, so field boundaries cannot be shifted.
         Metadata is not covered. Raises ValueError or TypeError for non-canonical cards.
         """
@@ -828,6 +1101,10 @@ class ActionStagingEngine:
         co-signer is not the card's persona. Otherwise nothing is attached and False is
         returned. No co-signer is ever provisioned on first use.
         """
+        with self._lock:
+            return self._cosign_locked(card_id, cosigner_agent_id, cosigner_key)
+
+    def _cosign_locked(self, card_id: str, cosigner_agent_id: str, cosigner_key: bytes) -> bool:
         card = self.staged_cards.get(card_id)
         if card is None:
             return False
@@ -858,15 +1135,41 @@ class ActionStagingEngine:
         risk_tier: Optional[str] = None,
         required_permissions: Optional[List[str]] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        decision_certificate: Optional[Dict[str, Any]] = None,
     ) -> ActionCard:
         """Stage a new Action Card derived from a decision result and record it in the Merkle ledger.
 
+        The card carries a signed ``decision_certificate`` (see ``build_decision_certificate``
+        for its shape). Pass ``decision_certificate=`` to supply it explicitly; otherwise it
+        is derived from ``metadata["conformal_set"]`` and the decision result's
+        ``should_abstain``, ``abstention_verdict``, ``conformal_set`` and ``free_energy``.
+        An abstained decision is still staged, but fails the "Decision Abstention Gate".
+
         Raises ValueError for an unknown (case-sensitive) risk tier or action type, a non-dict
         payload, a confidence that is not finite or lies outside [0, 1], or an id that was
-        already staged. Raises TypeError for a payload that is not canonical JSON data.
+        already staged. Raises TypeError for a payload or certificate that is not canonical
+        JSON data.
         """
+        with self._lock:
+            return self._stage_locked(
+                decision_result, action_type, payload, title, persona, risk_tier,
+                required_permissions, metadata, decision_certificate,
+            )
+
+    def _stage_locked(
+        self,
+        decision_result: Any,
+        action_type: str,
+        payload: Optional[Dict[str, Any]],
+        title: Optional[str],
+        persona: str,
+        risk_tier: Optional[str],
+        required_permissions: Optional[List[str]],
+        metadata: Optional[Dict[str, Any]],
+        decision_certificate: Optional[Dict[str, Any]],
+    ) -> ActionCard:
         if isinstance(decision_result, ActionCard):
-            return self._stage_existing_card(decision_result)
+            return self._stage_existing_card(decision_result, decision_certificate)
 
         if action_type not in ACTION_TYPES:
             raise ValueError(f"action_type must be one of {ACTION_TYPES} (case-sensitive), got {action_type!r}")
@@ -879,6 +1182,7 @@ class ActionStagingEngine:
             raise ValueError("payload must be a dict")
         canonical_payload_json(payload)  # TypeError for non-JSON data
         metadata = {} if metadata is None else dict(metadata)
+        certificate = build_decision_certificate(decision_result, metadata, decision_certificate)
 
         # Extract confidence
         raw_confidence: Any = 0.5
@@ -928,6 +1232,7 @@ class ActionStagingEngine:
             verification_checks=[],
             timestamp=time.time(),
             metadata=metadata,
+            decision_certificate=certificate,
         )
         self.sign_action(card)
         return self._commit_new_card(card)
@@ -937,25 +1242,39 @@ class ActionStagingEngine:
             raise ValueError("ActionCard id must be a non-empty string")
         if card_id in self._seen_ids:
             raise ValueError(f"ActionCard id '{card_id}' was already staged; re-staging an existing id is refused")
+        if self.executed_id_store.seen(card_id):
+            raise ValueError(f"ActionCard id '{card_id}' was already executed; replay is refused")
 
-    def _stage_existing_card(self, card: ActionCard) -> ActionCard:
+    def _stage_existing_card(self, card: ActionCard, decision_certificate: Any = None) -> ActionCard:
         """Stage a caller-built ActionCard.
 
-        A signed card is accepted only if this engine's key verifies its exact revision.
+        A signed card is accepted only if this engine's key verifies its exact revision
+        (``eos-action-v3``, or legacy ``eos-action-v2`` without a certificate).
         An unsigned card is normalised (confidence quantised, tier defaults unioned into its
-        permissions) and then signed here.
+        permissions, a decision certificate built from its own certificate, the
+        ``decision_certificate`` argument or ``metadata["conformal_set"]``) and then signed.
         """
         _check_tier_and_type(card.risk_tier, card.action_type)
         self._check_new_id(card.id)
         if not isinstance(card.payload, dict):
             raise ValueError("payload must be a dict")
         canonical_payload_json(card.payload)  # TypeError for non-JSON data
+        if not isinstance(card.metadata, dict):
+            raise ValueError("metadata must be a dict")
         if card.signature:
+            if decision_certificate is not None:
+                raise ValueError("cannot attach a decision certificate to an already signed card")
             if not self.verify_action_digest(card):
                 raise ValueError("ActionCard signature does not verify under this engine's signing key")
         else:
             card.confidence = _staged_confidence(card.confidence)
             card.required_permissions = _effective_permissions(card.risk_tier, card.required_permissions)
+            explicit = decision_certificate
+            if card.decision_certificate is not None:
+                if explicit is not None:
+                    raise ValueError("card already carries a decision certificate; do not pass another")
+                explicit = card.decision_certificate
+            card.decision_certificate = build_decision_certificate(None, card.metadata, explicit)
             self.sign_action(card)
         card.status = "staged"
         card.execution_result = None
@@ -980,10 +1299,27 @@ class ActionStagingEngine:
         """Run preflight checks against an Action Card and store them in ``card.verification_checks``.
 
         Permissions are the card's requirements plus its tier defaults, checked against the
-        engine's granted set. A ``granted_permissions`` argument can only narrow that set.
-        Critical cards also need dual custody, a BFT quorum, confidence >= 0.95 and a
-        singleton conformal set. Each of these is mandatory: missing evidence fails the check.
+        engine's granted set. A ``granted_permissions`` argument, and any grant narrowed for
+        this card by an earlier ``preflight_verification`` or ``execute_action`` call, can
+        only narrow that set.
+
+        Every card must be fresh (see ``max_card_age_s``), not already executed, and its
+        signed decision certificate must not record an abstention ("Decision Abstention
+        Gate"; ``escalate`` cards are exempt, since escalating is the right response to an
+        abstention). ``escalate`` cards below the critical tier are not confidence-gated.
+
+        Critical cards also need dual custody, a BFT quorum, confidence >= 0.95 and a signed
+        (v3) decision certificate whose conformal set is a singleton and is not marked
+        ``calibrated: False``. Each of these is mandatory: missing evidence fails the check.
         """
+        with self._lock:
+            return self._verify_locked(card, granted_permissions)
+
+    def _verify_locked(
+        self,
+        card: ActionCard,
+        granted_permissions: Optional[List[str]],
+    ) -> Tuple[bool, List[str]]:
         checks: List[Dict[str, Any]] = []
         error_messages: List[str] = []
 
@@ -1005,7 +1341,10 @@ class ActionStagingEngine:
         # 1. Permission check: tier defaults UNION the card's own requirements.
         granted = set(self.granted_permissions)
         if granted_permissions is not None:
-            granted &= set(granted_permissions)
+            granted &= _permission_set(granted_permissions)
+        card_grant = self._card_grants.get(card.id) if isinstance(card.id, str) else None
+        if card_grant is not None:
+            granted &= card_grant
         requested = card.required_permissions
         if isinstance(requested, (list, tuple)) and all(isinstance(p, str) for p in requested):
             required = set(_TIER_DEFAULT_PERMISSIONS.get(card.risk_tier, ())) | set(requested)
@@ -1020,16 +1359,23 @@ class ActionStagingEngine:
 
         # 2. Confidence threshold for the tier. An unknown tier has no floor and fails.
         threshold = self.RISK_CONFIDENCE_THRESHOLDS.get(card.risk_tier)
+        # Escalation below the critical tier is exempt: low confidence is the reason to escalate.
+        escalation_exempt = card.action_type == "escalate" and card.risk_tier in ("low", "medium", "high")
+        confidence_finite = _is_number(card.confidence) and math.isfinite(card.confidence)
         confidence_ok = (
             threshold is not None
-            and _is_number(card.confidence)
-            and math.isfinite(card.confidence)
-            and card.confidence >= threshold
+            and confidence_finite
+            and (escalation_exempt or card.confidence >= threshold)
         )
         if threshold is None:
             confidence_msg = f"No confidence floor is defined for risk tier {card.risk_tier!r}"
         elif not _is_number(card.confidence):
             confidence_msg = "Confidence is not numeric"
+        elif confidence_ok and escalation_exempt:
+            confidence_msg = (
+                f"Escalation at confidence {card.confidence*100:.1f}% is not confidence-gated "
+                f"below the critical tier"
+            )
         elif confidence_ok:
             confidence_msg = f"Confidence {card.confidence*100:.1f}% meets threshold {threshold*100:.1f}%"
         else:
@@ -1060,6 +1406,26 @@ class ActionStagingEngine:
             "Valid HMAC-SHA256 signature" if sig_ok
             else "Cryptographic integrity check failed: invalid or missing HMAC-SHA256 signature",
         )
+
+        # 4a. Freshness: the signed timestamp bounds how long a card can be replayed.
+        fresh_ok, fresh_msg = self._freshness(card)
+        record("Card Freshness", fresh_ok, fresh_msg)
+
+        # 4b. Replay protection: an executed id never runs again (store may be shared).
+        try:
+            replayed = isinstance(card.id, str) and bool(self.executed_id_store.seen(card.id))
+            replay_msg = (
+                f"Card id {card.id!r} was already executed" if replayed
+                else "Card id has not been executed before"
+            )
+        except Exception as exc:  # an unreachable store fails closed
+            replayed = True
+            replay_msg = f"Executed-id store unavailable: {type(exc).__name__}"
+        record("Replay Protection", not replayed, replay_msg)
+
+        # 4c. Abstention: the signed certificate must not record an abstained decision.
+        abstain_ok, abstain_msg = self._abstention_gate(card)
+        record("Decision Abstention Gate", abstain_ok, abstain_msg)
 
         if card.risk_tier == "critical":
             # 5. Dual custody: a pre-registered co-signer, distinct from the persona, whose
@@ -1106,21 +1472,64 @@ class ActionStagingEngine:
                 else f"Confidence is below the required {critical_floor:.2f} for the critical tier",
             )
 
-            # 8. Conformal singleton gate: mandatory. A missing certificate fails the check.
-            conformal_info = card.metadata.get("conformal_set")
-            if conformal_info is None:
-                singleton_ok = False
-                singleton_msg = "No conformal set certificate attached; critical actions require a singleton set"
-            else:
-                singleton_ok = isinstance(conformal_info, dict) and conformal_info.get("is_singleton") is True
-                singleton_msg = (
-                    "Conformal set is singleton (unambiguous decision)" if singleton_ok
-                    else "Conformal set is non-singleton or empty"
-                )
+            # 8. Conformal singleton gate: mandatory, read only from the SIGNED certificate.
+            #    Metadata is unsigned and is never consulted here.
+            singleton_ok, singleton_msg = self._conformal_gate(card)
             record("Conformal Singleton Gate", singleton_ok, singleton_msg)
 
         card.verification_checks = checks
         return (not error_messages), error_messages
+
+    def _freshness(self, card: ActionCard) -> Tuple[bool, str]:
+        stamp = card.timestamp
+        if not _is_number(stamp) or not math.isfinite(stamp):
+            return False, "Card timestamp is not a finite number"
+        now = time.time()
+        if stamp > now + MAX_FUTURE_SKEW_S:
+            return False, f"Card timestamp is {stamp - now:.0f}s in the future (allowed skew {MAX_FUTURE_SKEW_S:.0f}s)"
+        if self.max_card_age_s is None:
+            return True, "Card age limit disabled"
+        age = now - stamp
+        if age > self.max_card_age_s:
+            return False, f"Card is {age:.0f}s old, older than the {self.max_card_age_s:.0f}s maximum"
+        return True, f"Card age {max(age, 0.0):.0f}s is within the {self.max_card_age_s:.0f}s maximum"
+
+    @staticmethod
+    def _abstention_gate(card: ActionCard) -> Tuple[bool, str]:
+        certificate = card.decision_certificate
+        if certificate is None:
+            return True, "Legacy eos-action-v2 card: no decision certificate, no abstention recorded"
+        if not isinstance(certificate, dict):
+            return False, "Decision certificate is malformed"
+        abstained = certificate.get("abstained")
+        if abstained is False:
+            return True, "Decision did not abstain"
+        reasons = certificate.get("abstention_reasons")
+        detail = f" ({', '.join(map(str, reasons))})" if isinstance(reasons, list) and reasons else ""
+        if card.action_type == "escalate":
+            return True, f"Decision abstained{detail}; escalation is the permitted response"
+        if abstained is True:
+            return False, f"Decision abstained{detail}; an abstained decision cannot be executed"
+        return False, "Decision certificate has no valid abstention marker"
+
+    @staticmethod
+    def _conformal_gate(card: ActionCard) -> Tuple[bool, str]:
+        certificate = card.decision_certificate
+        if certificate is None:
+            return False, "Critical actions require a signed decision certificate (eos-action-v3); legacy card has none"
+        if not isinstance(certificate, dict):
+            return False, "Decision certificate is malformed"
+        conformal = certificate.get("conformal_set")
+        if conformal is None:
+            return False, "No conformal set in the decision certificate; critical actions require a singleton set"
+        if not isinstance(conformal, dict):
+            return False, "Conformal set in the decision certificate is malformed"
+        if conformal.get("calibrated") is False:
+            return False, "Conformal set is uncalibrated; critical actions require a calibrated singleton set"
+        size = conformal.get("set_size")
+        if conformal.get("is_singleton") is not True or (size is not None and size != 1):
+            return False, "Conformal set is non-singleton or empty"
+        return True, "Conformal set is singleton (unambiguous decision)"
 
     def preflight_verification(
         self,
@@ -1131,16 +1540,34 @@ class ActionStagingEngine:
         """Run preflight verification on a staged Action Card by card ID.
 
         A pass sets the card to approved and binds that approval to the card's current
-        signature. A failure revokes any earlier approval.
+        signature. A failure revokes any earlier approval. A ``granted_permissions`` list is
+        remembered for the card (intersected with any earlier one), so a narrowed grant also
+        binds later approval and execution; it can never be widened again.
         """
+        with self._lock:
+            return self._preflight_locked(card_id, granted_permissions, ballots)
+
+    def _narrow_card_grant(self, card_id: str, granted_permissions: Any) -> None:
+        narrowed = _permission_set(granted_permissions)
+        previous = self._card_grants.get(card_id)
+        self._card_grants[card_id] = narrowed if previous is None else previous & narrowed
+
+    def _preflight_locked(
+        self,
+        card_id: str,
+        granted_permissions: Optional[List[str]],
+        ballots: Optional[List[Dict[str, Any]]],
+    ) -> Dict[str, Any]:
         card = self.staged_cards.get(card_id)
         if card is None:
             raise KeyError(f"ActionCard with id '{card_id}' not found in staged pool.")
 
+        if granted_permissions is not None:
+            self._narrow_card_grant(card_id, granted_permissions)
         if ballots is not None:
             card.metadata["ballots"] = list(ballots) if isinstance(ballots, (list, tuple)) else ballots
 
-        allowed, errors = self.verify_action(card, granted_permissions=granted_permissions)
+        allowed, errors = self.verify_action(card)
         if allowed:
             card.status = "approved"
             card.metadata["preflight_verified_at"] = time.time()
@@ -1179,6 +1606,16 @@ class ActionStagingEngine:
 
         The voter must be registered with the BFT engine and must present the registered key.
         """
+        with self._lock:
+            return self._collect_ballot_locked(card_id, voter_agent_id, vote, secret_key)
+
+    def _collect_ballot_locked(
+        self,
+        card_id: str,
+        voter_agent_id: str,
+        vote: bool,
+        secret_key: Union[bytes, str],
+    ) -> Dict[str, Any]:
         card = self.staged_cards.get(card_id)
         if card is None:
             raise KeyError(f"ActionCard with id '{card_id}' not found in staged pool.")
@@ -1197,6 +1634,7 @@ class ActionStagingEngine:
         """Move a card out of the staged pool into history and drop any approval."""
         self.staged_cards.pop(card.id, None)
         self._preflight_passed.pop(card.id, None)
+        self._card_grants.pop(card.id, None)
         self.history.append(card)
 
     def approve_action(self, card_id: str, approver: str = "SystemSupervisor") -> Optional[ActionCard]:
@@ -1205,6 +1643,10 @@ class ActionStagingEngine:
         Returns None for an unknown id. Raises PermissionError when the card has not passed
         preflight verification for its current revision, or no longer passes it.
         """
+        with self._lock:
+            return self._approve_locked(card_id, approver)
+
+    def _approve_locked(self, card_id: str, approver: str) -> Optional[ActionCard]:
         card = self.staged_cards.get(card_id)
         if card is None:
             return None
@@ -1224,33 +1666,87 @@ class ActionStagingEngine:
 
     def reject_action(self, card_id: str, reason: str = "User declined") -> Optional[ActionCard]:
         """Reject a staged Action Card. Returns None for an unknown id."""
-        card = self.staged_cards.get(card_id)
-        if card is None:
-            return None
-        card.status = "rejected"
-        card.metadata["rejection_reason"] = reason
-        card.metadata["rejected_at"] = time.time()
-        self._retire(card)
-        self.merkle_ledger.record_event(card, "reject")
-        return card
+        with self._lock:
+            card = self.staged_cards.get(card_id)
+            if card is None:
+                return None
+            card.status = "rejected"
+            card.metadata["rejection_reason"] = reason
+            card.metadata["rejected_at"] = time.time()
+            self._retire(card)
+            self.merkle_ledger.record_event(card, "reject")
+            return card
 
     def execute_action(
         self,
         card_id: str,
         executor_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         bypass_verification: bool = False,
+        granted_permissions: Optional[List[str]] = None,
+        require_approval: bool = False,
     ) -> ActionCard:
         """Execute a staged Action Card.
 
         Preflight verification is re-run on every execution, so a card changed after approval
         is refused. ``bypass_verification=True`` skips that re-run and is recorded in the card's
-        metadata. Executing an id that has already run raises RuntimeError.
+        metadata. ``granted_permissions`` narrows the grant for this card (as in
+        ``preflight_verification``; an earlier narrowed grant always applies).
+        ``require_approval=True`` raises PermissionError, leaving the card staged, unless the
+        card passed preflight for its current signature.
+
+        The card is claimed atomically under the engine lock (removed from the staged pool and
+        its id recorded in the executed-id store) before the executor runs outside the lock,
+        so concurrent calls execute it at most once. Executing an id that has already been
+        claimed, in this engine or any engine sharing the store, raises RuntimeError. An
+        executor that raises still consumes the id.
         """
-        if card_id in self._executed_ids:
+        with self._lock:
+            card, claimed = self._claim_for_execution(
+                card_id, bypass_verification, granted_permissions, require_approval
+            )
+            if not claimed:
+                return card
+
+        try:
+            if executor_fn is not None:
+                result = executor_fn(card.payload)
+            else:
+                result = {"status": "success", "executed_action": card.title, "payload": card.payload}
+            card.status = "executed"
+            card.execution_result = result
+        except Exception as exc:
+            card.status = "failed"
+            card.execution_result = {"error": str(exc)}
+        finally:
+            if card.status != "executed" and card.status != "failed":
+                card.status = "failed"
+                card.execution_result = {"error": "execution interrupted"}
+            with self._lock:
+                self.history.append(card)
+                self._record_execution_event(card)
+        return card
+
+    def _claim_for_execution(
+        self,
+        card_id: str,
+        bypass_verification: bool,
+        granted_permissions: Optional[List[str]],
+        require_approval: bool,
+    ) -> Tuple[ActionCard, bool]:
+        """Under the lock: verify and claim the card (``(card, True)``), or retire it as failed
+        (``(card, False)``). Raises on a replayed or unknown id, or missing approval."""
+        store = self.executed_id_store
+        if store.seen(card_id):
             raise RuntimeError(f"ActionCard '{card_id}' has already been executed")
         card = self.staged_cards.get(card_id)
         if card is None:
             raise KeyError(f"ActionCard with id '{card_id}' not found in staged pool.")
+        if granted_permissions is not None:
+            self._narrow_card_grant(card_id, granted_permissions)
+        if require_approval:
+            recorded = self._preflight_passed.get(card_id)
+            if recorded is None or recorded != card.signature:
+                raise PermissionError(f"ActionCard '{card_id}' has not passed preflight verification")
 
         if bypass_verification:
             card.metadata["verification_bypassed"] = True
@@ -1261,30 +1757,22 @@ class ActionStagingEngine:
                 card.execution_result = {"error": "Verification failed", "details": errors}
                 self._retire(card)
                 self._record_execution_event(card)
-                return card
+                return card, False
 
-        # The card leaves the staged pool before the executor runs, so a re-entrant call
-        # cannot execute it a second time.
-        self.staged_cards.pop(card_id, None)
+        claim = getattr(store, "claim", None)
+        if callable(claim):
+            claimed = bool(claim(card_id))
+        else:
+            claimed = not store.seen(card_id)
+            if claimed:
+                store.add(card_id)
+        if not claimed:
+            raise RuntimeError(f"ActionCard '{card_id}' has already been executed")
+        if self.staged_cards.pop(card_id, None) is not card:
+            raise RuntimeError(f"ActionCard '{card_id}' was claimed concurrently")  # unreachable under the lock
         self._preflight_passed.pop(card_id, None)
-        try:
-            if executor_fn is not None:
-                result = executor_fn(card.payload)
-            else:
-                result = {"status": "success", "executed_action": card.title, "payload": card.payload}
-            card.status = "executed"
-            card.execution_result = result
-            self._executed_ids.add(card_id)
-        except Exception as exc:
-            card.status = "failed"
-            card.execution_result = {"error": str(exc)}
-        finally:
-            if card.status not in ("executed", "failed"):
-                card.status = "failed"
-                card.execution_result = {"error": "execution interrupted"}
-            self.history.append(card)
-            self._record_execution_event(card)
-        return card
+        self._card_grants.pop(card_id, None)
+        return card, True
 
     def _record_execution_event(self, card: ActionCard) -> None:
         """Record the card's execute event once and keep its leaf position on the card."""
@@ -1295,8 +1783,10 @@ class ActionStagingEngine:
 
     def get_staged_cards(self) -> List[ActionCard]:
         """Return all currently staged cards."""
-        return list(self.staged_cards.values())
+        with self._lock:
+            return list(self.staged_cards.values())
 
     def get_history(self) -> List[ActionCard]:
         """Return history of all processed cards."""
-        return list(self.history)
+        with self._lock:
+            return list(self.history)
