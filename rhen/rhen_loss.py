@@ -131,6 +131,7 @@ def compute_permutation_invariance_loss(
     permutation: Optional[List[int]] = None,
     kv_latent: Optional[torch.Tensor] = None,
     reduction: str = "batchmean",
+    kv_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Candidate Option Permutation Invariance Loss (L_perm).
 
@@ -155,7 +156,12 @@ def compute_permutation_invariance_loss(
         permutation: Candidate index permutation (defaults to a random draw).
         kv_latent: Optional ``[B, S, H]`` MLA Key/Value latent for DLHP probing.
         reduction: ``"batchmean"``, ``"sum"`` or ``"none"``.
+        kv_mask: Optional ``[B, S]`` bool mask of the valid ``kv_latent`` positions (a
+            collated batch pads shorter states); passed to the head only when given.
     """
+    kv_kwargs = {"kv_latent": kv_latent}
+    if kv_mask is not None:
+        kv_kwargs["kv_mask"] = kv_mask
     # Normalize option representations to [B, K, H] to match the pointer head.
     if isinstance(option_reprs, list):
         option_reprs = pointer_head.fuse_layers(
@@ -184,13 +190,13 @@ def compute_permutation_invariance_loss(
     inv_idx = torch.as_tensor(inverse, device=option_reprs.device, dtype=torch.long)
 
     p_original = pointer_head(
-        q_repr, option_reprs, kv_latent=kv_latent, return_details=True
+        q_repr, option_reprs, return_details=True, **kv_kwargs
     )["probabilities"]
     p_permuted = pointer_head(
         q_repr,
         option_reprs.index_select(1, perm_idx),
-        kv_latent=kv_latent,
         return_details=True,
+        **kv_kwargs,
     )["probabilities"].index_select(1, inv_idx)
 
     p = p_original.clamp_min(DEFAULT_PERM_EPS)
@@ -416,7 +422,16 @@ def compute_rhen_multi_task_loss(
         ):
             start_logits = res.get("start_logits", None)
             end_logits = res.get("end_logits", None)
-            tgt_start, tgt_end = label if isinstance(label, tuple) else (0, 0)
+            # Extract labels are [start, end] (a list once read from JSON) or (start, end).
+            if not isinstance(label, (list, tuple)) or len(label) != 2:
+                raise ValueError(
+                    f"extract label for branch {branch_idx} must be a [start, end] pair, got {label!r}"
+                )
+            if not all(isinstance(x, int) and not isinstance(x, bool) for x in label):
+                raise TypeError(
+                    f"extract label for branch {branch_idx} must hold two integers, got {label!r}"
+                )
+            tgt_start, tgt_end = int(label[0]), int(label[1])
             if start_logits is not None and end_logits is not None:
                 t_s = torch.tensor([tgt_start], device=device, dtype=torch.long)
                 t_e = torch.tensor([tgt_end], device=device, dtype=torch.long)
@@ -475,13 +490,20 @@ def compute_rhen_multi_task_loss(
             loss_breakdown[f"b{branch_idx}_score_rps"] = rps_loss.item()
 
     # 7. Slot orthogonality - prevents latent decision-slot collapse.
-    rhen_engine = getattr(getattr(model, "recurrent_core", None), "rhen", None)
+    # ``_core_block`` looks through the selective-checkpointing wrapper; reading
+    # ``recurrent_core.rhen`` on a wrapped core finds nothing and drops these terms (M-08).
+    core_block = getattr(model, "_core_block", None)
+    if core_block is None:
+        core_block = getattr(model, "recurrent_core", None)
+    rhen_engine = getattr(core_block, "rhen", None)
     if rhen_engine is not None:
         ortho_loss = rhen_engine.compute_ortho_loss() * rhen_engine.ortho_loss_coef
         total_loss = total_loss + ortho_loss
         loss_breakdown["rhen_ortho"] = ortho_loss.item()
 
     pointer_head = getattr(rhen_engine, "pointer_head", None)
+    if pointer_head is None:
+        pointer_head = getattr(model, "fallback_pointer_head", None)
 
     # 8. Direct Decision Preference Optimization (DDPO) on latent pointer scores.
     #    Preference pairs reference candidate indices inside the first branch that
@@ -548,6 +570,7 @@ def compute_rhen_multi_task_loss(
                         opt_layers,
                         permutation=None,
                         kv_latent=res.get("kv_state_latent", None),
+                        kv_mask=res.get("kv_state_mask", None),
                     )
                 )
         if perm_losses:

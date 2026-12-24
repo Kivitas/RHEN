@@ -171,31 +171,58 @@ class EOSTokenizer:
 # Alias for backward compatibility
 EOS100kTokenizer = EOSTokenizer
 
+# The default-path tokenizer (kept under its historical name) and one cached instance per
+# resolved tokenizer path.
 _GLOBAL_TOKENIZER: Optional[EOSTokenizer] = None
+_TOKENIZER_CACHE: Dict[str, EOSTokenizer] = {}
+
+
+def _tokenizer_cache_key(path: str) -> str:
+    return os.path.realpath(os.path.abspath(os.path.expanduser(str(path))))
+
 
 def get_tokenizer(pretrained_model_name_or_path: str = DEFAULT_TOKENIZER_DIR) -> EOSTokenizer:
-    """Returns singleton EOSTokenizer instance."""
+    """Returns the cached EOSTokenizer for ``pretrained_model_name_or_path``.
+
+    Each tokenizer path gets its own instance, built on first use; the default path
+    returns the bundled tokenizer.
+    """
     global _GLOBAL_TOKENIZER
-    if _GLOBAL_TOKENIZER is None:
-        _GLOBAL_TOKENIZER = EOSTokenizer(pretrained_model_name_or_path)
-    return _GLOBAL_TOKENIZER
+    key = _tokenizer_cache_key(pretrained_model_name_or_path)
+    tok = _TOKENIZER_CACHE.get(key)
+    if tok is None:
+        tok = EOSTokenizer(pretrained_model_name_or_path)
+        _TOKENIZER_CACHE[key] = tok
+    if key == _tokenizer_cache_key(DEFAULT_TOKENIZER_DIR):
+        _GLOBAL_TOKENIZER = tok
+    return tok
 
 
 def build_custom_bpe_tokenizer(
     text_corpus_files: List[str],
     vocab_size: int = 50257,
-    save_path: str = DEFAULT_TOKENIZER_DIR
+    save_path: Optional[str] = None,
 ) -> EOSTokenizer:
     """
     Trains a custom BPE tokenizer using HuggingFace Tokenizers and registers Rhen delimiters.
 
-    Failures are logged and re-raised; there is no silent fallback to another tokenizer.
+    ``save_path`` is required and must not be the bundled ``tokenizer_assets`` directory,
+    which this would otherwise overwrite. Failures are logged and re-raised; there is no
+    silent fallback to another tokenizer.
     """
+    if save_path is None or not str(save_path).strip():
+        raise ValueError("build_custom_bpe_tokenizer requires an explicit save_path")
+    if _tokenizer_cache_key(save_path) == _tokenizer_cache_key(DEFAULT_TOKENIZER_DIR):
+        raise ValueError(
+            f"save_path '{save_path}' is the bundled tokenizer directory; choose another directory"
+        )
     try:
-        from tokenizers import Tokenizer, models, normalizers, pre_tokenizers, trainers
+        from tokenizers import Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
         tokenizer = Tokenizer(models.BPE(unk_token="<|endoftext|>"))
         tokenizer.normalizer = normalizers.NFKC()
         tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        # Without the ByteLevel decoder, decode() keeps the byte markers ("Ġworld").
+        tokenizer.decoder = decoders.ByteLevel()
         special_tokens = ["<|endoftext|>", "<|pad|>"] + RHEN_SPECIAL_TOKENS
         trainer = trainers.BpeTrainer(
             vocab_size=vocab_size,
@@ -205,7 +232,10 @@ def build_custom_bpe_tokenizer(
         tokenizer.train(text_corpus_files, trainer)
         os.makedirs(save_path, exist_ok=True)
         tokenizer.save(os.path.join(save_path, "tokenizer.json"))
-        return EOSTokenizer(save_path)
+        built = EOSTokenizer(save_path)
+        # A rebuilt tokenizer replaces any cached instance for that path.
+        _TOKENIZER_CACHE[_tokenizer_cache_key(save_path)] = built
+        return built
     except Exception:
         logger.exception(
             "Custom BPE tokenizer build failed (corpus=%s, save_path='%s'); re-raising.",

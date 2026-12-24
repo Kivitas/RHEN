@@ -109,13 +109,23 @@ def split_parameters(model: torch.nn.Module) -> Tuple[List[torch.nn.Parameter], 
     """Partitions trainable parameters into (muon_2d, adamw_decayed, adamw_no_decay).
 
     Muon gets only true Linear 2D matrices. Embedding tables (token embeddings,
-    tied LM head, LoRA step adapters) always stay with AdamW regardless of rank,
-    together with norms/biases/scalars (no weight decay).
+    tied LM head, LoRA step adapters) and the output head (tied or not) always stay
+    with AdamW regardless of rank, together with norms/biases/scalars (no weight decay).
     """
     embedding_param_ids = set()
     for m in model.modules():
         if isinstance(m, torch.nn.Embedding):
             embedding_param_ids.update(id(p) for p in m.parameters(recurse=False))
+    # An untied lm_head is an nn.Linear, but Muon guidance keeps the output head on AdamW
+    # (and Newton-Schulz on a vocab x hidden matrix every step is expensive).
+    get_out = getattr(model, "get_output_embeddings", None)
+    try:
+        out_head = get_out() if callable(get_out) else None
+    except NotImplementedError:
+        out_head = None
+    out_weight = getattr(out_head, "weight", None)
+    if isinstance(out_weight, torch.nn.Parameter):
+        embedding_param_ids.add(id(out_weight))
 
     muon_params: List[torch.nn.Parameter] = []
     adamw_decay: List[torch.nn.Parameter] = []

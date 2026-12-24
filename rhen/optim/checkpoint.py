@@ -13,7 +13,14 @@ the ``"step"`` balance update mode with checkpointing (see ``SharedExpertFineGra
 """
 
 # (module attribute path, state attribute) pairs carried across loop steps.
-_LOOP_STATE_ATTRS = (("ssm_highway", "memory_state"), ("titans_memory", "memory_matrix"))
+# The Rhen engine's hypothesis slots and its trajectory buffer (a list that each step
+# appends to) are carried the same way.
+_LOOP_STATE_ATTRS = (
+    ("ssm_highway", "memory_state"),
+    ("titans_memory", "memory_matrix"),
+    ("rhen", "_active_slots"),
+    ("rhen", "trajectory_buffer"),
+)
 
 import torch
 import torch.nn as nn
@@ -42,13 +49,16 @@ class CheckpointedRecurrentCore(nn.Module):
         for module_name, attr in _LOOP_STATE_ATTRS:
             module = getattr(self.core, module_name, None)
             if module is not None:
-                snapshot.append((module, attr, getattr(module, attr, None)))
+                value = getattr(module, attr, None)
+                if isinstance(value, list):
+                    value = list(value)  # the step appends to the live list
+                snapshot.append((module, attr, value))
         return snapshot
 
     @staticmethod
     def _restore_loop_state(snapshot) -> None:
         for module, attr, value in snapshot:
-            setattr(module, attr, value)
+            setattr(module, attr, list(value) if isinstance(value, list) else value)
 
     def forward(self, *args, **kwargs):
         if self.gradient_checkpointing and self.training:
