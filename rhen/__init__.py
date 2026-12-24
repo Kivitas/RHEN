@@ -83,6 +83,9 @@ from .agent_tools import (
     MerkleActionLedger,
     BFTConsensusEngine,
     canonical_payload_json,
+    ExecutedIdStore,
+    InMemoryExecutedIdStore,
+    build_decision_certificate,
 )
 
 # 6. Conformal Calibration & Meta-Cognition
@@ -202,6 +205,9 @@ __all__ = [
     "MerkleActionLedger",
     "BFTConsensusEngine",
     "canonical_payload_json",
+    "ExecutedIdStore",
+    "InMemoryExecutedIdStore",
+    "build_decision_certificate",
     "ConformalPredictionEngine",
     "AdaptiveConformalEngine",
     "EnergyOODDetector",

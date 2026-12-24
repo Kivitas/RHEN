@@ -7,10 +7,8 @@ from dataclasses import dataclass
 from itertools import combinations
 from typing import Any, Callable, Dict, List, Optional
 
-from .rhen import (
-    ABSTAIN, ANSWER, NEED_CLARIFICATION, AbstentionVerdict, Choice, ChoiceResult,
-    JointChoice, JointChoiceResult, Noul, NoulResult,
-)
+from .abstention import ABSTAIN, ANSWER, NEED_CLARIFICATION, AbstentionVerdict
+from .primitives import Choice, ChoiceResult, JointChoice, JointChoiceResult, Noul, NoulResult
 from .rhen_packer import PackedRhenSequence
 
 
