@@ -129,12 +129,18 @@ class ReplayAndExpiryTests(unittest.TestCase):
             second.execute_action(copy.id, lambda p: runs.append(1) or {})
         self.assertEqual(runs, [])
 
-    def test_without_shared_store_a_fresh_engine_is_independent(self):
+    def test_default_store_refuses_reexecution_in_the_same_engine_only(self):
         first = make_engine()
         card = stage_medium(first)
+        blob = card.to_json()
         first.execute_action(card.id)
         with self.assertRaises(RuntimeError):
             first.execute_action(card.id)
+        # Documented T2 behaviour: the default store is per engine, so a fresh engine with
+        # its own store accepts the replay while the card is within max_card_age_s.
+        second = make_engine()
+        replay = second.stage_action(ActionCard.from_json(blob))
+        self.assertEqual(second.execute_action(replay.id).status, "executed")
 
     def test_custom_store_with_seen_and_add_only(self):
         class Store:
@@ -354,10 +360,47 @@ class AbstentionGateTests(unittest.TestCase):
         self.assertTrue(result["allowed"])
         self.assertIn("Decision Abstention Gate", [c["name"] for c in result["checks"]])
 
-    def test_abstained_decision_may_still_escalate(self):
+    def test_abstained_escalate_card_fails_the_gate(self):
         engine = make_engine()
         card = engine.stage_action(abstained_choice(), action_type="escalate", payload={})
-        self.assertEqual(engine.execute_action(card.id).status, "executed")
+        self.assertIn("Decision Abstention Gate", failing(engine.preflight_verification(card.id)))
+        runs = []
+        self.assertEqual(engine.execute_action(card.id, lambda p: runs.append(1) or {}).status, "failed")
+        self.assertEqual(runs, [])
+
+    def test_uncoercible_should_abstain_fails_closed(self):
+        class Flag:
+            def __bool__(self):
+                raise ValueError("ambiguous")
+
+        engine = make_engine()
+        card = engine.stage_action({"confidence": 0.9, "should_abstain": Flag()}, payload={}, risk_tier="medium")
+        self.assertIs(card.decision_certificate["abstained"], True)
+        self.assertIn("Decision Abstention Gate", failing(engine.preflight_verification(card.id)))
+
+    def test_should_abstain_is_not_read_under_the_engine_lock(self):
+        engine = make_engine()
+        holder = {}
+
+        class Result:
+            confidence = 0.9
+
+            @property
+            def should_abstain(self):
+                # Probe the engine lock from another thread (an RLock held here would block it).
+                def probe():
+                    got = engine._lock.acquire(timeout=1)
+                    holder["free"] = got
+                    if got:
+                        engine._lock.release()
+
+                t = threading.Thread(target=probe)
+                t.start()
+                t.join(5)
+                return False
+
+        engine.stage_action(Result(), payload={}, risk_tier="medium")
+        self.assertTrue(holder["free"], "should_abstain was evaluated while the engine lock was held")
 
 
 class GrantBindingTests(unittest.TestCase):
@@ -403,10 +446,24 @@ class EscalationTests(unittest.TestCase):
         card = engine.stage_action({"confidence": 0.3}, action_type="escalate", payload={})
         self.assertEqual(engine.execute_action(card.id).status, "executed")
 
-    def test_escalate_with_explicit_high_tier_and_low_confidence(self):
+    def test_escalate_with_explicit_tier_keeps_the_floor(self):
         engine = make_engine()
-        card = engine.stage_action({"confidence": 0.1}, action_type="escalate", payload={}, risk_tier="high")
-        self.assertTrue(engine.preflight_verification(card.id)["allowed"])
+        for tier in ("low", "medium", "high"):
+            card = engine.stage_action({"confidence": 0.1}, action_type="escalate", payload={}, risk_tier=tier)
+            self.assertIs(card.decision_certificate["risk_tier_inferred"], False)
+            self.assertIn(f"Confidence Threshold Check ({tier.upper()})",
+                          failing(engine.preflight_verification(card.id)))
+
+    def test_caller_cannot_claim_an_inferred_tier(self):
+        engine = make_engine()
+        card = engine.stage_action({"confidence": 0.1}, action_type="escalate", payload={}, risk_tier="high",
+                                   decision_certificate={"risk_tier_inferred": True})
+        self.assertIs(card.decision_certificate["risk_tier_inferred"], False)
+        self.assertFalse(engine.preflight_verification(card.id)["allowed"])
+        unsigned = ActionCard(id="act-esc-1", title="t", action_type="escalate", risk_tier="medium",
+                              confidence=0.1, payload={}, decision_certificate={"risk_tier_inferred": True})
+        engine.stage_action(unsigned)
+        self.assertFalse(engine.preflight_verification(unsigned.id)["allowed"])
 
     def test_critical_escalation_keeps_the_confidence_floor(self):
         engine = critical_engine()
