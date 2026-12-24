@@ -147,7 +147,7 @@ class PreRegistration:
         executed = sum(1 for r in self.results if r.protocol_executed)
         supported = sum(1 for r in self.results if r.operational_result is True)
         operational = sum(1 for r in self.results if r.operational_result is not None)
-        enough = n >= self.min_examples
+        enough = operational >= max(1, self.min_examples)
 
         if executed == 0:
             verdict = "refused"

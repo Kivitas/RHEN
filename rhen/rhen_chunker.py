@@ -355,31 +355,8 @@ class SemanticBoundaryChunker:
                 _log_tokenizer_fallback_once(exc)
         return max(1, int(len(text) / _CHARS_PER_TOKEN))
 
-    def _fits(self, text: str) -> bool:
-        return self.count_tokens(text) <= self.max_chunk_tokens
-
-    def _fits_with_overlap(self, lines: Sequence[str], start: int, end: int) -> bool:
-        """Whether ``lines[start:end]`` fits ``C_max`` once overlap is prepended.
-
-        Adjacent chunks share up to ``C_overlap`` tokens, so a window that fits on
-        its own can still overflow once its predecessor's tail is re-attached.
-        Planning against the *post-overlap* size is what keeps the final chunks
-        inside the budget rather than discovering the overflow after assembly.
-        """
-        body = "\n".join(lines[start:end])
-        if not self._fits(body):
-            return False
-        if start == 0 or self.overlap_tokens <= 0:
-            return True
-        overlap = self._overlap_prefix(lines, start)
-        return self.count_tokens(overlap + "\n" + body) <= self.max_chunk_tokens
-
-    def _overlap_prefix(self, lines: Sequence[str], start: int) -> str:
-        """The text that will be prepended to the chunk starting at ``start``."""
-        n = self._overlap_lines(lines)
-        if n <= 0:
-            return ""
-        return "\n".join(lines[max(0, start - n) : start])
+    def _fits(self, lines: Sequence[str], start: int, end: int) -> bool:
+        return self.count_tokens("\n".join(lines[start:end])) <= self.max_chunk_tokens
 
     # -- public API ---------------------------------------------------------------
 
@@ -395,11 +372,9 @@ class SemanticBoundaryChunker:
             return []
 
         lines = text.splitlines()
-        boundaries = find_semantic_boundaries(text)
-        # Always allow a cut at line 0, and the final chunk is the tail.
-        cut_points = self._plan_cuts(lines, boundaries)
+        windows = self._plan_windows(lines, find_semantic_boundaries(text))
 
-        if not cut_points:
+        if len(windows) == 1:
             return [
                 Chunk(
                     index=0,
@@ -412,7 +387,7 @@ class SemanticBoundaryChunker:
                 )
             ]
 
-        return self._assemble(lines, cut_points, text)
+        return self._assemble(lines, windows)
 
     def chunk_text(self, text: str) -> List[str]:
         """Convenience wrapper returning only the chunk payloads."""
@@ -431,143 +406,104 @@ class SemanticBoundaryChunker:
 
     # -- internals ----------------------------------------------------------------
 
-    def _plan_cuts(
+    def _plan_windows(
         self,
         lines: Sequence[str],
         boundaries: List[Tuple[int, str]],
-    ) -> List[Tuple[int, str]]:
-        """Choose the ordered line indices at which to start a new chunk.
+    ) -> List[Tuple[int, int, int, str]]:
+        """Plan ``(start, cut, end, strength)`` windows, one per chunk.
 
-        Greedily accumulate whole structural units until adding the next one would
-        exceed ``C_max``. When *no* boundary is available before the budget is
-        exhausted, the window is force-cut at the budget line: refusing to split at
-        all would silently violate ``C_max``, and violating it visibly is far
-        better than quietly returning an oversized window. The forced cut is
-        recorded as ``"forced"`` so callers can distinguish the two cases.
+        ``lines[cut:end]`` is the new content of a chunk and ``lines[start:cut]``
+        the overlap repeated from before it. Each window takes as many lines as
+        fit in ``C_max`` and ends at the last semantic boundary among them. With
+        no boundary in reach it is cut at the budget line and marked ``"forced"``.
+        A fenced block is never cut. The only windows over budget are a single
+        line or a single fenced block that does not fit by itself; those carry no
+        overlap.
         """
-        if not lines:
-            return []
+        n = len(lines)
+        bmap = dict(boundaries)
+        # Line index -> end of the fence it would cut in two.
+        inside = {i: end + 1 for start, end in find_fenced_blocks(lines) for i in range(start + 1, end + 1)}
+        fence_ends = {start: end + 1 for start, end in find_fenced_blocks(lines)}
 
-        # Boundary line indices, excluding line 0 (document start).
-        bmap = {idx: strength for idx, strength in boundaries if idx > 0}
-        boundary_lines = sorted(bmap)
-        fences = find_fenced_blocks(lines)
+        windows: List[Tuple[int, int, int, str]] = []
+        cursor = 0
+        strength = "hard"
+        while cursor < n:
+            unit_end = fence_ends.get(cursor, cursor + 1)
+            start = self._overlap_start(lines, cursor, inside)
+            # Overlap gives way before the first unit of new content does.
+            while start < cursor and not self._fits(lines, start, unit_end):
+                start = inside.get(start + 1, start + 1)
 
-        cuts: List[Tuple[int, str]] = []
-        window_start = 0
-
-        for b_idx in boundary_lines:
-            # A fenced block is one atomic unit, so a cut on *either* of its
-            # delimiters is relocated past the whole block. Without this, cutting
-            # on the closing fence would emit a chunk with an unbalanced ```.
-            b_idx = self._push_past_fence(b_idx, fences, len(lines))
-            if b_idx <= window_start:
-                continue  # no forward progress; skip rather than loop
-
-            if self._fits_with_overlap(lines, window_start, b_idx + 1):
-                continue
-            # This boundary is the first one past the budget: cut here (hard beats
-            # soft beats forced) so the window never spans a structural unit.
-            strength = bmap.get(b_idx, "forced")
-            if strength == "soft":
-                # Prefer a later hard boundary if one is close, so we cut on
-                # structure rather than on a blank line mid-construct.
-                strength = self._nearby_hard(bmap, b_idx) or "soft"
-            cuts.append((b_idx, strength))
-            window_start = b_idx
-
-        # Trailing remainder.
-        if self._fits_with_overlap(lines, window_start, len(lines)):
-            return cuts
-
-        # The tail is over budget: force-cut it at the budget line, repeatedly.
-        cursor = window_start
-        while True:
-            budget_line = self._budget_line(lines, cursor)
-            if budget_line is None or budget_line >= len(lines):
-                break
-            # A code block is indivisible: push the cut past the closing fence so
-            # the window never lands mid-listing. A single oversized block then
-            # yields one oversized chunk, which is the honest outcome -- better a
-            # visibly large chunk than silently invalid code.
-            budget_line = self._push_past_fence(budget_line, fences, len(lines))
-            cuts.append((budget_line, "forced"))
-            if budget_line <= cursor:
-                break
-            cursor = budget_line
-            if cursor >= len(lines):
+            limit = self._furthest_fit(lines, start, cursor)
+            if limit >= n:
+                windows.append((start, cursor, n, strength))
                 break
 
-        return cuts
+            end = next((c for c in range(limit, cursor, -1) if c not in inside and c in bmap), None)
+            if end is None:
+                end = next((c for c in range(limit, cursor, -1) if c not in inside), unit_end)
+                next_strength = "forced"
+            else:
+                next_strength = bmap[end]
+                if next_strength == "soft":
+                    # Prefer a hard boundary shortly before the soft one.
+                    for c in range(end - 1, max(cursor, end - 9), -1):
+                        if c not in inside and bmap.get(c) == "hard":
+                            end, next_strength = c, "hard"
+                            break
+            windows.append((start, cursor, end, strength))
+            cursor, strength = end, next_strength
 
-    @staticmethod
-    def _push_past_fence(line_idx: int, fences: Sequence[Tuple[int, int]], n_lines: int) -> int:
-        """Move a cut anywhere inside (or on either delimiter of) a fenced block
-        to just past that block's closing fence.
+        return windows
 
-        The comparison is inclusive on both ends: a cut landing exactly on the
-        *closing* fence would otherwise emit a chunk with an unbalanced ````` ``,
-        which is just as broken as cutting mid-listing.
+    def _furthest_fit(self, lines: Sequence[str], start: int, cursor: int) -> int:
+        """Largest ``end > cursor`` such that ``lines[start:end]`` fits ``C_max``.
+
+        Returns ``cursor`` when not even one line of new content fits. Gallops and
+        then bisects, so long documents do not pay one tokenizer call per line.
         """
-        for start, end in fences:
-            if start <= line_idx <= end:
-                return min(end + 1, n_lines)
-        return line_idx
+        n = len(lines)
+        good, bad, step = cursor, n + 1, 1
+        while good < n:
+            probe = min(n, good + step)
+            if not self._fits(lines, start, probe):
+                bad = probe
+                break
+            good, step = probe, step * 2
+        while bad <= n and bad - good > 1:
+            mid = (good + bad) // 2
+            if self._fits(lines, start, mid):
+                good = mid
+            else:
+                bad = mid
+        return good
 
-    def _nearby_hard(self, bmap: Dict[int, str], start: int, window: int = 8) -> Optional[str]:
-        """A hard boundary shortly after ``start``, if one exists."""
-        for offset in range(1, window + 1):
-            if bmap.get(start + offset) == "hard":
-                return "hard"
-        return None
-
-    def _budget_line(self, lines: Sequence[str], start: int) -> Optional[int]:
-        """First line index at/after ``start`` that would exceed the token budget.
-
-        The budget accounts for the overlap the chunk will receive, so a
-        force-cut window lands inside ``C_max`` after assembly rather than
-        overflowing once its predecessor's tail is prepended.
-        """
-        for idx in range(start, len(lines)):
-            if not self._fits_with_overlap(lines, start, idx + 1):
-                # The window is lines[start:idx]; never return `start` (no progress).
-                return idx if idx > start else None
-        return None
+    def _overlap_start(self, lines: Sequence[str], cut: int, inside: Dict[int, int]) -> int:
+        """First line of the overlap before ``cut``: whole lines within ``C_overlap``."""
+        start = cut
+        while (
+            self.overlap_tokens > 0
+            and start > 0
+            and self.count_tokens("\n".join(lines[start - 1 : cut])) <= self.overlap_tokens
+        ):
+            start -= 1
+        # Overlap never begins inside a fenced block: that would orphan its opening fence.
+        return min(cut, inside.get(start, start))
 
     def _assemble(
         self,
         lines: Sequence[str],
-        cuts: List[Tuple[int, str]],
-        full_text: str,
+        windows: List[Tuple[int, int, int, str]],
     ) -> List[Chunk]:
-        """Build the chunk list from the planned cut points, applying overlap."""
-        # Overlap in *lines*, derived from the token budget so it tracks C_overlap.
-        overlap_lines = self._overlap_lines(lines)
-        fences = find_fenced_blocks(lines)
-
-        starts = [0] + [c[0] for c in cuts]
-        strengths = ["hard"] + [c[1] for c in cuts]
+        """Build the chunk list from the planned windows."""
         chunks: List[Chunk] = []
-
-        for pos, raw_start in enumerate(starts):
-            # Re-attach the tail of the previous chunk (overlap).
-            start = raw_start
-            if pos > 0 and overlap_lines > 0:
-                start = max(0, raw_start - overlap_lines)
-                # Overlap must not reach back *into* a completed fenced block,
-                # or the re-attached tail would orphan the opening ```.
-                for f_start, f_end in fences:
-                    if f_end < raw_start and start <= f_end:
-                        start = f_end + 1
-
-            if pos + 1 < len(starts):
-                end = starts[pos + 1]  # exclusive
-            else:
-                end = len(lines)
-
+        for start, cut, end, strength in windows:
+            if not "".join(lines[cut:end]).strip():
+                continue  # nothing new in this window
             body = "\n".join(lines[start:end]).rstrip()
-            if not body:
-                continue
             chunks.append(
                 Chunk(
                     index=len(chunks),
@@ -575,27 +511,11 @@ class SemanticBoundaryChunker:
                     start_line=start,
                     end_line=end - 1,
                     n_tokens=self.count_tokens(body),
-                    boundary=strengths[pos],
+                    boundary=strength,
                     kind=detect_structure_kind(body),
                 )
             )
-
         return chunks
-
-    def _overlap_lines(self, lines: Sequence[str]) -> int:
-        """Convert ``C_overlap`` tokens into a line count for the overlap window."""
-        if self.overlap_tokens <= 0:
-            return 0
-        target_chars = self.overlap_tokens * _CHARS_PER_TOKEN
-        running = 0.0
-        count = 0
-        for line in reversed(lines):
-            running += len(line) + 1
-            count += 1
-            if running >= target_chars:
-                break
-        # Never overlap more than half the document's worth of context.
-        return min(count, max(1, len(lines) // 2))
 
 
 def _stringify(state: Any) -> str:

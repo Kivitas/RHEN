@@ -48,6 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `OrchestratorConfig`: `use_fused_recurrent_kernels`, `checkpoint_policy`, `use_triton`
 
 ### Fixed
+- Chunker (P5): an oversized line or a sparse-boundary document no longer leaves the rest in one chunk, and overlap is measured backwards from each cut; only a single line or fenced block can exceed `max_chunk_tokens`.
+- Credit (P20-P22): `TrajectoryGraph` averages terminal rewards; `step_level_advantage` is now relative to the all-step baseline (0 for identical rewards); `fit_boptr` accepts a base curve shorter than the RL curve and documents the model it fits.
+- Evaluation and policy (P23, P24): `PreRegistration.summary` is `inconclusive` without `min_examples` measurements; NaN confidence abstains; non-finite thresholds and a NaN `max_forecast_uncertainty` raise `ValueError`.
 - **Sliding-window layers keep the packed mask's structure** (M-13). With an explicit mask, SWA adds only a distance limit `|i - j| < window`, never a causal term, so the state prefix stays bidirectional in every layer. Pre- and post-layers now get distinct layer indices and alternate SWA like the core layers.
 - **Selective coverage and conformal inputs** (ENG-06, ENG-22, ENG-23). `compute_coverage_at_error_budget` counts every error and keeps confidence ties together. The monitor uses the engine's calibrated alpha. `ConformalPredictionEngine` rejects alpha outside (0, 1) and non-finite scores, and its quantile rank no longer rounds up on float error.
 - **Energy and Platt inputs** (ENG-18, ENG-41). Tensor scores give a finite energy; `apply_platt_scaling` no longer overflows.
