@@ -13,9 +13,9 @@ M-19  an untied lm_head stays off Muon.
 Also: collated forward_rhen over items of different lengths equals per-item results.
 """
 import json
+import logging
 import os
 import sys
-import warnings
 
 import pytest
 import torch
@@ -29,7 +29,7 @@ from rhen.tokenizer import DEFAULT_TOKENIZER_DIR, build_custom_bpe_tokenizer, ge
 sys.path.insert(0, os.path.dirname(__file__))
 from test_regressions_model import _tiny  # noqa: E402
 
-warnings.filterwarnings("ignore")
+pytestmark = pytest.mark.filterwarnings("ignore")
 
 TOL = 1e-5
 STATE = "Card charged twice at the store."
@@ -515,3 +515,97 @@ def test_rhen_eval_bf16_end_to_end(tmp_path):
     report = json.loads(report_path.read_text())
     assert report["precision"] == "bf16"
     assert "decisions" in report and "test" in report["decisions"]["splits"]
+
+
+# ----------------------------------------------------------------------------------------
+# Review fixes: old enable_rhen=False checkpoints, resume, metadata, numpy num_loops
+# ----------------------------------------------------------------------------------------
+
+def _save_old_rhen_disabled_checkpoint(path):
+    cfg = EOSConfig.from_effort("low", enable_rhen=False)
+    torch.manual_seed(0)
+    model = EOSModel(cfg)
+    state = {k: v for k, v in model.state_dict().items() if not k.startswith("fallback_pointer_head")}
+    os.makedirs(path, exist_ok=True)
+    torch.save(state, os.path.join(path, "model.pt"))
+    with open(os.path.join(path, "model_config.json"), "w", encoding="utf-8") as fh:
+        json.dump(cfg.to_dict(), fh, default=str)
+    return model, state
+
+
+def test_state_dict_without_fallback_head_keys_loads_with_warning(caplog):
+    cfg = EOSConfig.from_effort("low", enable_rhen=False)
+    old = EOSModel(cfg)
+    state = {k: v for k, v in old.state_dict().items() if not k.startswith("fallback_pointer_head")}
+    torch.manual_seed(1)
+    new = EOSModel(cfg)
+    before = {k: v.clone() for k, v in new.fallback_pointer_head.state_dict().items()}
+    with caplog.at_level(logging.WARNING):
+        new.load_state_dict(state, strict=True)
+    assert any("fallback_pointer_head" in r.getMessage() for r in caplog.records)
+    for k, v in new.fallback_pointer_head.state_dict().items():
+        assert torch.equal(v, before[k])
+    assert torch.equal(new.embed_tokens.weight, old.embed_tokens.weight)
+
+
+def test_partial_fallback_head_keys_still_fail_strict_loading():
+    cfg = EOSConfig.from_effort("low", enable_rhen=False)
+    model = EOSModel(cfg)
+    state = model.state_dict()
+    state.pop("fallback_pointer_head.head_logits")
+    with pytest.raises(RuntimeError, match="fallback_pointer_head"):
+        EOSModel(cfg).load_state_dict(state, strict=True)
+
+
+def test_old_rhen_disabled_checkpoint_loads_through_inference(tmp_path):
+    from rhen.research.inference import load_model
+
+    old, _ = _save_old_rhen_disabled_checkpoint(str(tmp_path / "ck"))
+    model = load_model(str(tmp_path / "ck"), torch.device("cpu"))
+    assert torch.equal(model.embed_tokens.weight, old.embed_tokens.weight)
+
+
+def test_resume_with_mismatched_optimizer_groups_is_a_clear_error(tmp_path):
+    from rhen.research import checkpointing as ckpt
+    from rhen.research import distributed as distmod
+    from rhen.research.errors import UserInputError
+
+    path = str(tmp_path / "ck")
+    old, _ = _save_old_rhen_disabled_checkpoint(path)
+    # The old run's optimizer covered only the parameters the old model had.
+    old_params = [p for n, p in old.named_parameters() if not n.startswith("fallback_pointer_head")]
+    old_opt = torch.optim.AdamW(old_params, lr=1e-3)
+    torch.save({"optimizers": [old_opt.state_dict()], "schedulers": [], "scaler": None},
+               os.path.join(path, "optimizers.pt"))
+    with open(os.path.join(path, "trainer_state.json"), "w", encoding="utf-8") as fh:
+        json.dump({"step": 1}, fh)
+
+    model = EOSModel(EOSConfig.from_effort("low", enable_rhen=False))
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    with pytest.raises(UserInputError, match="init_from"):
+        ckpt.load_checkpoint(path, model, model, [opt], [], None, distmod.DistributedContext())
+
+
+def test_branch_layout_comparison_handles_tensor_metadata(tok):
+    from rhen.research.data import collate_packed_sequences
+
+    model = EOSModel(EOSConfig.from_effort("low")).eval()
+    packer = RhenPacker(tok)
+    a = packer.pack("same state", [("Route", ["A", "B"])])
+    b = packer.pack("same state", [("Route", ["A", "B"])])
+    a.branches[0].metadata = {"w": torch.tensor([1.0, 2.0])}
+    b.branches[0].metadata = {"w": torch.tensor([1.0, 2.0])}
+    with torch.no_grad():
+        out = model.forward_rhen(collate_packed_sequences([a, b]))
+    assert out[0]["probs_tensor"].shape[0] == 2
+
+
+def test_num_loops_accepts_numpy_integers():
+    np = pytest.importorskip("numpy")
+    model = EOSModel(_tiny()).eval()
+    ids = torch.randint(0, 64, (1, 5))
+    assert torch.isfinite(model(ids, num_loops=np.int64(2)).logits).all()
+    with pytest.raises(ValueError):
+        model(ids, num_loops=np.int64(0))
+    with pytest.raises(TypeError):
+        model(ids, num_loops=np.bool_(True))
