@@ -389,6 +389,10 @@ def joint_choice_report(
                 ):
                     skipped += 1
                     continue
+                for key in ("challenge_family", "counterfactual_id"):
+                    value = question.metadata.get(key)
+                    if value is not None and not isinstance(value, (str, int)):
+                        raise UserInputError(f"metadata {key!r} must be a string or an integer, got {value!r}")
                 eligible.append(question)
             if not eligible:
                 continue
@@ -396,12 +400,12 @@ def joint_choice_report(
             plain = engine.evaluate(
                 example.state, [Choice(q.question, q.options) for q in eligible], num_loops=num_loops,
             )
-            joint = engine.evaluate(
-                example.state,
-                [JointChoice(q.question, q.options, requirements=q.metadata.get("source_requirements", {}), **settings)
-                 for q in eligible],
-                num_loops=num_loops,
-            )
+            with user_input():  # requirements come from the data file
+                joint_questions = [
+                    JointChoice(q.question, q.options, requirements=q.metadata.get("source_requirements", {}), **settings)
+                    for q in eligible
+                ]
+            joint = engine.evaluate(example.state, joint_questions, num_loops=num_loops)
             if len(plain) != len(eligible) or len(joint) != len(eligible):
                 raise RuntimeError("Choice comparison returned an unexpected number of decisions")
             for question, single, consensus in zip(eligible, plain, joint):
@@ -463,8 +467,25 @@ def main(argv=None) -> None:
         raise SystemExit(f"Error: {exc}") from exc
 
 
+def _lm_windows(data_dir: str, seq_len: int, vocab_size: int) -> TokenWindows:
+    """The corpus's ``val`` windows; a malformed or unsuitable corpus is the caller's error."""
+    try:
+        with user_input():
+            windows = TokenWindows(data_dir, "val", seq_len)
+    except KeyError as exc:
+        raise UserInputError(f"{data_dir}: meta.json has no {exc} entry") from exc
+    if windows.vocab_size > vocab_size:
+        raise UserInputError(
+            f"{data_dir} was prepared with {windows.vocab_size} token ids, the model has {vocab_size}"
+        )
+    return windows
+
+
 def _run(args: argparse.Namespace) -> None:
     check_eval_args(args.alpha, args.num_loops, args.decision_limit)
+    for flag, value in (("--batch-size", args.batch_size), ("--seq-len", args.seq_len), ("--lm-batches", args.lm_batches)):
+        if value < 1:
+            raise UserInputError(f"{flag} must be at least 1, got {value}")
     device = resolve_device(args.device)
     policy = resolve_precision(args.precision, device)
     splits = load_splits(args.decision_dir, limit=args.decision_limit) if args.decision_dir else {}
@@ -477,7 +498,7 @@ def _run(args: argparse.Namespace) -> None:
     }
 
     if args.lm_data:
-        windows = TokenWindows(args.lm_data, "val", args.seq_len)
+        windows = _lm_windows(args.lm_data, args.seq_len, model.config.vocab_size)
         report["lm"] = evaluate_lm(model, windows, args.batch_size, args.lm_batches, device, policy, num_loops=args.num_loops)
 
     if splits:

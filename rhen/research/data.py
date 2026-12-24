@@ -173,6 +173,8 @@ class DecisionQuestion:
         if self.primitive not in PRIMITIVES:
             raise ValueError(f"primitive must be one of {PRIMITIVES}, got {self.primitive!r}")
         if self.primitive == "noul":
+            if len(self.options) == 1:
+                raise ValueError("noul takes two options (yes, no), or none")
             if not isinstance(self.label, bool):
                 raise ValueError("noul labels are booleans")
         elif self.primitive == "choice":
@@ -185,6 +187,11 @@ class DecisionQuestion:
             if not 0.0 <= self.label <= len(self.options) - 1:
                 raise ValueError(f"score label {self.label} outside 0..{len(self.options) - 1}")
         elif self.primitive == "multichoice":
+            if not self.options:
+                raise ValueError("multichoice needs at least one option")
+            threshold = self.metadata.get("threshold", 0.5)
+            if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+                raise ValueError(f"multichoice threshold must be a number, got {threshold!r}")
             if not isinstance(self.label, list) or any(not 0 <= int(i) < len(self.options) for i in self.label):
                 raise ValueError("multichoice labels are lists of option indices")
             self.label = [int(i) for i in self.label]
