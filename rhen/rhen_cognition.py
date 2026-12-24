@@ -1050,9 +1050,9 @@ class MultilingualDecisionRouter:
         ("fr", frozenset("le les une est des pour avec".split())),
         ("es", frozenset("el los las del que por para con esta como servidor".split())),
         ("pt", frozenset("o uma nao não isso faço dos em como pelo manutencao manutenção esta servidor".split())),
-        ("it", frozenset("il che per non sono della gli".split())),
+        ("it", frozenset("il che per non sono della gli errore favore aiuto".split())),
         ("nl", frozenset("het een niet van zijn voor".split())),
-        ("en", frozenset("the and if of are this that with when not be has".split())),
+        ("en", frozenset("the and if of are this that with when not be has per".split())),
     ]
 
     def __init__(self) -> None:
