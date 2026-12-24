@@ -52,6 +52,7 @@ import json
 import math
 import os
 import socket
+import stat
 import struct
 import threading
 import time
@@ -80,6 +81,12 @@ _MIN_AUDIT_KEY_BYTES = 16
 # Largest frame the reference receiver accepts. Larger frames are refused by the
 # sink before sending, so an oversized record fails closed instead of vanishing.
 _MAX_AUDIT_FRAME_BYTES = 1 << 20
+# Concurrent connections the reference receiver serves. Further peers wait in the backlog.
+_MAX_AUDIT_CONNECTIONS = 64
+# Most missing sequence numbers listed one by one; ``gap_ranges`` is always complete.
+_MAX_LISTED_GAPS = 10_000
+# What parsing or hashing an untrusted record can raise.
+_MALFORMED = (ValueError, TypeError, OverflowError, RecursionError)
 
 
 # ---------------------------------------------------------------------------
@@ -143,7 +150,10 @@ def _const_eq(expected: Any, actual: Any) -> bool:
     """Constant-time equality for two strings. Anything that is not a string is unequal."""
     if not isinstance(expected, str) or not isinstance(actual, str):
         return False
-    return hmac.compare_digest(expected.encode("utf-8"), actual.encode("utf-8"))
+    try:
+        return hmac.compare_digest(expected.encode("utf-8"), actual.encode("utf-8"))
+    except UnicodeError:  # lone surrogates cannot be encoded and never match
+        return False
 
 
 def _json_copy(payload: Any) -> Dict[str, Any]:
@@ -164,7 +174,13 @@ def _parse_sealed_record(record: Any) -> Tuple[int, float, str, Dict[str, Any], 
     if isinstance(sequence, bool) or not isinstance(sequence, int):
         raise ValueError("sequence must be an integer")
     timestamp = record.get("timestamp")
-    if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)) or not math.isfinite(timestamp):
+    if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
+        raise ValueError("timestamp must be a finite number")
+    try:
+        finite = math.isfinite(timestamp)
+    except OverflowError:  # an integer too large for a float
+        finite = False
+    if not finite:
         raise ValueError("timestamp must be a finite number")
     kind = record.get("kind")
     if not isinstance(kind, str):
@@ -213,10 +229,9 @@ def _seal_received(record: Any, key: bytes) -> Optional[Dict[str, Any]]:
 def _seal_frame(frame: bytes, key: bytes) -> Optional[Dict[str, Any]]:
     """Decode one received frame as JSON and seal it. Undecodable frames return None."""
     try:
-        record = json.loads(frame.decode("utf-8"))
-    except ValueError:  # includes UnicodeDecodeError and JSONDecodeError
+        return _seal_received(json.loads(frame.decode("utf-8")), key)
+    except _MALFORMED:  # includes UnicodeDecodeError, JSONDecodeError and deep nesting
         return None
-    return _seal_received(record, key)
 
 
 class _BaseAuditSink:
@@ -247,26 +262,53 @@ class InProcessAuditSink(_BaseAuditSink):
 
 
 class FileAuditSink(_BaseAuditSink):
-    """Append-only file sink with fsync and durable newline-delimited JSON."""
+    """Append-only file sink with fsync and durable newline-delimited JSON.
+
+    Write and fsync failures raise :class:`AuditSinkError`, and the sink tries to remove
+    the partial line so a record reported as not logged does not appear later.
+    """
 
     def __init__(self, path: str) -> None:
         self.path = path
         self._lock = threading.Lock()
-        self._fh = open(path, "a", encoding="utf-8", newline="\n")
+        # Unbuffered: a failed write must not linger and be flushed by a later call.
+        self._fh = open(path, "ab", buffering=0)
 
     def emit(self, record: Dict[str, Any]) -> None:
-        line = json.dumps(record, sort_keys=True, separators=(",", ":"))
+        data = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
         with self._lock:
-            self._fh.write(line + "\n")
-            self._fh.flush()
-            os.fsync(self._fh.fileno())
+            try:
+                fd = self._fh.fileno()
+                start = os.fstat(fd).st_size
+                written = 0
+                try:
+                    while written < len(data):
+                        written += self._fh.write(data[written:])
+                    os.fsync(fd)
+                except OSError:
+                    self._discard_tail(fd, start, written)
+                    raise
+            except (OSError, ValueError) as exc:  # ValueError: the sink was closed
+                raise AuditSinkError(f"audit file write failed; record NOT logged: {exc}") from exc
+
+    @staticmethod
+    def _discard_tail(fd: int, start: int, written: int) -> None:
+        """Best effort removal of our own unacknowledged bytes, only if nothing followed them."""
+        try:
+            if written and os.fstat(fd).st_size == start + written:
+                os.ftruncate(fd, start)
+        except OSError:  # pragma: no cover - the verifier will then flag the torn line
+            pass
 
     def close(self) -> None:
         with self._lock:
             if not self._fh.closed:
-                self._fh.flush()
-                os.fsync(self._fh.fileno())
-                self._fh.close()
+                try:
+                    os.fsync(self._fh.fileno())
+                except OSError as exc:
+                    raise AuditSinkError(f"audit file fsync failed on close: {exc}") from exc
+                finally:
+                    self._fh.close()
 
 
 def _resolve_family(address: str) -> int:
@@ -293,8 +335,11 @@ class SocketAuditSink(_BaseAuditSink):
     Using this sink switches :class:`OutOfBandAuditLedger` to remote sealing, so the
     agent process never holds the sealing key. The receiver computes the MAC with its
     own key. The sink does not wait for an acknowledgement: ``emit`` returning means
-    the frame was handed to the socket, not that the receiver stored it. Frames above
-    the size limit are refused before sending, so no record is lost silently.
+    the frame was handed to the socket, not that the receiver stored it. Before sending,
+    the sink checks whether the peer has closed the connection and reconnects if so.
+    That check leaves a window: a frame sent while the receiver is stopping or crashing
+    can still be lost without an error. It shows up later as a sequence gap only if a
+    further record arrives. Frames above the size limit are refused before sending.
 
     The frame format is a 4-byte big-endian length followed by UTF-8 JSON. The
     reference receiver is :func:`serve_audit_socket`.
@@ -317,16 +362,21 @@ class SocketAuditSink(_BaseAuditSink):
         last: Optional[Exception] = None
         for _ in range(max(1, self.reconnect_attempts)):
             try:
-                family = _resolve_family(self.address)
-                sock = socket.socket(family, socket.SOCK_STREAM)
-                sock.settimeout(self.connect_timeout)
-                if family == socket.AF_INET:
+                if not _is_unix_path(self.address):
                     host, _, port = self.address.rpartition(":")
                     if not port.isdigit():
                         raise ValueError(f"not a host:port endpoint: {self.address!r}")
-                    sock.connect((host or "127.0.0.1", int(port)))
-                else:
+                    # Handles IPv4, IPv6 ("[::1]:port") and hostnames.
+                    return socket.create_connection(
+                        (host.strip("[]") or "127.0.0.1", int(port)), self.connect_timeout
+                    )
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    sock.settimeout(self.connect_timeout)
                     sock.connect(self.address)
+                except OSError:
+                    sock.close()
+                    raise
                 return sock
             except OSError as exc:  # pragma: no cover - environment dependent
                 last = exc
@@ -343,28 +393,50 @@ class SocketAuditSink(_BaseAuditSink):
         with self._lock:
             for _ in range(max(1, self.reconnect_attempts)):
                 try:
+                    if self._sock is not None and self._peer_closed(self._sock):
+                        self._drop_connection()
                     if self._sock is None:
                         self._sock = self._connect()
                     self._sock.sendall(frame)
                     return
                 except (OSError, AuditSinkError):
-                    if self._sock is not None:
-                        try:
-                            self._sock.close()
-                        except OSError:
-                            pass
-                        self._sock = None
-        # Failing closed is the safe behaviour: an unaudited action must never
-        # be reported as an audited one.
-        self.dropped_records += 1
+                    self._drop_connection()
+            # Failing closed is the safe behaviour: an unaudited action must never
+            # be reported as an audited one.
+            self.dropped_records += 1
         raise AuditSinkError("audit sink unavailable; record NOT durably logged")
 
-    def close(self) -> None:
+    def _peer_closed(self, sock: socket.socket) -> bool:
+        """True when the peer has closed or reset. A write to such a socket can still succeed."""
+        try:
+            sock.setblocking(False)
+            try:
+                return sock.recv(1, socket.MSG_PEEK) == b""
+            finally:
+                sock.settimeout(self.connect_timeout)
+        except BlockingIOError:
+            return False
+        except OSError:
+            return True
+
+    def _drop_connection(self) -> None:
         if self._sock is not None:
             try:
                 self._sock.close()
-            finally:
-                self._sock = None
+            except OSError:  # pragma: no cover
+                pass
+            self._sock = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._drop_connection()
+
+
+def _is_socket_file(path: str) -> bool:
+    try:
+        return stat.S_ISSOCK(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        return False
 
 
 def _tcp_bind_host(host: str, allow_remote: bool = False) -> str:
@@ -416,9 +488,13 @@ def serve_audit_socket(
     by default. ``allow_remote=True`` is an explicit opt-in to bind a non-loopback host,
     and the caller then owns the network exposure.
 
+    Each connection is served by its own thread and stays open while idle. Give each
+    ledger its own receiver and store: records from ledgers that share one can
+    interleave, and interleaved chains fail verification.
+
     Args:
         address: ``/path/to.sock`` (unix) or ``host:port`` (tcp). An empty host binds
-            ``127.0.0.1``.
+            ``127.0.0.1``. Write IPv6 loopback as ``[::1]:port``.
         store_path: newline-delimited JSON destination.
         stop_event: set this to request a graceful shutdown.
         max_iterations: stop after N accepted records (used by the test suite).
@@ -428,79 +504,133 @@ def serve_audit_socket(
 
     Raises:
         ValueError: when ``key`` is missing or shorter than 16 bytes, when the TCP
-            address is not ``host:port``, or when the host is non-loopback without
-            ``allow_remote=True``. All of these are checked before a socket is created.
+            address is not ``host:port``, when the host is non-loopback without
+            ``allow_remote=True``, or when the unix socket path exists and is not a
+            socket. All of these are checked before a socket is created.
+        OSError: when the store cannot be written. The receiver stops rather than
+            keep accepting records it cannot persist.
     """
     if not isinstance(key, (bytes, bytearray)) or len(key) < _MIN_AUDIT_KEY_BYTES:
         raise ValueError("serve_audit_socket requires a sealing key of at least 16 bytes")
     sealing_key = bytes(key)
     stop_event = stop_event or threading.Event()
-    family = _resolve_family(address)
-    unix_mode = family == getattr(socket, "AF_UNIX", object())
-    if not unix_mode:
+    unix_mode = _is_unix_path(address)
+    if unix_mode:
+        family = socket.AF_UNIX
+        bind_target: Any = address
+        if os.path.lexists(address):
+            if not _is_socket_file(address):
+                raise ValueError(f"refusing to replace {address!r}: it exists and is not a socket")
+            os.unlink(address)
+    else:
         host, _, port = address.rpartition(":")
         if not port.isdigit():
             raise ValueError(f"not a host:port endpoint: {address!r}")
-        bind_target = (_tcp_bind_host(host, allow_remote), int(port))
-    server = socket.socket(family, socket.SOCK_STREAM)
-    if unix_mode:
-        if os.path.exists(address):
-            os.unlink(address)
-        server.bind(address)
-    else:
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        server.bind(bind_target)
-    server.listen(4)
-    server.settimeout(0.25)
+        bind_host = _tcp_bind_host(host, allow_remote)
+        family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
+        bind_target = (bind_host, int(port))
 
-    with open(store_path, "a", encoding="utf-8", newline="\n") as store:
-        count = 0
-        while not stop_event.is_set():
-            if max_iterations is not None and count >= max_iterations:
-                break
+    lock = threading.Lock()  # guards the store, the record count and ``failures``
+    done = threading.Event()  # internal shutdown; the caller's event is theirs
+    failures: List[OSError] = []
+    count = 0
+
+    def stopping() -> bool:
+        return done.is_set() or stop_event.is_set()
+
+    def full() -> bool:
+        return max_iterations is not None and count >= max_iterations
+
+    def persist(store: Any, sealed: Dict[str, Any]) -> None:
+        nonlocal count
+        with lock:
+            if full() or failures:
+                return
             try:
-                conn, _ = server.accept()
-            except socket.timeout:
-                continue
-            except OSError:  # pragma: no cover - shutdown race
-                break
-            with conn:
-                conn.settimeout(1.0)
-                buf = b""
-                oversized = False
-                while not stop_event.is_set() and not oversized:
+                store.write(json.dumps(sealed, sort_keys=True, separators=(",", ":")) + "\n")
+                store.flush()
+                os.fsync(store.fileno())
+            except OSError as exc:
+                failures.append(exc)
+                done.set()
+                return
+            count += 1
+            if full():
+                stop_event.set()
+
+    def handle(conn: socket.socket, store: Any) -> None:
+        with conn:
+            buf = b""
+            try:
+                conn.settimeout(0.25)
+            except OSError:
+                return
+            while not stopping():
+                try:
+                    chunk = conn.recv(65536)
+                except socket.timeout:
+                    continue  # idle is normal; closing here would lose the next record
+                except OSError:  # reset by peer: drop this connection only
+                    return
+                if not chunk:
+                    return
+                buf += chunk
+                while len(buf) >= 4 and not stopping():
+                    (length,) = struct.unpack(">I", buf[:4])
+                    if length > _MAX_AUDIT_FRAME_BYTES:
+                        return  # refuse the connection; it cannot be framed safely
+                    if len(buf) < 4 + length:
+                        break
+                    frame = buf[4 : 4 + length]
+                    buf = buf[4 + length :]
+                    sealed = _seal_frame(frame, sealing_key)
+                    if sealed is not None:  # else malformed or hash mismatch: not stored
+                        persist(store, sealed)
+
+    server = socket.socket(family, socket.SOCK_STREAM)
+    bound = False
+    try:
+        if not unix_mode:
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(bind_target)
+        bound = True
+        server.listen(16)
+        server.settimeout(0.25)
+
+        with open(store_path, "a", encoding="utf-8", newline="\n") as store:
+            workers: List[threading.Thread] = []
+            try:
+                while not stopping() and not full():
+                    workers = [w for w in workers if w.is_alive()]
+                    if len(workers) >= _MAX_AUDIT_CONNECTIONS:
+                        done.wait(0.05)
+                        continue
                     try:
-                        chunk = conn.recv(65536)
+                        conn, _ = server.accept()
                     except socket.timeout:
+                        continue
+                    except OSError:  # pragma: no cover - shutdown race
                         break
-                    if not chunk:
-                        break
-                    buf += chunk
-                    while len(buf) >= 4:
-                        (length,) = struct.unpack(">I", buf[:4])
-                        if length > _MAX_AUDIT_FRAME_BYTES:
-                            oversized = True  # refuse the connection; it cannot be framed safely
-                            break
-                        if len(buf) < 4 + length:
-                            break
-                        frame = buf[4 : 4 + length]
-                        buf = buf[4 + length :]
-                        sealed = _seal_frame(frame, sealing_key)
-                        if sealed is None:
-                            continue  # malformed or hash mismatch: dropped, not stored
-                        store.write(json.dumps(sealed, sort_keys=True, separators=(",", ":")) + "\n")
-                        store.flush()
-                        os.fsync(store.fileno())
-                        count += 1
-                        if max_iterations is not None and count >= max_iterations:
-                            stop_event.set()
-                            break
-    server.close()
-    if unix_mode and os.path.exists(address):
-        try:
-            os.unlink(address)
-        except OSError:  # pragma: no cover
-            pass
+                    worker = threading.Thread(target=handle, args=(conn, store), daemon=True)
+                    try:
+                        worker.start()
+                    except RuntimeError:  # pragma: no cover - thread limit reached
+                        conn.close()
+                        continue
+                    workers.append(worker)
+            finally:
+                done.set()
+                for worker in workers:
+                    worker.join()
+                if failures:
+                    raise failures[0]
+    finally:
+        server.close()
+        if unix_mode and bound and _is_socket_file(address):
+            try:
+                os.unlink(address)
+            except OSError:  # pragma: no cover
+                pass
 
 
 class OutOfBandAuditLedger:
@@ -532,7 +662,10 @@ class OutOfBandAuditLedger:
       content. Those verify, because the receiver authenticates what it received, not
       whether it is true.
     * Records that were never emitted, or that were rewritten before emission, are
-      outside the guarantee. A new ledger instance starts a new chain at sequence 1.
+      outside the guarantee. A new ledger instance starts a new chain at sequence 1,
+      which :func:`verify_sealed_records` reports as a new segment.
+
+    :meth:`record` is thread-safe.
     """
 
     GENESIS = "0" * 64
@@ -561,6 +694,7 @@ class OutOfBandAuditLedger:
         self.fail_closed = bool(fail_closed)
         self.entries: List[AuditEntry] = []
         self.audit_failures = 0
+        self._lock = threading.Lock()  # sequence, chain tip and emit order move together
 
     def _mac(self, entry_hash: str) -> Optional[str]:
         if self.__sealing_key is None:
@@ -589,20 +723,22 @@ class OutOfBandAuditLedger:
                 silently.
             TypeError: when the payload is not a dict of JSON-serialisable data.
         """
-        sequence = self._sequence + 1
-        entry = self._compute(
-            sequence, time.time(), str(kind), _json_copy(payload), self._prev_hash
-        )
-        try:
-            self._sink.emit(entry.to_dict())
-        except AuditSinkError:
-            self.audit_failures += 1
-            if self.fail_closed:
-                raise
-        self._sequence = sequence
-        self._prev_hash = entry.entry_hash
-        self.entries.append(entry)
-        return entry
+        kind, payload = str(kind), _json_copy(payload)
+        with self._lock:
+            sequence = self._sequence + 1
+            entry = self._compute(sequence, time.time(), kind, payload, self._prev_hash)
+            try:
+                self._sink.emit(entry.to_dict())
+            except (AuditSinkError, OSError) as exc:
+                self.audit_failures += 1
+                if self.fail_closed:
+                    if isinstance(exc, AuditSinkError):
+                        raise
+                    raise AuditSinkError(f"audit sink failed; record NOT logged: {exc}") from exc
+            self._sequence = sequence
+            self._prev_hash = entry.entry_hash
+            self.entries.append(entry)
+            return entry
 
     def record_decision(
         self,
@@ -633,11 +769,11 @@ class OutOfBandAuditLedger:
         data = entry.to_dict() if isinstance(entry, AuditEntry) else entry
         try:
             seq, ts, kind, payload, declared_prev, declared_hash = _parse_sealed_record(data)
-        except (TypeError, ValueError):
+            expected_hash = _entry_hash(seq, ts, kind, payload, declared_prev)
+        except _MALFORMED:
             return {"valid": False, "mac_valid": False, "hash_valid": False,
                     "chain_valid": False, "sequence": 0}
 
-        expected_hash = _entry_hash(seq, ts, kind, payload, declared_prev)
         hash_ok = _const_eq(declared_hash, expected_hash)
         if self.__sealing_key is None:
             mac_ok: Optional[bool] = None
@@ -692,14 +828,25 @@ def verify_sealed_records(records: Sequence[Dict[str, Any]], key: bytes) -> Dict
     """Authenticate records stored by :func:`serve_audit_socket` (or a local ledger).
 
     For each record it checks that the entry hash matches the content and that the MAC
-    verifies under ``key``. Across records it checks that each ``prev_hash`` equals the
-    previous record's entry hash, that sequence numbers increase, and it reports any gaps.
-    A window that starts mid-chain cannot have its first link checked. The first record's
-    ``prev_hash`` is compared with GENESIS only when that record is sequence 1.
+    verifies under ``key``. Records that fail either check are invalid and take no part
+    in the sequence accounting below, so a forged record cannot create gaps.
+
+    The records are read as one or more **segments**. A new segment starts at a record
+    with sequence 1 whose ``prev_hash`` is GENESIS (a ledger restart). Every other record
+    must chain to the one before it with a higher sequence number. A segment whose
+    first record repeats an earlier one (a replay) is invalid. A window that starts
+    mid-chain cannot have its first link checked.
+
+    ``all_valid`` does not say how many restarts are legitimate: compare ``segments``
+    with what you expect. Records cut from the end of a segment, or a whole segment
+    removed, cannot be detected from the store alone.
 
     Returns:
-        ``{"all_valid", "count", "first_invalid_index", "gaps"}``. ``gaps`` lists the missing
-        sequence numbers between consecutive records.
+        ``{"all_valid", "count", "first_invalid_index", "gaps", "gap_ranges",
+        "missing_count", "segments"}``. ``gap_ranges`` holds inclusive ``(first, last)``
+        pairs of missing sequence numbers inside segments. ``gaps`` lists the same numbers
+        one by one, up to 10,000; ``missing_count`` is the true total. Each segment is
+        ``{"start_index", "count", "first_sequence", "last_sequence"}``.
     """
     if not isinstance(key, (bytes, bytearray)) or len(key) < _MIN_AUDIT_KEY_BYTES:
         raise ValueError("verification key must be at least 16 bytes")
@@ -707,27 +854,42 @@ def verify_sealed_records(records: Sequence[Dict[str, Any]], key: bytes) -> Dict
     records = list(records)
     first_invalid: Optional[int] = None
     gaps: List[int] = []
+    gap_ranges: List[Tuple[int, int]] = []
+    missing = 0
+    segments: List[Dict[str, int]] = []
+    starts: set = set()  # entry hashes of the records that opened a segment from GENESIS
     previous: Optional[Tuple[int, str]] = None  # (sequence, entry_hash) of the last record
 
     for index, record in enumerate(records):
+        ok = False
         try:
             seq, ts, kind, payload, prev_hash, declared = _parse_sealed_record(record)
-        except ValueError:
-            ok = False
-        else:
             expected = _entry_hash(seq, ts, kind, payload, prev_hash)
-            hash_ok = _const_eq(declared, expected)
-            mac_ok = _const_eq(record.get("mac"), _mac_for(sealing_key, expected))
-            if previous is None:
-                link_ok = prev_hash == OutOfBandAuditLedger.GENESIS if seq == 1 else True
-                order_ok = True
-            else:
-                link_ok = prev_hash == previous[1]
-                order_ok = seq > previous[0]
-                if seq > previous[0] + 1:
-                    gaps.extend(range(previous[0] + 1, seq))
-            ok = bool(hash_ok and mac_ok and link_ok and order_ok)
-            previous = (seq, expected)
+        except _MALFORMED:
+            pass
+        else:
+            if _const_eq(declared, expected) and _const_eq(
+                record.get("mac"), _mac_for(sealing_key, expected)
+            ):
+                restart = seq == 1 and prev_hash == OutOfBandAuditLedger.GENESIS
+                if restart or previous is None:
+                    # Sequence 1 is only valid when it chains to GENESIS.
+                    ok = expected not in starts if restart else seq != 1
+                    if restart:
+                        starts.add(expected)
+                    segments.append({"start_index": index, "count": 0,
+                                     "first_sequence": seq, "last_sequence": seq})
+                else:
+                    ok = prev_hash == previous[1] and seq > previous[0]
+                    if seq > previous[0] + 1:
+                        first, last = previous[0] + 1, seq - 1
+                        gap_ranges.append((first, last))
+                        missing += last - first + 1
+                        room = _MAX_LISTED_GAPS - len(gaps)
+                        gaps.extend(range(first, min(last + 1, first + room)))
+                segments[-1]["count"] += 1
+                segments[-1]["last_sequence"] = seq
+                previous = (seq, expected)
         if not ok and first_invalid is None:
             first_invalid = index
 
@@ -736,6 +898,9 @@ def verify_sealed_records(records: Sequence[Dict[str, Any]], key: bytes) -> Dict
         "count": len(records),
         "first_invalid_index": first_invalid,
         "gaps": gaps,
+        "gap_ranges": gap_ranges,
+        "missing_count": missing,
+        "segments": segments,
     }
 
 
@@ -771,7 +936,7 @@ class GeometrySelectiveClassifier:
 
     This class implements the cheap, model-free part of that idea: fit a radius
     ball around each class centroid and reject anything beyond
-    ``max_radius * r``. It also computes the paper's **selectivity score** and
+    ``max_radius * r`` of its predicted (nearest) class. It also computes the paper's **selectivity score** and
     its **sufficient condition** for rejection to have positive operational
     utility, both checkable *before* deployment::
 
@@ -804,6 +969,8 @@ class GeometrySelectiveClassifier:
         if embeddings.shape[0] == 0:
             raise ValueError("cannot fit on an empty sample")
 
+        centroids: Dict[Any, torch.Tensor] = {}
+        radii: Dict[Any, float] = {}
         for label in set(labels):
             mask = torch.tensor(
                 [l == label for l in labels], dtype=torch.bool, device=embeddings.device
@@ -813,19 +980,29 @@ class GeometrySelectiveClassifier:
             dists = torch.norm(block - centroid, dim=-1)
             # Floor keeps a zero-variance class from producing radius 0.
             radius = float(dists.max().item()) if dists.numel() else 0.0
-            self.centroids[label] = centroid
-            self.radii[label] = max(radius, 1e-6)
+            centroids[label] = centroid
+            radii[label] = max(radius, 1e-6)
+        # Replace, never merge: classes from an earlier fit must not survive.
+        self.centroids, self.radii = centroids, radii
         self.fitted = True
         return self
 
-    def _ratio(self, point: torch.Tensor) -> float:
+    def _nearest(self, point: torch.Tensor) -> Tuple[Any, float]:
+        """The nearest class and the point's distance to it in units of that class's radius.
+
+        Acceptance must use the same class as the prediction. A point with no finite
+        distance gets ``(None, inf)`` and is rejected.
+        """
         if not self.fitted:
             raise RuntimeError("call fit() before scoring")
-        best = float("inf")
+        best_label, best_d = None, float("inf")
         for label, centroid in self.centroids.items():
-            dist = float(torch.norm(point - centroid).item())
-            best = min(best, dist / self.radii[label])
-        return best
+            d = float(torch.norm(point - centroid).item())
+            if d < best_d:
+                best_d, best_label = d, label
+        if best_label is None:
+            return None, float("inf")
+        return best_label, best_d / self.radii[best_label]
 
     def predict(
         self, embeddings: torch.Tensor, labels: Optional[Sequence[Any]] = None
@@ -844,15 +1021,9 @@ class GeometrySelectiveClassifier:
         predicted: List[Any] = []
 
         for i in range(n):
-            point = embeddings[i]
-            ratio = self._ratio(point)
+            best_label, ratio = self._nearest(embeddings[i])
             distances.append(ratio)
             accept_flags.append(ratio <= self.max_radius)
-            best_label, best_d = None, float("inf")
-            for label, centroid in self.centroids.items():
-                d = float(torch.norm(point - centroid).item())
-                if d < best_d:
-                    best_d, best_label = d, label
             predicted.append(best_label)
 
         accepted_idx = [i for i, ok in enumerate(accept_flags) if ok]
