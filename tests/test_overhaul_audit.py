@@ -27,12 +27,6 @@ from rhen.rhen_verify import (
 KEY = b"k" * 32
 
 
-def _free_port(host="127.0.0.1", family=socket.AF_INET):
-    with socket.socket(family) as probe:
-        probe.bind((host, 0))
-        return probe.getsockname()[1]
-
-
 def _connect(address):
     if address.startswith("/"):
         sock = socket.socket(socket.AF_UNIX)
@@ -45,7 +39,9 @@ def _connect(address):
 
 class Receiver:
     def __init__(self, address=None, store=None, **kwargs):
-        self.address = address or f"127.0.0.1:{_free_port()}"
+        # Port 0: the receiver picks a free port and reports it through ``on_ready``.
+        self.address = address or "127.0.0.1:0"
+        self.ready = threading.Event()
         self.store = store or os.path.join(tempfile.mkdtemp(), "audit.jsonl")
         self.stop = threading.Event()
         self.errors = []
@@ -55,26 +51,27 @@ class Receiver:
     def _run(self):
         try:
             serve_audit_socket(
-                self.address, self.store, self.stop, key=KEY, **self.kwargs
+                self.address, self.store, self.stop, key=KEY,
+                on_ready=self._ready, **self.kwargs
             )
         except BaseException as exc:  # surfaced to the test
             self.errors.append(exc)
+            self.ready.set()
+
+    def _ready(self, address):
+        self.address = address
+        self.ready.set()
 
     def __enter__(self):
         self.thread.start()
-        deadline = time.time() + 3
-        while True:
-            try:
-                _connect(self.address).close()
-                return self
-            except OSError:
-                if self.errors or time.time() > deadline:
-                    raise AssertionError(f"receiver did not start: {self.errors}")
-                time.sleep(0.02)
+        if not self.ready.wait(3) or self.errors:
+            raise AssertionError(f"receiver did not start: {self.errors}")
+        return self
 
     def __exit__(self, *exc):
         self.stop.set()
         self.thread.join(timeout=3)
+        assert not self.thread.is_alive(), "receiver thread did not stop"
 
     def records(self):
         with open(self.store, encoding="utf-8") as fh:
@@ -242,6 +239,11 @@ def _run(count):
     return [ledger.record("x", {"i": i}).to_dict() for i in range(count)]
 
 
+def test_an_unbroken_chain_is_all_valid():
+    report = verify_sealed_records(_run(3), KEY)
+    assert report["all_valid"] is True and report["segments_valid"] is True
+
+
 def test_two_honest_runs_in_one_file_verify_as_two_segments():
     path = os.path.join(tempfile.mkdtemp(), "audit.jsonl")
     for _ in range(2):
@@ -251,7 +253,9 @@ def test_two_honest_runs_in_one_file_verify_as_two_segments():
         ledger.close()
     with open(path, encoding="utf-8") as fh:
         report = verify_sealed_records([json.loads(line) for line in fh], KEY)
-    assert report["all_valid"] is True
+    # Not one unbroken chain, so all_valid fails closed; each segment is intact.
+    assert report["all_valid"] is False and report["first_invalid_index"] == 2
+    assert report["segments_valid"] is True
     assert report["segments"] == [
         {"start_index": 0, "count": 2, "first_sequence": 1, "last_sequence": 2},
         {"start_index": 2, "count": 2, "first_sequence": 1, "last_sequence": 2},
@@ -260,12 +264,33 @@ def test_two_honest_runs_in_one_file_verify_as_two_segments():
 
 def test_segmenting_does_not_hide_tampering():
     first, second = _run(3), _run(3)
+    r1, r2, r3 = first
+
+    def check(records):
+        report = verify_sealed_records(records, KEY)
+        assert report["all_valid"] is False
+        return report["segments_valid"]
+
     # A later run whose head was cut off does not start a new segment.
-    assert verify_sealed_records(first + second[1:], KEY)["first_invalid_index"] == 3
-    # A replayed run is rejected.
-    assert verify_sealed_records(first + second + first, KEY)["first_invalid_index"] == 6
+    assert check(first + second[1:]) is False
+    # A replayed run is rejected, including one replayed in front of the original.
+    assert check(first + second + first) is False
+    assert check([r2, r3, r1, r2, r3]) is False
+    assert check([r2, r3, r2, r3]) is False
     # A removal inside a run is still a gap.
-    assert verify_sealed_records(first + second[:1] + second[2:], KEY)["all_valid"] is False
+    assert check(first + second[:1] + second[2:]) is False
+
+
+def test_missing_runs_and_windows_fail_all_valid():
+    first, middle, last = _run(3), _run(3), _run(3)
+    # A removed tail or middle run leaves intact segments but not one unbroken chain.
+    for records in (first[:2] + last, first + last, first + middle + last):
+        report = verify_sealed_records(records, KEY)
+        assert report["all_valid"] is False and report["segments_valid"] is True
+    # A window that does not start at GENESIS is not a whole chain.
+    window = verify_sealed_records(first[1:], KEY)
+    assert window["all_valid"] is False and window["first_invalid_index"] == 0
+    assert window["segments_valid"] is True
 
 
 # -- ENG-36 ------------------------------------------------------------------
@@ -274,7 +299,7 @@ def test_segmenting_does_not_hide_tampering():
 def test_forged_sequence_does_not_create_gaps():
     records = _run(1)
     report = verify_sealed_records(records + [dict(records[0], sequence=20_000_000)], KEY)
-    assert report["all_valid"] is False
+    assert report["all_valid"] is False and report["segments_valid"] is False
     assert report["gaps"] == [] and report["gap_ranges"] == []
     assert report["missing_count"] == 0
 
@@ -286,6 +311,8 @@ def test_authentic_huge_gap_is_reported_as_a_bounded_range():
     ledger._sequence = 10**12
     far = ledger.record("x", {}).to_dict()
     report = verify_sealed_records([first, far], KEY)
+    # The hash link holds, but the chain is not unbroken.
+    assert report["all_valid"] is False and report["segments_valid"] is False
     assert report["gap_ranges"] == [(2, 10**12)]
     assert report["missing_count"] == 10**12 - 1
     assert len(report["gaps"]) <= 10_000 and report["gaps"][:2] == [2, 3]
@@ -359,10 +386,11 @@ def test_receiver_replaces_a_stale_unix_socket():
 
 def test_ipv6_loopback_receiver_and_sink():
     try:
-        port = _free_port("::1", socket.AF_INET6)
+        with socket.socket(socket.AF_INET6) as probe:
+            probe.bind(("::1", 0))
     except OSError:
         pytest.skip("no IPv6 loopback on this host")
-    with Receiver(address=f"[::1]:{port}") as rx:
+    with Receiver(address="[::1]:0") as rx:
         ledger = OutOfBandAuditLedger(sink=SocketAuditSink(rx.address))
         ledger.record("x", {})
         assert len(rx.wait_for(1)) == 1

@@ -57,7 +57,7 @@ import struct
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -473,6 +473,7 @@ def serve_audit_socket(
     key: Optional[bytes] = None,
     *,
     allow_remote: bool = False,
+    on_ready: Optional[Callable[[str], None]] = None,
 ) -> None:
     """Reference audit receiver for :class:`SocketAuditSink`. It seals what it stores.
 
@@ -492,6 +493,11 @@ def serve_audit_socket(
     ledger its own receiver and store: records from ledgers that share one can
     interleave, and interleaved chains fail verification.
 
+    At most 64 connections are served at once. Further peers wait in the listen backlog,
+    where the kernel accepts their connection and buffers their frames: their sends look
+    successful although nothing is stored until a slot frees, and those frames are lost
+    if the receiver stops first.
+
     Args:
         address: ``/path/to.sock`` (unix) or ``host:port`` (tcp). An empty host binds
             ``127.0.0.1``. Write IPv6 loopback as ``[::1]:port``.
@@ -501,6 +507,8 @@ def serve_audit_socket(
             Rejected frames are not counted.
         key: sealing key, at least 16 bytes. Required.
         allow_remote: opt in to binding a non-loopback TCP host. Off by default.
+        on_ready: called once with the listening address when the receiver can accept
+            connections. With TCP port 0 it carries the port the system chose.
 
     Raises:
         ValueError: when ``key`` is missing or shorter than 16 bytes, when the TCP
@@ -596,6 +604,12 @@ def serve_audit_socket(
         bound = True
         server.listen(16)
         server.settimeout(0.25)
+        if on_ready is not None:
+            if unix_mode:
+                on_ready(address)
+            else:
+                shown = f"[{bind_target[0]}]" if family == socket.AF_INET6 else bind_target[0]
+                on_ready(f"{shown}:{server.getsockname()[1]}")
 
         with open(store_path, "a", encoding="utf-8", newline="\n") as store:
             workers: List[threading.Thread] = []
@@ -663,7 +677,9 @@ class OutOfBandAuditLedger:
       whether it is true.
     * Records that were never emitted, or that were rewritten before emission, are
       outside the guarantee. A new ledger instance starts a new chain at sequence 1,
-      which :func:`verify_sealed_records` reports as a new segment.
+      so a store holding
+      more than one chain fails ``all_valid`` in :func:`verify_sealed_records`
+      (``segments_valid`` stays True).
 
     :meth:`record` is thread-safe.
     """
@@ -831,22 +847,27 @@ def verify_sealed_records(records: Sequence[Dict[str, Any]], key: bytes) -> Dict
     verifies under ``key``. Records that fail either check are invalid and take no part
     in the sequence accounting below, so a forged record cannot create gaps.
 
-    The records are read as one or more **segments**. A new segment starts at a record
-    with sequence 1 whose ``prev_hash`` is GENESIS (a ledger restart). Every other record
-    must chain to the one before it with a higher sequence number. A segment whose
-    first record repeats an earlier one (a replay) is invalid. A window that starts
-    mid-chain cannot have its first link checked.
+    ``all_valid`` is True only when the records form **one unbroken chain from GENESIS**:
+    it starts at sequence 1, and every later record chains to the one before it with the
+    next sequence number. An empty list is valid. Anything else fails, including an
+    honest ledger restart and a window that starts mid-chain.
 
-    ``all_valid`` does not say how many restarts are legitimate: compare ``segments``
-    with what you expect. Records cut from the end of a segment, or a whole segment
-    removed, cannot be detected from the store alone.
+    ``segments_valid`` tells an honest restart apart from tampering. It reads the records
+    as one or more **segments**, where a new segment starts at a record with sequence 1
+    whose ``prev_hash`` is GENESIS. It is True when every record is authentic and unique,
+    each segment is unbroken, and each segment after the first starts that way (the
+    first may be a mid-chain window, whose first link cannot be checked). Restarts give
+    ``all_valid`` False and ``segments_valid`` True. ``segments_valid`` alone does not
+    show that nothing is missing: records cut from the end of a segment before a restart,
+    or a whole segment removed, cannot be detected from the store.
 
     Returns:
-        ``{"all_valid", "count", "first_invalid_index", "gaps", "gap_ranges",
-        "missing_count", "segments"}``. ``gap_ranges`` holds inclusive ``(first, last)``
-        pairs of missing sequence numbers inside segments. ``gaps`` lists the same numbers
-        one by one, up to 10,000; ``missing_count`` is the true total. Each segment is
-        ``{"start_index", "count", "first_sequence", "last_sequence"}``.
+        ``{"all_valid", "segments_valid", "count", "first_invalid_index", "gaps",
+        "gap_ranges", "missing_count", "segments"}``. ``first_invalid_index`` is the first
+        record that breaks the single chain. ``gap_ranges`` holds inclusive
+        ``(first, last)`` pairs of missing sequence numbers inside segments. ``gaps`` lists
+        the same numbers one by one, up to 10,000; ``missing_count`` is the true total.
+        Each segment is ``{"start_index", "count", "first_sequence", "last_sequence"}``.
     """
     if not isinstance(key, (bytes, bytearray)) or len(key) < _MIN_AUDIT_KEY_BYTES:
         raise ValueError("verification key must be at least 16 bytes")
@@ -857,11 +878,13 @@ def verify_sealed_records(records: Sequence[Dict[str, Any]], key: bytes) -> Dict
     gap_ranges: List[Tuple[int, int]] = []
     missing = 0
     segments: List[Dict[str, int]] = []
-    starts: set = set()  # entry hashes of the records that opened a segment from GENESIS
+    segments_valid = True
+    seen: set = set()  # entry hashes of every authenticated record so far
     previous: Optional[Tuple[int, str]] = None  # (sequence, entry_hash) of the last record
 
     for index, record in enumerate(records):
-        ok = False
+        sound = False  # authentic, unique and consistent with its own segment
+        opens_late = False  # sound, but not a continuation of one chain from GENESIS
         try:
             seq, ts, kind, payload, prev_hash, declared = _parse_sealed_record(record)
             expected = _entry_hash(seq, ts, kind, payload, prev_hash)
@@ -874,27 +897,30 @@ def verify_sealed_records(records: Sequence[Dict[str, Any]], key: bytes) -> Dict
                 restart = seq == 1 and prev_hash == OutOfBandAuditLedger.GENESIS
                 if restart or previous is None:
                     # Sequence 1 is only valid when it chains to GENESIS.
-                    ok = expected not in starts if restart else seq != 1
-                    if restart:
-                        starts.add(expected)
+                    sound = restart or seq != 1
+                    opens_late = not restart or bool(segments)
                     segments.append({"start_index": index, "count": 0,
                                      "first_sequence": seq, "last_sequence": seq})
                 else:
-                    ok = prev_hash == previous[1] and seq > previous[0]
+                    sound = prev_hash == previous[1] and seq == previous[0] + 1
                     if seq > previous[0] + 1:
                         first, last = previous[0] + 1, seq - 1
                         gap_ranges.append((first, last))
                         missing += last - first + 1
                         room = _MAX_LISTED_GAPS - len(gaps)
                         gaps.extend(range(first, min(last + 1, first + room)))
+                sound = sound and expected not in seen
+                seen.add(expected)
                 segments[-1]["count"] += 1
                 segments[-1]["last_sequence"] = seq
                 previous = (seq, expected)
-        if not ok and first_invalid is None:
+        segments_valid = segments_valid and sound
+        if (opens_late or not sound) and first_invalid is None:
             first_invalid = index
 
     return {
         "all_valid": first_invalid is None,
+        "segments_valid": segments_valid,
         "count": len(records),
         "first_invalid_index": first_invalid,
         "gaps": gaps,
@@ -1254,7 +1280,9 @@ class BranchSparsityTracker:
             else:
                 delta = float("inf")  # first sight of this branch cannot be "frozen"
             deltas[branch_id] = delta
-            if delta <= self.threshold and branch_id not in self._frozen:
+            if delta > self.threshold:
+                self._frozen.pop(branch_id, None)  # moving again: no longer frozen
+            elif branch_id not in self._frozen:
                 self._frozen[branch_id] = int(loop_idx)
 
         self._previous = {k: v.detach().clone() for k, v in branch_states.items()}
