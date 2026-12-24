@@ -11,44 +11,13 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
+from .agent_tools import _robust_serialize_value
 from .abstention import (
     AbstentionVerdict,
     GeometricAbstentionGate,
     _restore_nonfinite_fields,
     _strict_json_dumps,
 )
-
-
-def _robust_serialize_value(val: Any) -> Any:
-    """Robust serializer handling torch.Tensor, numpy types, sets, dataclasses, dicts, lists."""
-    if val is None or isinstance(val, (bool, int, float, str)):
-        return val
-    if isinstance(val, torch.Tensor):
-        if val.numel() == 1:
-            return val.item()
-        return val.detach().cpu().tolist()
-    try:
-        import numpy as np
-        if isinstance(val, np.floating):
-            return float(val)
-        if isinstance(val, np.integer):
-            return int(val)
-        if isinstance(val, np.ndarray):
-            return val.tolist()
-    except ImportError:
-        pass
-    if isinstance(val, (set, frozenset)):
-        try:
-            return sorted(list(val))
-        except TypeError:
-            return list(val)
-    if hasattr(val, "to_dict") and callable(val.to_dict):
-        return val.to_dict()
-    if isinstance(val, dict):
-        return {str(k): _robust_serialize_value(v) for k, v in val.items()}
-    if isinstance(val, (list, tuple)):
-        return [_robust_serialize_value(v) for v in val]
-    return str(val)
 
 
 class ResultBase:

@@ -40,7 +40,7 @@ MOVED = {
         "_RESULT_BUILDERS", "_LEAF_PRIMITIVES", "_build_result", "_stage_context_value",
         "_assemble_cascade_result", "_flatten_questions", "_assemble_plan",
         "_check_packed_matches", "_primitive_from_branch", "_primitive_kind",
-        "_conformal_and_energy", "_schema_mutation_from_raw",
+        "_schema_mutation_from_raw",
     ],
     latent_ops: ["LatentOpsMixin"],
 }
@@ -50,8 +50,16 @@ KEPT = [
     "RhenEngine", "AdvancedRhenEngine", "RhenAbstentionError", "_DEFAULT_ENGINE",
     "get_default_engine", "reset_default_engine", "decide", "evaluate",
     "_model_inference_lock", "_MODEL_LOCKS", "_gate_keywords",
-    "ConformalPredictionEngine", "EnergyOODDetector", "PackedRhenSequence", "get_rhen_packer",
 ]
+
+#: Names rhen.rhen imports from other rhen modules and must keep exposing.
+REIMPORTED = {
+    "ConformalPredictionEngine": "rhen.meta_cognitive_monitor",
+    "EnergyOODDetector": "rhen.meta_cognitive_monitor",
+    "PackedRhenSequence": "rhen.rhen_packer",
+    "get_rhen_packer": "rhen.rhen_packer",
+    "_robust_serialize_value": "rhen.agent_tools",
+}
 
 
 @pytest.mark.parametrize(
@@ -67,6 +75,33 @@ def test_kept_names_still_in_rhen_rhen(name):
     assert name in vars(R)
 
 
+@pytest.mark.parametrize("name,home", sorted(REIMPORTED.items()))
+def test_reimported_names_are_the_home_objects(name, home):
+    import importlib
+
+    assert getattr(R, name) is getattr(importlib.import_module(home), name)
+
+
+def test_robust_serialize_value_has_one_definition():
+    from rhen import agent_tools
+
+    assert primitives._robust_serialize_value is agent_tools._robust_serialize_value
+    assert R._robust_serialize_value is agent_tools._robust_serialize_value
+
+
+def test_rhen_rhen_is_a_plain_module():
+    import types
+
+    assert type(R) is types.ModuleType
+
+
+def test_extract_conformal_and_energy_reads_engine_state_lazily():
+    # Values present in the raw branch are used as is; the engine's conformal engine
+    # and OOD detector are not consulted, so a bare engine works.
+    engine = R.RhenEngine.__new__(R.RhenEngine)
+    assert engine._extract_conformal_and_energy({"conformal_set": {"a": 1}, "free_energy": 1.0}) == ({"a": 1}, 1.0)
+
+
 def test_engine_classes_stay_in_rhen_rhen():
     for name in ("RhenEngine", "AdvancedRhenEngine", "RhenAbstentionError", "decide", "get_default_engine"):
         assert getattr(R, name).__module__ == "rhen.rhen"
@@ -76,29 +111,6 @@ def test_engine_classes_stay_in_rhen_rhen():
 def test_package_exports_point_at_the_same_objects():
     for name in ("RhenEngine", "ChoiceResult", "GeometricAbstentionGate", "LatentSearchEngine", "decide"):
         assert getattr(rhen, name) is getattr(R, name)
-
-
-def test_patch_of_moved_name_on_rhen_rhen_reaches_moved_code(monkeypatch):
-    def boom(*a, **k):
-        raise RuntimeError("solver failed")
-
-    monkeypatch.setattr(R, "_min_norm_point", boom)
-    assert abstention._min_norm_point is boom
-    v = R.GeometricAbstentionGate().evaluate(
-        [0.9, 0.1], option_latents=[[1.0, 0.0], [0.0, 1.0]], query_latent=[0.5, 0.5]
-    )
-    assert v.decision == R.ABSTAIN
-    monkeypatch.undo()
-    assert abstention._min_norm_point is R._min_norm_point
-    assert abstention._min_norm_point is not boom
-
-
-def test_patch_forwards_to_every_module_sharing_the_object(monkeypatch):
-    sentinel = object()
-    monkeypatch.setattr(R, "_stable_seed", sentinel)
-    assert primitives._stable_seed is sentinel
-    assert latent_search._stable_seed is sentinel
-    assert latent_ops._stable_seed is sentinel
 
 
 def test_patched_latent_search_engine_on_rhen_rhen_is_used_by_the_mixin(monkeypatch):
@@ -164,3 +176,11 @@ def test_action_store_and_certificate_are_package_exports():
     assert not store.seen("x")
     store.add("x")
     assert store.seen("x")
+
+
+def test_deleting_a_reexport_on_rhen_rhen_leaves_the_gate_working(monkeypatch):
+    monkeypatch.delattr(R, "_min_norm_point")
+    monkeypatch.undo()
+    assert abstention._min_norm_point is R._min_norm_point
+    d = R.GeometricAbstentionGate().convex_hull_distance([[1.0, 0.0], [0.0, 1.0]], [0.5, 0.5])
+    assert d <= 0
