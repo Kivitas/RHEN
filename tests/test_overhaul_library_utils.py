@@ -88,6 +88,44 @@ def test_chunk_budget_property():
         _assert_budget("\n".join(lines), budget, rng.randrange(0, budget))
 
 
+@pytest.mark.parametrize(
+    "text",
+    ["z\r\n" * 200, "aaaaaaa\r\n" * 50, "a" * 7 + "\n" + "b" * 395 + "\n"],
+    ids=["crlf_short", "crlf", "trailing_newline"],
+)
+def test_single_window_text_respects_the_budget(text):
+    chunker = SemanticBoundaryChunker(max_chunk_tokens=100, overlap_tokens=0)
+    assert chunker.describe(text)["token_budget_respected"]
+
+
+def test_chunk_budget_property_with_crlf_and_trailing_newlines():
+    rng = random.Random(99)
+    for _ in range(100):
+        lines = [_random_line(rng) for _ in range(rng.randrange(1, 40))]
+        newline = rng.choice(["\n", "\r\n"])
+        budget = rng.randrange(20, 250)
+        text = newline.join(lines) + newline * rng.randrange(3)
+        _assert_budget(text, budget, rng.randrange(0, budget))
+
+
+def test_overlap_near_the_budget_is_clamped_and_never_swallows_a_chunk():
+    chunker = SemanticBoundaryChunker(max_chunk_tokens=400, overlap_tokens=399)
+    chunks = chunker.chunk("z\n" * 2000)
+    assert len(chunks) < 30, len(chunks)
+    for a, b in zip(chunks, chunks[1:]):
+        assert b.start_line > a.start_line
+        repeated = "\n".join(["z"] * max(0, a.end_line - b.start_line + 1))
+        assert chunker.count_tokens(repeated) <= 200
+
+
+def test_overlap_does_not_contain_a_whole_small_chunk():
+    # A boundary right after the start gives a first chunk smaller than the overlap.
+    text = "a: 1\nb: 2\n" + "\n".join(["word " * 5] * 100)
+    chunks = SemanticBoundaryChunker(max_chunk_tokens=100, overlap_tokens=60).chunk(text)
+    for a, b in zip(chunks, chunks[1:]):
+        assert b.start_line > a.start_line, (a.start_line, a.end_line, b.start_line)
+
+
 # -- P20 / P21: trajectory graph ---------------------------------------------------
 
 def test_terminal_reward_is_averaged_across_rollouts():
@@ -99,19 +137,37 @@ def test_terminal_reward_is_averaged_across_rollouts():
     assert graph.solve()["b"] == pytest.approx(0.0)
 
 
-def test_step_advantage_of_identical_rewards_is_zero():
+def test_step_advantage_of_identical_rollouts_is_zero_on_every_edge():
     graph = TrajectoryGraph()
+    states = ["s%d" % i for i in range(51)]  # longer than the default iteration count
     for _ in range(2):
-        graph.add_rollout(["a", "b"], [0.1])
-    assert graph.step_level_advantage() == {"a": 0.0}
+        graph.add_rollout(states, [0.1] * 50)
+    adv = graph.step_level_advantage()
+    assert set(adv) == set(zip(states, states[1:]))
+    assert all(abs(v) < 1e-9 for v in adv.values()), adv
 
 
-def test_step_advantage_is_relative_to_a_baseline():
+def test_step_advantage_separates_actions_at_one_state():
     graph = TrajectoryGraph(gamma=1.0)
-    graph.add_rollout(["good", "g"], [1.0])
-    graph.add_rollout(["bad", "b"], [0.0])
-    graph.solve()
-    assert graph.step_level_advantage() == {"good": pytest.approx(1.0), "bad": pytest.approx(-1.0)}
+    graph.add_rollout(["s", "x"], [1.0])
+    graph.add_rollout(["s", "y"], [0.0])
+    assert graph.step_level_advantage() == {
+        ("s", "x"): pytest.approx(0.5),
+        ("s", "y"): pytest.approx(-0.5),
+    }
+
+
+def test_step_advantage_discount_override_also_solves_the_values():
+    def build(gamma):
+        graph = TrajectoryGraph(gamma=gamma)
+        graph.add_rollout(["a", "b", "c"], [0.0, 1.0], terminal_reward=1.0)
+        graph.add_rollout(["a", "d"], [0.5])
+        return graph
+
+    overridden = build(0.99)
+    assert overridden.step_level_advantage(discount=0.5) == pytest.approx(
+        build(0.5).step_level_advantage()
+    )
 
 
 # -- P22: fit_boptr ----------------------------------------------------------------
@@ -146,6 +202,22 @@ def test_nan_confidence_abstains():
         probabilities={"pay": 0.9, "no": 0.1}, confidence=float("nan"), should_abstain=False
     )
     outcome = policy.evaluate(result, {"uncertainty": 0.0, "breach_prob_any_step_upper": 0.0})
+    assert outcome.status == PolicyStatus.ABSTAIN
+
+
+@pytest.mark.parametrize("probabilities", [{"pay": math.nan, "no": 0.1}, {"no": 0.7, "pay": math.nan}])
+def test_nan_probability_abstains_in_either_order(probabilities):
+    policy = DecisionPolicy(utility=lambda o, f: 1.0)
+    result = types.SimpleNamespace(probabilities=probabilities, confidence=0.9, should_abstain=False)
+    outcome = policy.evaluate(result, {"uncertainty": 0.0})
+    assert outcome.status == PolicyStatus.ABSTAIN
+    assert outcome.option is None
+
+
+def test_nan_breach_probability_abstains_even_without_approval_tiers():
+    policy = DecisionPolicy(utility=lambda o, f: 1.0, approval_required_tiers=())
+    result = types.SimpleNamespace(probabilities={"pay": 0.9}, confidence=0.9, should_abstain=False)
+    outcome = policy.evaluate(result, {"uncertainty": 0.0, "breach_prob_any_step_upper": math.nan})
     assert outcome.status == PolicyStatus.ABSTAIN
 
 

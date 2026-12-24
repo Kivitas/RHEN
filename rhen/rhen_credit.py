@@ -138,6 +138,13 @@ class TrajectoryGraph:
         backups. Accumulating would diverge on cycles, and a shared-prefix
         rollout graph always contains them.
         """
+        values = self._values(self.gamma, self.iterations, self.tol)
+        for nid, node in self.nodes.items():
+            node.value = values[nid]
+        return values
+
+    def _values(self, gamma: float, iterations: int, tol: float) -> Dict[str, float]:
+        """Node values under discount ``gamma``, without storing them on the nodes."""
         if not self.nodes:
             return {}
         outgoing: Dict[str, List[Tuple[str, float]]] = defaultdict(list)
@@ -148,7 +155,7 @@ class TrajectoryGraph:
             nid: (n.outcome_reward if n.terminal else 0.0)
             for nid, n in self.nodes.items()
         }
-        for _ in range(self.iterations):
+        for _ in range(iterations):
             nxt: Dict[str, float] = {}
             for nid, node in self.nodes.items():
                 edges = outgoing.get(nid, [])
@@ -156,16 +163,14 @@ class TrajectoryGraph:
                     nxt[nid] = node.outcome_reward if node.terminal else values[nid]
                     continue
                 backup = sum(
-                    reward + self.gamma * values[head] for head, reward in edges
+                    reward + gamma * values[head] for head, reward in edges
                 ) / len(edges)
                 # A terminal node keeps its observed outcome as an anchor.
                 nxt[nid] = backup if not node.terminal else 0.5 * backup + 0.5 * node.outcome_reward
             delta = max(abs(nxt[k] - values[k]) for k in values)
             values = nxt
-            if delta < self.tol:
+            if delta < tol:
                 break
-        for nid, node in self.nodes.items():
-            node.value = values[nid]
         return values
 
     def edge_credit(self) -> List[Dict[str, Any]]:
@@ -186,38 +191,23 @@ class TrajectoryGraph:
 
     def step_level_advantage(
         self, discount: Optional[float] = None
-    ) -> Dict[str, float]:
-        """Per-tail-state advantage, normalised against all steps in the graph.
+    ) -> Dict[Tuple[str, str], float]:
+        """Temporal-difference advantage of every step, keyed by ``(tail, head)``.
 
-        Each step backs up ``reward + gamma * V(head)``. A state's advantage is
-        the mean backup of its outgoing steps, minus the mean backup of every
-        step, divided by the standard deviation of every step. It is 0 for all
-        states when the backups do not differ. ``V(head)`` comes from the last
-        :meth:`solve`, which this method runs.
-
-        The baseline is the group of all steps rather than ``V(state)``: the
-        value of a state is itself the mean of its backups, so that difference
-        would always be zero.
-
-        This is the drop-in replacement for the group-normalised advantage that
-        ``RLCDOptimizer`` currently uses at the *sequence* level.
+        ``reward + gamma * V(head) - V(tail)``, where ``gamma`` is ``discount``
+        (default: the graph's) and ``V`` is solved with that same ``gamma``.
+        Repeated steps between the same two states are averaged. A positive value
+        means the step did better than the average step taken from ``tail``.
+        Rollouts that are identical and visit no state twice get 0 on every step.
+        Node values stored by :meth:`solve` are left as they are.
         """
         gamma = self.gamma if discount is None else float(discount)
-        values = self.solve()
-        buckets: Dict[str, List[float]] = defaultdict(list)
+        # A value moves one step per iteration, so allow for the longest path.
+        values = self._values(gamma, max(self.iterations, len(self.nodes) + 1), 1e-12)
+        buckets: Dict[Tuple[str, str], List[float]] = defaultdict(list)
         for tail, head, reward in self.edges:
-            buckets[tail].append(reward + gamma * values[head])
-        backups = [v for vals in buckets.values() for v in vals]
-        if not backups:
-            return {}
-        baseline = sum(backups) / len(backups)
-        std = (sum((v - baseline) ** 2 for v in backups) / len(backups)) ** 0.5
-        if std < 1e-8:
-            return {state: 0.0 for state in buckets}
-        return {
-            state: (sum(vals) / len(vals) - baseline) / std
-            for state, vals in buckets.items()
-        }
+            buckets[(tail, head)].append(reward + gamma * values[head] - values[tail])
+        return {edge: sum(vals) / len(vals) for edge, vals in buckets.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -402,6 +392,8 @@ class CascadeSearch:
     derives a **Budgeted Operating-Point Transition Rule**::
 
         N_base ~= alpha * N_rl ** beta
+
+    (the paper's rule, which :func:`fit_boptr` does not fit; see its docstring)
 
     i.e. much of a policy's measured RL gain is a shift in *sampling
     efficiency* toward points the base policy can already reach under search.

@@ -314,7 +314,8 @@ class SemanticBoundaryChunker:
             ``None``, a character-ratio estimate (``_CHARS_PER_TOKEN``) is used for
             budget enforcement only; the decision itself never depends on it.
         max_chunk_tokens: ``C_max``. Hard budget per chunk.
-        overlap_tokens: ``C_overlap``. Tokens repeated between adjacent chunks.
+        overlap_tokens: ``C_overlap``. Tokens repeated between adjacent chunks,
+            as whole lines. Values above half of ``max_chunk_tokens`` act as that half.
         min_chunk_tokens: Chunks smaller than this are merged forward, so a
             boundary-dense document does not shatter into one-line chunks.
     """
@@ -363,9 +364,10 @@ class SemanticBoundaryChunker:
     def chunk(self, state: Any) -> List[Chunk]:
         """Split ``state`` into an ordered list of :class:`Chunk` objects.
 
-        ``state`` may be a ``str``, or any object convertible to a string. When the
-        payload has *no* semantic boundary at all it is returned as a single chunk
-        rather than being force-cut mid-token.
+        ``state`` may be a ``str``, or any object convertible to a string. A payload
+        that fits ``C_max`` is returned as one chunk. A longer one is cut at
+        semantic boundaries, or between lines at the budget where there is none.
+        A line is never split, and neither is a fenced block.
         """
         text = state if isinstance(state, str) else _stringify(state)
         if not text.strip():
@@ -374,7 +376,8 @@ class SemanticBoundaryChunker:
         lines = text.splitlines()
         windows = self._plan_windows(lines, find_semantic_boundaries(text))
 
-        if len(windows) == 1:
+        # The raw text can be longer than its joined lines (CRLF, trailing newline).
+        if len(windows) == 1 and self.count_tokens(text) <= self.max_chunk_tokens:
             return [
                 Chunk(
                     index=0,
@@ -429,10 +432,12 @@ class SemanticBoundaryChunker:
 
         windows: List[Tuple[int, int, int, str]] = []
         cursor = 0
+        previous = 0
         strength = "hard"
         while cursor < n:
             unit_end = fence_ends.get(cursor, cursor + 1)
-            start = self._overlap_start(lines, cursor, inside)
+            # Starting after the previous window did keeps it from being repeated whole.
+            start = self._overlap_start(lines, cursor, min(cursor, previous + 1), inside)
             # Overlap gives way before the first unit of new content does.
             while start < cursor and not self._fits(lines, start, unit_end):
                 start = inside.get(start + 1, start + 1)
@@ -455,6 +460,7 @@ class SemanticBoundaryChunker:
                             end, next_strength = c, "hard"
                             break
             windows.append((start, cursor, end, strength))
+            previous = start
             cursor, strength = end, next_strength
 
         return windows
@@ -481,17 +487,37 @@ class SemanticBoundaryChunker:
                 bad = mid
         return good
 
-    def _overlap_start(self, lines: Sequence[str], cut: int, inside: Dict[int, int]) -> int:
-        """First line of the overlap before ``cut``: whole lines within ``C_overlap``."""
-        start = cut
-        while (
-            self.overlap_tokens > 0
-            and start > 0
-            and self.count_tokens("\n".join(lines[start - 1 : cut])) <= self.overlap_tokens
-        ):
-            start -= 1
+    def _overlap_start(
+        self, lines: Sequence[str], cut: int, floor: int, inside: Dict[int, int]
+    ) -> int:
+        """First line, at or after ``floor``, of the overlap before ``cut``.
+
+        The overlap is whole lines within ``C_overlap``, clamped to half of
+        ``C_max`` so that every window keeps room for new content. Gallops and
+        then bisects, like :meth:`_furthest_fit`.
+        """
+        budget = min(self.overlap_tokens, self.max_chunk_tokens // 2)
+        if budget <= 0:
+            return cut
+
+        def within(start: int) -> bool:
+            return self.count_tokens("\n".join(lines[start:cut])) <= budget
+
+        good, bad, step = cut, floor - 1, 1
+        while good > floor:
+            probe = max(floor, good - step)
+            if not within(probe):
+                bad = probe
+                break
+            good, step = probe, step * 2
+        while good - bad > 1:
+            mid = (good + bad) // 2
+            if within(mid):
+                good = mid
+            else:
+                bad = mid
         # Overlap never begins inside a fenced block: that would orphan its opening fence.
-        return min(cut, inside.get(start, start))
+        return min(cut, inside.get(good, good))
 
     def _assemble(
         self,
