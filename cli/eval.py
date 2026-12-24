@@ -27,7 +27,16 @@ from rhen.research.evaluate import (
     load_splits,
     resolve_precision,
 )
-from rhen.research.inference import apply_calibration, load_calibration, load_model, load_tokenizer, resolve_device
+from rhen.research.errors import UserInputError
+from rhen.research.inference import (
+    CALIBRATION_FILE,
+    apply_calibration,
+    check_num_loops,
+    load_calibration,
+    load_model,
+    load_tokenizer,
+    resolve_device,
+)
 from rhen.research.manifest import write_json
 from rhen.research.presets import preset_config
 try:
@@ -265,7 +274,7 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
         ("--joint-min-panel-probability", args.joint_min_panel_probability),
     ):
         if not 0.0 <= value <= 1.0:
-            raise ValueError(f"{flag} must be in [0, 1], got {value}")
+            raise UserInputError(f"{flag} must be in [0, 1], got {value}")
     if args.challenge and not os.path.isfile(args.challenge):
         parser.error(f"Challenge file not found: {args.challenge}")
     device = resolve_device(args.device)
@@ -286,6 +295,7 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
         cfg = EOSConfig(**preset_config(args.preset))
         model = EOSModel(cfg).to(device)
         model.eval()
+    check_num_loops(model, args.num_loops)
     tokenizer = load_tokenizer(args.checkpoint, args.tokenizer)
 
     report: Dict[str, Any] = {
@@ -315,8 +325,10 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
             comparison_splits["challenge"] = challenge
         engine = RhenEngine(model=model, tokenizer=tokenizer, device=device)
         # Compare what rhen-decide would deploy: calibrated, when a calibration exists.
+        source = "fitted in this run"
         if calibration is None and args.checkpoint:
             calibration = load_calibration(args.checkpoint)
+            source = os.path.join(args.checkpoint, CALIBRATION_FILE)
         if calibration is not None:
             apply_calibration(engine, calibration)
         with devmod.autocast(device, policy):
@@ -326,6 +338,12 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
                 min_panel_probability=args.joint_min_panel_probability,
                 num_loops=args.num_loops,
             )
+        report["joint_choice"]["calibration"] = None if calibration is None else {
+            "source": source,
+            "temperature": calibration.temperature,
+            "conformal_alpha": calibration.conformal_alpha,
+            "conformal_qhat": calibration.conformal_qhat,
+        }
 
     # Determine report output path
     out_path = args.out

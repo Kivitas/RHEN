@@ -17,6 +17,7 @@ import sys
 from typing import Optional, Sequence
 
 from cli._errors import report_user_errors
+from rhen.research.errors import UserInputError
 from rhen.research.tasks import FAMILIES, RULES, SPLITS, write_benchmark
 
 
@@ -117,10 +118,10 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
     invalid = set(family_list) - set(FAMILIES)
     if not family_list or invalid:
         problem = f"Unknown task families: {sorted(invalid)}" if invalid else "No task families given"
-        raise ValueError(f"{problem}. Choose from: {list(FAMILIES)}")
+        raise UserInputError(f"{problem}. Choose from: {list(FAMILIES)}")
     for flag, size in (("--train", args.train), ("--val", args.val), ("--test", args.test), ("--ood", args.ood)):
         if size < 0:
-            raise ValueError(f"{flag} must be 0 or more, got {size}")
+            raise UserInputError(f"{flag} must be 0 or more, got {size}")
 
     os.makedirs(target_dir, exist_ok=True)
 

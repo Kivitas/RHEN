@@ -262,6 +262,10 @@ def test_p10_stdin_json_without_state_key_is_the_state(monkeypatch, capsys, payl
 
 @pytest.mark.parametrize("state, warns", [
     ("state.jsn.json", True),
+    ("state.jsn", True),
+    ("state.josn", True),
+    ("data/state.jsn", True),
+    ("data\\state", True),
     ("a.json{", True),
     ("./missing/state", True),
     ('{"a": 1', True),
@@ -343,3 +347,113 @@ def test_p16_tasks_out_dir_is_a_file(tmp_path, capsys):
     target = tmp_path / "f"
     target.write_text("x", encoding="utf-8")
     _fails(capsys, tasks.run, [str(target), "--train", "2"])
+
+
+# -- review follow-ups ------------------------------------------------------------------------
+
+@pytest.mark.parametrize("state", [
+    [1],
+    {"train_config": [1]},
+    {"train_config": {"tokenizer_path": 5.5}},
+])
+def test_p27_malformed_trainer_state_is_a_clear_error(checkpoint, capsys, state):
+    with open(os.path.join(checkpoint, "trainer_state.json"), "w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+    err = _fails(capsys, decide.run, ["-c", checkpoint, "-s", STATE, "--noul", "ok?", "--device", "cpu"])
+    assert "trainer_state.json" in err
+
+
+def test_p27_relative_tokenizer_path_is_resolved_against_the_run_directory(tmp_path, monkeypatch):
+    from rhen.research.inference import load_tokenizer
+    from rhen.tokenizer import DEFAULT_TOKENIZER_DIR
+
+    run_dir = tmp_path / "run"
+    ck = run_dir / "checkpoints" / "step_00000001"
+    ck.mkdir(parents=True)
+    shutil.copytree(DEFAULT_TOKENIZER_DIR, str(run_dir / "tok"))
+    _record_tokenizer(str(ck), "tok")
+    monkeypatch.chdir(tmp_path)
+    assert load_tokenizer(str(ck)).tokenizer.name_or_path == str(run_dir / "tok")
+
+    # Not in the run directory: relative to the current directory, as recorded.
+    shutil.copytree(DEFAULT_TOKENIZER_DIR, str(tmp_path / "cwdtok"))
+    _record_tokenizer(str(ck), "cwdtok")
+    assert load_tokenizer(str(ck)).tokenizer.name_or_path == "cwdtok"
+
+
+@pytest.mark.parametrize("content", [
+    "{}",
+    '{"n_calibration": 3}',
+    '{"temperature": true}',
+    '{"conformal_alpha": 0.1, "conformal_qhat": true}',
+    '{"conformal_alpha": true, "conformal_qhat": 0.5}',
+])
+def test_p1_empty_or_boolean_calibration_is_invalid(checkpoint, capsys, content):
+    with open(os.path.join(checkpoint, CALIBRATION), "w", encoding="utf-8") as fh:
+        fh.write(content)
+    err = _fails(capsys, decide.run, ["-c", checkpoint, "-s", STATE, "--noul", "ok?", "--device", "cpu"])
+    assert CALIBRATION in err
+
+
+def test_p1_apply_calibration_replaces_an_earlier_one(base_checkpoint):
+    from rhen import Choice
+    from rhen.research.inference import apply_calibration
+
+    args = decide.build_parser().parse_args(["-c", base_checkpoint, "--device", "cpu"])
+    engine = decide.initialize_engine(args)
+    question = [Choice("Queue", ["Auto", "Manual", "Senior"])]
+    raw = list(engine.evaluate(STATE, question)[0].probabilities.values())
+    apply_calibration(engine, DecisionCalibration(temperature=0.1))
+    cal = DecisionCalibration(temperature=0.25, conformal_alpha=0.2, conformal_qhat=0.7)
+    apply_calibration(engine, cal)
+    apply_calibration(engine, cal)
+    result = engine.evaluate(STATE, question)[0]
+    assert list(result.probabilities.values()) == pytest.approx(cal.apply(raw), abs=1e-6)
+
+
+@pytest.mark.parametrize("argv", [
+    ["--noul", ""],
+    ["--extract", " "],
+    ["--choice", "", "a", "b"],
+    ["--range", ""],
+])
+def test_p17_empty_question_text_is_rejected_on_flags(capsys, argv):
+    _fails(capsys, decide.run, ["-s", STATE, *argv, "--device", "cpu"])
+
+
+@pytest.mark.parametrize("fitted", [True, False])
+def test_p1_joint_choice_report_names_its_calibration(checkpoint, data_dir, tmp_path, fitted):
+    cal_path = os.path.join(checkpoint, CALIBRATION)
+    DecisionCalibration(1.5, 0.1, 0.8, 20).save(cal_path)
+    out = str(tmp_path / "r.json")
+    split = ["--val", os.path.join(data_dir, "val.jsonl")] if fitted else []
+    assert rhen_eval.run(["-c", checkpoint, *split, "--test", os.path.join(data_dir, "test.jsonl"),
+                          "--joint-choice", "reverse", "--device", "cpu", "--no-order-check",
+                          "-q", "-o", out]) == 0
+    with open(out, encoding="utf-8") as fh:
+        used = json.load(fh)["joint_choice"]["calibration"]
+    if fitted:
+        assert used["source"] == "fitted in this run"
+        assert used["temperature"] == DecisionCalibration.load(cal_path).temperature
+    else:
+        assert used["source"] == cal_path and used["temperature"] == 1.5
+
+
+@pytest.mark.parametrize("error", [ValueError, RuntimeError])
+def test_p16_internal_errors_are_not_swallowed(monkeypatch, error):
+    def broken(self, *args, **kwargs):
+        raise error("internal bug")
+
+    monkeypatch.setattr("rhen.RhenEngine.evaluate", broken)
+    with pytest.raises(error, match="internal bug"):
+        decide.run(["-s", STATE, "--noul", "ok?", "--device", "cpu"])
+
+
+def test_p16_num_loops_above_the_model_limit_and_binary_inputs(data_dir, tmp_path, capsys):
+    _fails(capsys, decide.run, ["-s", STATE, "--noul", "ok?", "--device", "cpu", "--num-loops", "999"])
+    _fails(capsys, rhen_eval.run, ["-d", data_dir, "--device", "cpu", "--num-loops", "999"])
+    binary = tmp_path / "bin.json"
+    binary.write_bytes(b"\xff\xfe\x00")
+    _fails(capsys, decide.run, ["-s", f"@{binary}", "--noul", "ok?", "--device", "cpu"])
+    _fails(capsys, decide.run, ["-s", STATE, "-q", str(binary), "--device", "cpu"])
+    _fails(capsys, rhen_eval.run, ["--val", str(binary), "--device", "cpu"])

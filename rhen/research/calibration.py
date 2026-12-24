@@ -16,6 +16,8 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import torch
 
+from rhen.research.errors import UserInputError
+
 
 def _pad_log_probs(prob_lists: Sequence[Sequence[float]]) -> torch.Tensor:
     width = max(len(p) for p in prob_lists)
@@ -105,16 +107,26 @@ class DecisionCalibration:
 
     @classmethod
     def load(cls, path: str) -> "DecisionCalibration":
-        """Read a saved calibration; raise ``ValueError`` if it is malformed."""
+        """Read a saved calibration; raise ``UserInputError`` if it is malformed.
+
+        A file with neither ``temperature`` nor ``conformal_qhat`` is malformed: it
+        calibrates nothing.
+        """
         with open(path, "r", encoding="utf-8") as fh:
             try:
-                calibration = cls(**json.load(fh))
+                data = json.load(fh)
+                if not isinstance(data, dict) or not {"temperature", "conformal_qhat"} & data.keys():
+                    raise ValueError("it has neither a temperature nor a conformal_qhat")
+                calibration = cls(**data)
                 calibration._validate()
             except (TypeError, ValueError) as exc:
-                raise ValueError(f"{path}: invalid calibration file: {exc}") from exc
+                raise UserInputError(f"{path}: invalid calibration file: {exc}") from exc
         return calibration
 
     def _validate(self) -> None:
+        for name in ("temperature", "conformal_alpha", "conformal_qhat"):
+            if isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be a number, not a boolean")
         if not (math.isfinite(self.temperature) and self.temperature > 0):
             raise ValueError(f"temperature must be a positive number, got {self.temperature!r}")
         if self.conformal_alpha is not None and not 0.0 < self.conformal_alpha < 1.0:
