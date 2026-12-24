@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - README section "Predictive layer and forecast-aware decisions".
 
 ### Changed
+- **OOD boundary and RLCD sampling** (ENG-18, ENG-24). `EnergyOODDetector.is_ood` is now `energy > ood_threshold` (was `>=`), and `compute_energy` raises `TypeError` for inputs that are not 1-D scores. `RLCDOptimizer` samples its group from the reference policy and no longer forces the label into it.
 - **`verify_sealed_records` verdicts** (ENG-10). `all_valid` is True only for one unbroken chain from GENESIS, so restarts, sequence gaps and mid-chain windows fail it. The new `segments_valid` is True when every segment is intact with no repeats and later segments start at GENESIS; an honest restart gives `all_valid` False, `segments_valid` True.
 - **Legacy config keys emit a `FutureWarning`**. Python shows it under its default filters, whereas a `DeprecationWarning` is hidden from library callers. The warning names every removed key passed to `EOSConfig`, its group classes, `from_dict` or `from_pretrained`. Those keys are still accepted and dropped, so older configs and checkpoints load.
 
@@ -45,6 +46,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `OrchestratorConfig`: `use_fused_recurrent_kernels`, `checkpoint_policy`, `use_triton`
 
 ### Fixed
+- **Selective coverage and conformal inputs** (ENG-06, ENG-22, ENG-23). `compute_coverage_at_error_budget` counts every error and keeps confidence ties together. The monitor uses the engine's calibrated alpha. `ConformalPredictionEngine` rejects alpha outside (0, 1) and non-finite scores, and its quantile rank no longer rounds up on float error.
+- **Energy and Platt inputs** (ENG-18, ENG-41). Tensor scores give a finite energy; `apply_platt_scaling` no longer overflows.
+- **RLCD updates** (ENG-24). `num_epochs > 1` on model outputs takes a `logits_fn` (otherwise `ValueError`), and `grad_norm` covers the optimizer's parameters.
+- **Language routing** (ENG-25). Greek, Gujarati and more ranges are covered, unknown letters count, kana implies Japanese, and Latin-script languages are scored by stopword hits.
+- **Savings and guard arithmetic** (ENG-38, ENG-39, ENG-40). A branch that moves again is unfrozen; the duration baseline no longer scales with `min_loops`; a drop of exactly `tolerance` is accepted.
 - **Audit receiver no longer loses records** (ENG-02). It keeps idle connections open and serves each on its own thread; `SocketAuditSink` reconnects when the peer has closed. There is still no acknowledgement. A store write failure now stops the receiver with `OSError`.
 - **Audit ledger concurrency and restarts** (ENG-09, ENG-10). `record` is thread-safe. `verify_sealed_records` reports `segments` and rejects any repeated record.
 - **Audit sink and receiver edges** (ENG-34, ENG-36, ENG-37). `FileAuditSink` failures raise `AuditSinkError`; only authenticated records count toward gaps, `gaps` lists at most 10,000 numbers (`gap_ranges`, `missing_count` are complete); IPv6 loopback works.
