@@ -1280,10 +1280,10 @@ class BranchSparsityTracker:
             else:
                 delta = float("inf")  # first sight of this branch cannot be "frozen"
             deltas[branch_id] = delta
-            if delta > self.threshold:
-                self._frozen.pop(branch_id, None)  # moving again: no longer frozen
-            elif branch_id not in self._frozen:
-                self._frozen[branch_id] = int(loop_idx)
+            if delta <= self.threshold:
+                self._frozen.setdefault(branch_id, int(loop_idx))
+            else:  # moving again, or a NaN delta: never counts as frozen
+                self._frozen.pop(branch_id, None)
 
         self._previous = {k: v.detach().clone() for k, v in branch_states.items()}
         self._last_delta = deltas

@@ -262,3 +262,64 @@ def test_guard_accepts_a_drop_of_exactly_tolerance():
     guard.establish_baseline([1] * 100, [1] * 100)
     assert guard.evaluate([1] * 98 + [0] * 2, [1] * 100)["accepted"] is True
     assert guard.evaluate([1] * 97 + [0] * 3, [1] * 100)["accepted"] is False
+
+
+# Review fix round 1 ---------------------------------------------------------
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_non_comparable_delta_never_counts_as_frozen(value):
+    tracker = BranchSparsityTracker(threshold=.05, min_loops=2)
+    for loop, state in enumerate([0., 0., value, value], 1):
+        tracker.observe(loop, {0: torch.full((4,), state)})
+    assert tracker.frozen_branches() == []
+
+
+@pytest.mark.parametrize("label", [99, 4, -1])
+def test_rlcd_rejects_out_of_range_label(label):
+    opt = RLCDOptimizer(seed=0)
+    with pytest.raises(ValueError, match="label_index"):
+        opt.policy_gradient_step(torch.zeros(4), label)
+    assert opt.step_count == 0
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_rlcd_rejects_non_finite_old_logits(bad):
+    with pytest.raises(ValueError, match="old_logits"):
+        RLCDOptimizer(seed=0).policy_gradient_step(
+            torch.zeros(2), 0, old_logits=torch.tensor([bad, 0.]))
+
+
+def test_rlcd_equal_rewards_give_no_advantage():
+    # One sampled option only: every reward is identical, so the policy must not move.
+    logits = torch.tensor([30., 0., 0.], requires_grad=True)
+    sgd = torch.optim.SGD([logits], lr=1e6)
+    opt = RLCDOptimizer(seed=0, group_size=7, kl_coef=0.0, calibration_weight=.3)
+    before = logits.detach().clone()
+    out = opt.policy_gradient_step(logits, 1, optimizer=sgd)
+    assert out["sampled_indices"] == [0] * 7
+    assert out["grad_norm"] == 0.0
+    assert torch.equal(logits.detach(), before)
+
+
+@pytest.mark.parametrize("text,language", [
+    ("Serve aiuto per il server", "it"),
+    ("Errore per favore", "it"),
+    ("Il server non e raggiungibile", "it"),
+    ("Como reiniciar o servidor", "pt"),
+    ("Como faço isso", "pt"),
+    ("O servidor não responde", "pt"),
+    ("Como reiniciar el servidor", "es"),
+    ("El servidor no esta funcionando", "es"),
+    ("Restart if requests per second die", "en"),
+    ("Καλημέρα κόσμε, ο διακομιστής", "greek"),
+    ("東京都庁舎前駅の障害", "ja"),
+    ("પ્રણાલી સ્થિતિ a", "gujarati"),
+])
+def test_latin_language_separation(text, language):
+    assert MultilingualDecisionRouter().detect_language(text) == language
+
+
+@pytest.mark.parametrize("row", [[.9, float("nan")], [float("nan"), .9], [.9, float("inf")]])
+def test_coverage_rejects_non_finite_anywhere_in_a_row(row):
+    with pytest.raises(ValueError):
+        coverage([[.8, .2], row], [0, 0])

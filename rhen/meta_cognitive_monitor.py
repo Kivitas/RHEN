@@ -958,10 +958,10 @@ class RhenCalibrator:
 
         samples = []
         for probs, target in zip(probabilities, labels):
+            if not all(math.isfinite(p) for p in probs):
+                raise ValueError("probabilities must be finite")
             pred_idx = max(range(len(probs)), key=lambda k: probs[k])
             conf = probs[pred_idx]
-            if not math.isfinite(conf):
-                raise ValueError("probabilities must be finite")
             samples.append((conf, pred_idx == target))
 
         # Sort descending by confidence
