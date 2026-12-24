@@ -68,6 +68,24 @@ def _model_inference_lock(model: Any) -> "threading.RLock":
             return _UNKEYABLE_MODEL_LOCK
 
 
+_ALL_GATE_KEYWORDS = frozenset({"margin_mode", "threshold", "free_energy_threshold"})
+
+
+def _gate_keywords(gate: Any) -> "frozenset":
+    """Which of the newer ``evaluate`` keywords ``gate`` accepts.
+
+    Duck-typed gates, and subclasses that override ``evaluate`` with the older
+    signature, must keep working, so keywords are passed only when accepted.
+    """
+    try:
+        params = inspect.signature(gate.evaluate).parameters
+    except (TypeError, ValueError, AttributeError):
+        return frozenset()
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return _ALL_GATE_KEYWORDS
+    return frozenset(k for k in _ALL_GATE_KEYWORDS if k in params)
+
+
 #: String stand-ins for non-finite floats in strict JSON output.
 _NONFINITE_TO_JSON = {math.inf: "Infinity", -math.inf: "-Infinity"}
 _JSON_TO_NONFINITE = {"Infinity": math.inf, "-Infinity": -math.inf, "NaN": math.nan}
@@ -1447,6 +1465,19 @@ class _ResultContext:
         self.state_text = state_text
 
 
+def _forced_abstain(verdict: AbstentionVerdict, reason: str, drop_prefix: Optional[str] = None) -> AbstentionVerdict:
+    """``verdict`` turned into an Abstain with ``reason`` first (fail closed)."""
+    others = [r for r in verdict.reasons if not (drop_prefix and r.startswith(drop_prefix))]
+    return AbstentionVerdict(
+        decision=ABSTAIN,
+        reasons=[reason] + others,
+        free_energy=verdict.free_energy,
+        conformal_size=verdict.conformal_size,
+        hull_distance=verdict.hull_distance,
+        max_probability=verdict.max_probability,
+    )
+
+
 def _raw_temperature(raw: Dict[str, Any]) -> float:
     return float(raw.get("temperature", 1.0))
 
@@ -1546,6 +1577,11 @@ def _build_multichoice_result(q: "MultiChoice", raw: Dict[str, Any], ctx: _Resul
     if isinstance(raw_probs, torch.Tensor):
         raw_probs = raw_probs.detach().cpu().reshape(-1).tolist()
     raw_probs = [float(p) for p in raw_probs]
+    if raw_probs and len(raw_probs) != len(q.options):
+        raise ValueError(
+            f"MultiChoice {q.question!r}: the model returned {len(raw_probs)} probabilities "
+            f"for {len(q.options)} options"
+        )
     prob_dict = {opt: p for opt, p in zip(q.options, raw_probs)}
     selected_indices = raw.get("selected_indices", [i for i, p in enumerate(raw_probs) if p >= q.threshold])
     selected_options = raw.get(
@@ -1561,6 +1597,8 @@ def _build_multichoice_result(q: "MultiChoice", raw: Dict[str, Any], ctx: _Resul
         probabilities=prob_dict, free_energy=energy, conformal_set=conf_set,
         margin_mode="threshold", threshold=float(q.threshold),
     )
+    if not raw_probs:
+        verdict = _forced_abstain(verdict, "no label probabilities")
     return MultiChoiceResult(
         question=q.question,
         selected_indices=selected_indices,
@@ -1599,6 +1637,9 @@ def _build_range_result(q: "Range", raw: Dict[str, Any], ctx: _ResultContext) ->
     energy = raw.get("free_energy")
     energy = None if energy is None else float(energy)
     verdict = ctx.verdict(probabilities=None, free_energy=energy, conformal_set=conf_set)
+    # No probabilities reach the gate for a range, so check its own outputs here.
+    if not all(math.isfinite(v) for v in (expected_val, int_low, int_high, conf)):
+        verdict = _forced_abstain(verdict, "non-finite range output")
     return RangeResult(
         question=q.question,
         expected_value=expected_val,
@@ -1650,14 +1691,7 @@ def _build_extract_result(q: "Extract", raw: Dict[str, Any], ctx: _ResultContext
         probabilities=[conf], free_energy=energy, conformal_set=conf_set, margin_mode="confidence",
     )
     if empty:
-        verdict = AbstentionVerdict(
-            decision=ABSTAIN,
-            reasons=["no value extracted"] + [r for r in verdict.reasons if not r.startswith("confidence ")],
-            free_energy=verdict.free_energy,
-            conformal_size=verdict.conformal_size,
-            hull_distance=verdict.hull_distance,
-            max_probability=verdict.max_probability,
-        )
+        verdict = _forced_abstain(verdict, "no value extracted", drop_prefix="confidence ")
     return ExtractResult(
         slot_name=q.slot_name,
         extracted_value=extracted_val,
@@ -2004,8 +2038,8 @@ class RhenEngine:
         This is the single place where "I don't know" is decided. It combines three
         independent failure detectors, each catching a case the others miss:
 
-        1. **Free energy** ``E > 4.5`` -- the state is far off the training
-           manifold, so *every* answer would be a guess.
+        1. **Free energy** ``E > ood_detector.ood_threshold`` -- the state is far
+           off the training manifold, so *every* answer would be a guess.
         2. **Conformal set** ``|C(S)| = 0`` -- the calibrated prediction set is
            empty, meaning no candidate carries enough mass to commit to.
         3. **Latent convex hull distance** -- the query falls outside the convex
@@ -2019,16 +2053,20 @@ class RhenEngine:
 
         The energy cut-off is the engine's ``ood_detector.ood_threshold`` unless the
         gate was given an explicit ``free_energy_threshold``. ``margin_mode`` and
-        ``threshold`` are passed to :meth:`GeometricAbstentionGate.evaluate`.
+        ``threshold`` are passed to :meth:`GeometricAbstentionGate.evaluate` when the
+        gate's ``evaluate`` accepts them; a gate with the older signature gets the
+        older call.
         """
         gate = getattr(self, "abstention_gate", None)
         if gate is None:
             gate = GeometricAbstentionGate()
+        accepts = _gate_keywords(gate)
         gate_kwargs: Dict[str, Any] = {}
-        if margin_mode != "top2":
+        if margin_mode != "top2" and {"margin_mode", "threshold"} <= accepts:
+            # A gate with the older signature gets the call it understands.
             gate_kwargs["margin_mode"] = margin_mode
             gate_kwargs["threshold"] = threshold
-        if isinstance(gate, GeometricAbstentionGate):
+        if "free_energy_threshold" in accepts:
             detector = getattr(self, "ood_detector", None)
             ood_threshold = getattr(detector, "ood_threshold", None)
             if ood_threshold is not None:
@@ -2060,15 +2098,18 @@ class RhenEngine:
         """
         model = getattr(self, "model", None)
         with self._inference_lock():
-            was_training = bool(getattr(model, "training", False))
-            if was_training:
+            # Record every submodule's flag: a model may be in train mode with some
+            # parts frozen in eval mode, and ``train(True)`` would flatten that.
+            modules = list(model.modules()) if isinstance(model, torch.nn.Module) else []
+            flags = [m.training for m in modules]
+            if any(flags):
                 model.eval()
             try:
                 with torch.no_grad():
                     yield
             finally:
-                if was_training:
-                    model.train(True)
+                for m, flag in zip(modules, flags):
+                    m.training = flag
 
     def _result_context(self, state: Any = "") -> _ResultContext:
         """Bind the engine's hooks for the shared result builders."""
@@ -2393,15 +2434,14 @@ class RhenEngine:
             return None
 
         packer = self.packer or get_rhen_packer(self.tokenizer)
-        packed = packer.pack(
-            state=state,
-            questions_and_options=[(question, list(options))],
-            device=self.device,
-        )
-        if not isinstance(packed, PackedRhenSequence):
-            return None
-
         with self._inference_context():
+            packed = packer.pack(
+                state=state,
+                questions_and_options=[(question, list(options))],
+                device=self.device,
+            )
+            if not isinstance(packed, PackedRhenSequence):
+                return None
             details = self.model.forward_rhen(packed)[0]
             opts = self._fused_option_latents(details)
             if opts is None:
@@ -2447,12 +2487,12 @@ class RhenEngine:
         if not hasattr(self.model, "forward_rhen"):
             return None, None
         packer = self.packer or get_rhen_packer(self.tokenizer)
-        packed = packer.pack(
-            state=state,
-            questions_and_options=[(str(root_question), [str(c) for c in candidate_branches])],
-            device=self.device,
-        )
         with self._inference_context():
+            packed = packer.pack(
+                state=state,
+                questions_and_options=[(str(root_question), [str(c) for c in candidate_branches])],
+                device=self.device,
+            )
             details = self.model.forward_rhen(packed)[0]
             opts = self._fused_option_latents(details)
             state_repr = opts.mean(dim=1) if opts is not None else None
@@ -3411,8 +3451,28 @@ def _is_raw_question(q: Any) -> bool:
     )
 
 
-def _raw_result_verdict(res: Dict[str, Any], eng: Any) -> AbstentionVerdict:
-    """Verdict for a raw-tuple result, which is the model's plain dict."""
+def _raw_multichoice_threshold(question: Any) -> Optional[float]:
+    """The selection threshold of a raw ``(q, opts, "multichoice", meta)`` tuple, else None."""
+    if not isinstance(question, tuple) or len(question) < 3:
+        return None
+    meta: Any = None
+    if isinstance(question[2], Mapping):
+        meta = question[2]
+        kind = meta.get("primitive_type", meta.get("type"))
+    else:
+        kind = question[2]
+        meta = question[3] if len(question) >= 4 else None
+    if not isinstance(kind, str) or kind.strip().lower() != "multichoice":
+        return None
+    return float(meta.get("threshold", 0.5)) if isinstance(meta, Mapping) else 0.5
+
+
+def _raw_result_verdict(res: Dict[str, Any], eng: Any, question: Any = None) -> AbstentionVerdict:
+    """Verdict for a raw-tuple result, which is the model's plain dict.
+
+    A raw multichoice tuple has independent labels, so it is judged by each
+    label's distance to its threshold, as a typed ``MultiChoice`` is.
+    """
     probs = res.get("probabilities")
     if isinstance(probs, torch.Tensor):
         probs = probs.detach().cpu().reshape(-1).tolist()
@@ -3421,6 +3481,12 @@ def _raw_result_verdict(res: Dict[str, Any], eng: Any) -> AbstentionVerdict:
         conf_set, energy = eng._extract_conformal_and_energy(
             res, probabilities=probs, scores=res.get("scores"),
             temperature=float(res.get("temperature", 1.0)),
+        )
+    threshold = _raw_multichoice_threshold(question)
+    if threshold is not None:
+        return eng.abstention_verdict(
+            probabilities=probs, free_energy=energy, conformal_set=conf_set,
+            margin_mode="threshold", threshold=threshold,
         )
     return eng.abstention_verdict(probabilities=probs, free_energy=energy, conformal_set=conf_set)
 
@@ -3514,12 +3580,12 @@ def decide(
         results = eng.evaluate(normalized_state, q_list, effort=effort, num_loops=num_loops, **kwargs)
 
     processed = []
-    for res in results:
+    for idx, res in enumerate(results):
         if on_abstain == "return":
             processed.append(res)
             continue
         if isinstance(res, dict):
-            v = _raw_result_verdict(res, eng)
+            v = _raw_result_verdict(res, eng, q_list[idx] if idx < len(q_list) else None)
             is_abstained = v.should_abstain
         else:
             v = getattr(res, "abstention_verdict", None)
