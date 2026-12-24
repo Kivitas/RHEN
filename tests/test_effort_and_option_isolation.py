@@ -397,8 +397,10 @@ class TestIntraBranchOptionIsolation(unittest.TestCase):
 
         packed_a = plain_packer.pack(state, [(question, options)])
         packed_b = plain_packer.pack(state, [(question, perm)])
-        self.assertIsNone(packed_a.position_ids)
-        self.assertIsNone(packed_b.position_ids)
+        # Non-isolated packs carry per-branch (not per-option) positions since M-02,
+        # flagged options_isolated=False so the isolating model still isolates them.
+        self.assertFalse(packed_a.options_isolated)
+        self.assertFalse(packed_b.options_isolated)
 
         res_a = model.evaluate_rhen(packed_a)[0]
         res_b = model.evaluate_rhen(packed_b)[0]

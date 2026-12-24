@@ -153,6 +153,9 @@ class PackedRhenSequence:
     latent_slot_indices: Optional[List[int]] = None
     is_speculative_tree: bool = False
     position_ids: Optional[torch.Tensor] = None
+    # Whether attention_mask / position_ids already isolate options within each branch.
+    # None means unknown (hand-built packs); forward_rhen then trusts position_ids if set.
+    options_isolated: Optional[bool] = None
 
 
 def extract_branch_option_spans(
@@ -202,6 +205,8 @@ def build_isolated_position_ids(
       ``question_end_pos + 1``.
     - ``<|decide|>`` (and any trailing trigger tokens) starts at
       ``question_end_pos + 1 + max_opt_len``.
+    - A branch with no option spans is numbered ``state_length .. state_length + len - 1``
+      (pass empty spans to get per-branch restarts without option isolation).
     """
     pos = list(range(total_len))
     curr_offset = state_length
@@ -518,6 +523,15 @@ class RhenPacker:
                 device=device,
                 dtype=torch.float32,
             )
+            # Every branch restarts at state_length, so a question's RoPE distance to the
+            # state does not depend on the branches packed before it.
+            position_ids = build_isolated_position_ids(
+                state_length=state_len,
+                branch_lengths=branch_lengths,
+                branch_option_spans=[[] for _ in branch_lengths],
+                total_len=len(all_ids),
+                device=device,
+            )
 
         # Locate latent slot token indices if present
         latent_slot_id = getattr(self.tokenizer, "latent_slot_token_id", None)
@@ -564,6 +578,7 @@ class RhenPacker:
             latent_slot_indices=latent_slot_indices,
             is_speculative_tree=False,
             position_ids=position_ids,
+            options_isolated=bool(use_isolate),
         )
 
     def pack(
