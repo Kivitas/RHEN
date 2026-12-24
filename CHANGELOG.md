@@ -50,6 +50,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `OrchestratorConfig`: `use_fused_recurrent_kernels`, `checkpoint_policy`, `use_triton`
 
 ### Fixed
+- **`rhen-decide` applies the checkpoint's calibration** (P1). `decision_calibration.json` now sets the temperature and conformal threshold for Noul, Choice and Score answers (`conformal_set.calibrated: true`; the output names the calibration). `--alpha` defaults to the fitted alpha and a conflicting value is refused; a malformed file is an error. MultiChoice, Range and Extract stay uncalibrated.
+- **Checkpoint tokenizer** (P27). `rhen-eval` and `rhen-decide` use the `tokenizer_path` recorded at training and fail if it is gone, unless `--tokenizer` is given.
+- **Evaluation** (P6, P7, P18). A multichoice-only `val` split skips calibration instead of crashing; a named split file or directory that does not exist is an error; `--precision` is applied. `rhen.research.evaluate` and `rhen-eval` share one implementation.
+- **`rhen-decide` input and output** (P8-P10, P26). `--score` without levels uses five; `--format text` shows False, 0.0 and extracted values; a piped JSON object without `state` is the state; a state that looks like a missing path or broken JSON prints a warning.
+- **CLI user errors** (P16, P17). `rhen-decide`, `rhen-eval` and `rhen-tasks` print one `Error:` line and exit 1, and reject out-of-range numbers, empty or duplicate options and bad question JSON.
 - **Trainer input checks** (P2, P3, P14). Empty decision files, unknown `model_overrides` keys, out-of-range or wrong-typed settings and (in the trainer and `rhen-train`, including `--dry-run`) missing input paths raise `ValueError`.
 - **Checkpoints and resume** (P4, P11, P15). `resume="never"` refuses a run directory that already holds checkpoints, pruning never removes the checkpoint just written, and a `latest` naming a missing directory is an error. Resume applies the current lr, betas and weight decay and records changed settings in `manifest.json`; changing the optimizer is refused. The final step is saved even with `save_every=0`.
 - **Finished and interrupted runs** (P12, P13). Re-running a finished run keeps `final_metrics.json`. Ctrl-C finishes the step and saves a checkpoint; a second Ctrl-C aborts without saving.

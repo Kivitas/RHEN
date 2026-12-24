@@ -13,13 +13,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import re
 import sys
 import time
 from typing import Any, Dict, List, Optional, Sequence
 
-from rhen.research import device as devmod
-from rhen.research.checkpointing import load_model_from_checkpoint
+from cli._errors import report_user_errors
+from rhen.research.inference import apply_calibration, load_calibration, load_model, load_tokenizer, resolve_device
 from rhen.research.presets import preset_config
 try:
     from rhen.config import EOSConfig
@@ -45,6 +47,18 @@ from rhen import (
     Score,
     ScoreResult,
 )
+
+
+#: Same five levels as ``RhenEngine.score`` uses when none are given.
+DEFAULT_SCORE_LEVELS = ["Level 0", "Level 1", "Level 2", "Level 3", "Level 4"]
+
+
+def _looks_like_path_or_json(text: str) -> bool:
+    if text.startswith(("{", "[", "./", "../", "~/")) or text.endswith(("}", "]")):
+        return True
+    return not any(c.isspace() for c in text) and bool(
+        re.search(r"\.(jsonl?|txt|ya?ml|csv|md|xml|log)\b", text, re.IGNORECASE)
+    )
 
 
 def _parse_state_arg(state_arg: Optional[str]) -> Any:
@@ -73,18 +87,66 @@ def _parse_state_arg(state_arg: Optional[str]) -> Any:
     try:
         return json.loads(state_arg)
     except (json.JSONDecodeError, ValueError):
+        if _looks_like_path_or_json(state_arg.strip()):
+            sys.stderr.write(
+                f"Warning: state {state_arg[:60]!r} is not a file or valid JSON; reading it as literal text.\n"
+            )
         return state_arg
+
+
+def _string_list(item: Dict[str, Any], key: str) -> List[str]:
+    values = item.get(key, [])
+    if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+        raise ValueError(f"{key!r} must be a list of strings, got {values!r}")
+    return values
+
+
+def _number(value: Any, name: str) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a number, got {value!r}") from None
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return number
+
+
+def _bounds(low: Any, high: Any, low_name: str, high_name: str) -> Dict[str, float]:
+    bounds = {low_name: _number(low, low_name), high_name: _number(high, high_name)}
+    if not bounds[low_name] < bounds[high_name]:
+        raise ValueError(f"{low_name} must be below {high_name}, got {low} and {high}")
+    return bounds
+
+
+def _score(question: str, levels: List[str], min_score: Any = 0.0, max_score: Any = 10.0) -> Score:
+    if len(set(levels)) != len(levels):
+        raise ValueError(f"Score levels must be unique, got {levels}")
+    return Score(
+        question=question,
+        levels=list(levels) or list(DEFAULT_SCORE_LEVELS),
+        **_bounds(min_score, max_score, "min_score", "max_score"),
+    )
 
 
 def _dict_to_primitive(item: Dict[str, Any]) -> Any:
     """Convert question dict to corresponding RHEN typed primitive."""
-    kind = item.get("type", item.get("primitive", "choice")).lower()
+    if not isinstance(item, dict):
+        raise ValueError(f"each question must be a JSON object, got {item!r}")
+    kind = str(item.get("type", item.get("primitive", "choice"))).lower()
+    if kind not in ("noul", "choice", "joint_choice", "score", "multichoice", "range", "extract"):
+        raise ValueError(f"Unknown primitive type: {kind}")
     question = item.get("question", item.get("proposition", ""))
     if kind == "noul":
-        return Noul(proposition=question or item.get("text", ""))
+        question = question or item.get("text", "")
+    elif kind == "extract":
+        question = item.get("slot_name", item.get("slot", question))
+    if not isinstance(question, str) or not question.strip():
+        raise ValueError(f"{kind} question needs non-empty text: {item!r}")
+
+    if kind == "noul":
+        return Noul(proposition=question)
     elif kind == "choice":
-        options = item.get("options", [])
-        return Choice(question=question, options=options)
+        return Choice(question=question, options=_string_list(item, "options"))
     elif kind == "joint_choice":
         return JointChoice(
             question, item.get("options", []), requirements=item.get("requirements", {}),
@@ -94,24 +156,32 @@ def _dict_to_primitive(item: Dict[str, Any]) -> Any:
             min_panel_probability=item.get("min_panel_probability", 0.0),
         )
     elif kind == "score":
-        levels = item.get("levels", [])
-        min_s = float(item.get("min_score", 0.0))
-        max_s = float(item.get("max_score", 10.0))
-        return Score(question=question, levels=levels, min_score=min_s, max_score=max_s)
+        return _score(question, _string_list(item, "levels"), item.get("min_score", 0.0), item.get("max_score", 10.0))
     elif kind == "multichoice":
-        options = item.get("options", [])
-        thresh = float(item.get("threshold", 0.5))
-        return MultiChoice(question=question, options=options, threshold=thresh)
+        threshold = _number(item.get("threshold", 0.5), "threshold")
+        if not 0.0 <= threshold <= 1.0:
+            raise ValueError(f"threshold must be in [0, 1], got {threshold}")
+        return MultiChoice(question=question, options=_string_list(item, "options"), threshold=threshold)
     elif kind == "range":
-        min_v = float(item.get("min_val", 0.0))
-        max_v = float(item.get("max_val", 100.0))
-        return Range(question=question, min_val=min_v, max_val=max_v)
-    elif kind == "extract":
-        slot = item.get("slot_name", item.get("slot", question))
-        query = item.get("query", "")
-        return Extract(slot_name=slot, query=query)
-    else:
-        raise ValueError(f"Unknown primitive type: {kind}")
+        return Range(
+            question=question,
+            **_bounds(item.get("min_val", 0.0), item.get("max_val", 100.0), "min_val", "max_val"),
+        )
+    return Extract(slot_name=question, query=item.get("query", ""))
+
+
+def _questions_from_list(items: Any, source: str) -> List[Any]:
+    if not isinstance(items, list):
+        raise ValueError(f"{source} must be a JSON array of question objects")
+    return [_dict_to_primitive(item) for item in items]
+
+
+def _questions_from_json(text: str, source: str) -> List[Any]:
+    try:
+        items = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{source} is not valid JSON: {exc}") from exc
+    return _questions_from_list(items, source)
 
 
 def _serialize_result(res: Any, engine: Optional[RhenEngine] = None, check_abstention: bool = True) -> Dict[str, Any]:
@@ -204,6 +274,21 @@ def _serialize_result(res: Any, engine: Optional[RhenEngine] = None, check_abste
     return data
 
 
+def _decision_value(r: Dict[str, Any]) -> str:
+    """The decided value of a serialized result; False, 0.0 and "" are values too."""
+    if "choice_label" in r:
+        return str(r["choice_label"])
+    if "decision" in r:
+        return str(r["decision"])
+    if "score" in r:
+        return f"{r['score']:.2f}"
+    if "selected_options" in r:
+        return str(r["selected_options"])
+    if "expected_value" in r:
+        return f"{r['expected_value']:.2f}"
+    return str(r.get("extracted_value") or "-")
+
+
 def format_table(results: List[Dict[str, Any]]) -> str:
     """Format evaluation results into a clean ASCII table."""
     lines = []
@@ -215,19 +300,7 @@ def format_table(results: List[Dict[str, Any]]) -> str:
         q = r.get("question") or r.get("proposition") or r.get("slot_name") or "-"
         if len(q) > 30:
             q = q[:27] + "..."
-        dec = (
-            str(r.get("choice_label"))
-            if "choice_label" in r
-            else str(r.get("decision"))
-            if "decision" in r
-            else f"{r.get('score'):.2f}"
-            if "score" in r
-            else str(r.get("selected_options"))
-            if "selected_options" in r
-            else f"{r.get('expected_value'):.2f}"
-            if "expected_value" in r
-            else str(r.get("extracted_value", "-"))
-        )
+        dec = _decision_value(r)
         if len(dec) > 20:
             dec = dec[:17] + "..."
         conf = f"{r.get('confidence', 0.0):.2f}"
@@ -252,14 +325,13 @@ class _QuestionAction(argparse.Action):
                 parser.error("Choice requires at least question and 2 options: --choice 'Q?' opt1 opt2 ...")
             items.append(Choice(question=values[0], options=values[1:]))
         elif option_string == "--score":
-            levels = values[1:] if len(values) > 1 else []
-            items.append(Score(question=values[0], levels=levels))
+            items.append(_score(values[0], values[1:]))
         elif option_string == "--multichoice":
             items.append(MultiChoice(question=values[0], options=values[1:]))
         elif option_string == "--range":
-            min_v = float(values[1]) if len(values) > 1 else 0.0
-            max_v = float(values[2]) if len(values) > 2 else 100.0
-            items.append(Range(question=values[0], min_val=min_v, max_val=max_v))
+            min_v = values[1] if len(values) > 1 else 0.0
+            max_v = values[2] if len(values) > 2 else 100.0
+            items.append(Range(question=values[0], **_bounds(min_v, max_v, "min_val", "max_val")))
         elif option_string == "--extract":
             slot = values[0]
             query = values[1] if len(values) > 1 else ""
@@ -303,7 +375,7 @@ def build_parser() -> argparse.ArgumentParser:
         action=_QuestionAction,
         nargs="+",
         metavar="ITEM",
-        help="Score: Continuous/ordinal ranking. Usage: --score 'Risk level' [level1 level2 ...]",
+        help="Score: Continuous/ordinal ranking. Usage: --score 'Risk level' [level1 level2 ...] (default: five levels).",
     )
     parser.add_argument(
         "--multichoice",
@@ -360,7 +432,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tokenizer",
         default=None,
-        help="Tokenizer name or directory path (default: bundled EOS tokenizer).",
+        help="Tokenizer name or directory path (default: the checkpoint's training tokenizer, else bundled).",
     )
     parser.add_argument(
         "--num-loops",
@@ -371,8 +443,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--alpha",
         type=float,
-        default=0.05,
-        help="Conformal prediction alpha error rate (default: 0.05).",
+        default=None,
+        help="Conformal prediction alpha error rate (default: the checkpoint calibration's alpha, else 0.05).",
     )
     parser.add_argument(
         "--ood-threshold",
@@ -409,39 +481,50 @@ def build_questions_from_args(args: argparse.Namespace) -> List[Any]:
 
     if args.questions_file:
         with open(args.questions_file, "r", encoding="utf-8") as fh:
-            items = json.load(fh)
-            for item in items:
-                questions.append(_dict_to_primitive(item))
+            questions.extend(_questions_from_json(fh.read(), args.questions_file))
 
     if args.questions_json:
-        items = json.loads(args.questions_json)
-        for item in items:
-            questions.append(_dict_to_primitive(item))
+        questions.extend(_questions_from_json(args.questions_json, "--questions-json"))
 
     return questions
 
 
 def initialize_engine(args: argparse.Namespace) -> RhenEngine:
-    """Initialize RhenEngine using either a checkpoint or a lightweight preset."""
-    device = devmod.resolve_device(args.device)
+    """Initialize RhenEngine using either a checkpoint or a lightweight preset.
+
+    A checkpoint brings its training tokenizer and, if ``rhen-eval`` has run, its decision
+    calibration (see ``rhen.research.inference``).
+    """
+    if args.alpha is not None and not 0.0 < args.alpha < 1.0:
+        raise ValueError(f"--alpha must be between 0 and 1, got {args.alpha}")
+    if math.isnan(args.ood_threshold):
+        raise ValueError("--ood-threshold must be a number, got nan")
+    device = resolve_device(args.device)
+    calibration = None
     if args.checkpoint:
-        model = load_model_from_checkpoint(args.checkpoint, device=device)
+        model = load_model(args.checkpoint, device)
+        calibration = load_calibration(args.checkpoint)
     else:
         cfg = EOSConfig(**preset_config(args.preset))
         model = EOSModel(cfg).to(device)
 
-    tokenizer = None
-    if args.tokenizer:
-        from tokenizer import get_tokenizer
+    if calibration is not None and calibration.conformal_qhat is not None and args.alpha is not None:
+        if not math.isclose(args.alpha, calibration.conformal_alpha):
+            raise ValueError(
+                f"the checkpoint is calibrated for alpha={calibration.conformal_alpha}, not {args.alpha}; "
+                f"drop --alpha or rerun rhen-eval with --alpha {args.alpha}"
+            )
 
-        tokenizer = get_tokenizer(args.tokenizer)
-
+    tokenizer = load_tokenizer(args.checkpoint, args.tokenizer)
     engine = RhenEngine(model=model, tokenizer=tokenizer, device=device)
-    engine.conformal_engine.alpha = args.alpha
+    engine.conformal_engine.alpha = 0.05 if args.alpha is None else args.alpha
     engine.ood_detector.ood_threshold = args.ood_threshold
+    if calibration is not None:
+        apply_calibration(engine, calibration)
     return engine
 
 
+@report_user_errors
 def run(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -462,17 +545,16 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
         # Check if stdin is a JSON object with state and questions
         try:
             parsed = json.loads(stdin_data)
-            if isinstance(parsed, dict):
-                if "state" in parsed:
-                    state = parsed["state"]
-                if "questions" in parsed and not questions:
-                    for q in parsed["questions"]:
-                        questions.append(_dict_to_primitive(q))
-            elif isinstance(parsed, list) and not state:
-                state = parsed
         except json.JSONDecodeError:
             if not state:
                 state = stdin_data
+        else:
+            if isinstance(parsed, dict) and ("state" in parsed or "questions" in parsed):
+                state = parsed.get("state")
+                if "questions" in parsed and not questions:
+                    questions.extend(_questions_from_list(parsed["questions"], "stdin 'questions'"))
+            elif args.state in (None, "-") or isinstance(parsed, list):
+                state = parsed  # the input is the state itself
 
     if state is None and args.state and args.state != "-":
         state = _parse_state_arg(args.state)
@@ -495,11 +577,18 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
         for r in raw_results
     ]
 
+    calibration = getattr(engine, "calibration", None)
     output_payload: Dict[str, Any] = {
         "results": serialized,
         "elapsed_ms": round(elapsed_ms, 2),
         "device": str(engine.device),
         "num_questions": len(serialized),
+        "calibration": None if calibration is None else {
+            "temperature": calibration.temperature,
+            "conformal_alpha": calibration.conformal_alpha,
+            "conformal_qhat": calibration.conformal_qhat,
+            "n_calibration": calibration.n_calibration,
+        },
     }
 
     # Format output
@@ -514,9 +603,8 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
     elif args.format == "text":
         lines = []
         for r in serialized:
-            lines.append(f"[{r['primitive'].upper()}] {r.get('question') or r.get('proposition')}")
-            dec = r.get("choice_label") or r.get("decision") or r.get("score") or r.get("selected_options") or r.get("expected_value")
-            lines.append(f"  Decision: {dec} (confidence: {r.get('confidence', 0.0):.4f})")
+            lines.append(f"[{r['primitive'].upper()}] {r.get('question') or r.get('proposition') or r.get('slot_name')}")
+            lines.append(f"  Decision: {_decision_value(r)} (confidence: {r.get('confidence', 0.0):.4f})")
             if "abstention" in r:
                 lines.append(f"  Action:   {r['abstention']['action']} (reasons: {r['abstention']['reasons']})")
         lines.append(f"Latency: {elapsed_ms:.1f}ms")

@@ -16,6 +16,7 @@ import os
 import sys
 from typing import Optional, Sequence
 
+from cli._errors import report_user_errors
 from rhen.research.tasks import FAMILIES, RULES, SPLITS, write_benchmark
 
 
@@ -99,6 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+@report_user_errors
 def run(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -111,13 +113,16 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
     if not target_dir:
         parser.error("out_dir is required (e.g. `rhen-tasks data/decisions` or `--out-dir data/decisions`)")
 
-    os.makedirs(target_dir, exist_ok=True)
-
     family_list = [f.strip() for f in args.families.split(",") if f.strip()]
     invalid = set(family_list) - set(FAMILIES)
-    if invalid:
-        sys.stderr.write(f"Error: Unknown task families: {sorted(invalid)}. Choose from: {list(FAMILIES)}\n")
-        return 1
+    if not family_list or invalid:
+        problem = f"Unknown task families: {sorted(invalid)}" if invalid else "No task families given"
+        raise ValueError(f"{problem}. Choose from: {list(FAMILIES)}")
+    for flag, size in (("--train", args.train), ("--val", args.val), ("--test", args.test), ("--ood", args.ood)):
+        if size < 0:
+            raise ValueError(f"{flag} must be 0 or more, got {size}")
+
+    os.makedirs(target_dir, exist_ok=True)
 
     if not args.quiet:
         print(f"Generating RHEN decision benchmark at '{target_dir}'...")
