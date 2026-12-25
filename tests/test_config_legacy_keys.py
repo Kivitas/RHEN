@@ -66,6 +66,17 @@ LEGACY = [
 ]
 LEGACY_VALUES = {key: value for _cls, key, value in LEGACY}
 
+#: Removed keys that keep a read-only, warning EOSConfig property for one release (M-20).
+DEPRECATION_PROPERTIES = {"num_key_value_heads", "router_type", "rhen_halt_confidence_threshold"}
+
+
+def _kept(obj, key):
+    """Whether ``obj`` still holds ``key``: as an attribute, or as instance state for the
+    keys that keep a deprecation property (reading those would only warn)."""
+    if key in DEPRECATION_PROPERTIES and isinstance(obj, EOSConfig):
+        return key in vars(obj)
+    return hasattr(obj, key)
+
 
 def _capture(fn):
     """Run ``fn`` and return (its result, the removed-key FutureWarnings it emitted)."""
@@ -86,7 +97,7 @@ class TestLegacyKeysOnFlatConstructor(unittest.TestCase):
                 cfg, removed = _capture(lambda: EOSConfig(**{key: value}))
                 self.assertEqual(len(removed), 1, [str(w.message) for w in removed])
                 self.assertIn(key, str(removed[0].message))
-                self.assertFalse(hasattr(cfg, key))
+                self.assertFalse(_kept(cfg, key))
                 self.assertNotIn(key, cfg.to_dict())
 
     def test_all_removed_keys_in_one_call_give_one_warning_naming_all(self):
@@ -96,7 +107,7 @@ class TestLegacyKeysOnFlatConstructor(unittest.TestCase):
         for key in LEGACY_VALUES:
             self.assertIn(key, message)
         self.assertEqual(cfg.hidden_size, 32)
-        self.assertFalse(any(hasattr(cfg, key) for key in LEGACY_VALUES))
+        self.assertFalse(any(_kept(cfg, key) for key in LEGACY_VALUES))
 
     def test_warning_points_at_the_caller(self):
         _cfg, removed = _capture(lambda: EOSConfig(use_triton=True))
@@ -144,7 +155,7 @@ class TestLegacyKeysOnFromDict(unittest.TestCase):
         self.assertEqual(len(removed), 1)
         for key in LEGACY_VALUES:
             self.assertIn(key, str(removed[0].message))
-            self.assertFalse(hasattr(cfg, key))
+            self.assertFalse(_kept(cfg, key))
             self.assertNotIn(key, cfg.to_dict())
         self.assertEqual(cfg.hidden_size, 32)
         self.assertEqual(payload, original, "the caller's dict must not be mutated")
@@ -155,7 +166,7 @@ class TestLegacyKeysOnFromDict(unittest.TestCase):
                 cfg, removed = _capture(lambda: EOSConfig.from_dict({key: value}))
                 self.assertEqual(len(removed), 1)
                 self.assertIn(key, str(removed[0].message))
-                self.assertFalse(hasattr(cfg, key))
+                self.assertFalse(_kept(cfg, key))
 
     def test_removed_key_passed_as_from_dict_kwarg_is_also_warned(self):
         cfg, removed = _capture(lambda: EOSConfig.from_dict({"hidden_size": 32}, use_triton=True))

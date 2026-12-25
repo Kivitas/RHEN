@@ -26,8 +26,6 @@ from rhen.optim.grouped_gemm import GroupedGEMMWrapper
 from rhen.rhen_packer import RhenPacker
 from rhen.tokenizer import get_tokenizer
 
-warnings.filterwarnings("ignore", category=UserWarning)
-
 GROUPS = (
     config_mod.RecurrentLoopConfig,
     config_mod.MoEConfig,
@@ -105,6 +103,7 @@ FLAG_CASES = {
     "enable_cross_loop_attention": [{}, dict(gradient_checkpointing=True)],
     "enable_speculative_decoding": [{}, dict(max_draft_tokens=1, draft_loops=1)],
     "enable_loop_bypass": [{}, dict(gradient_checkpointing=True)],
+    "enable_selective_checkpoint": [dict(gradient_checkpointing=True)],
 }
 
 #: (flag, value) pairs that EOSConfig must reject, with a phrase the error must contain.
@@ -113,12 +112,15 @@ REJECTED = {
 }
 
 
-def _is_bool_field(field) -> bool:
-    return field.type in (bool, typing.Optional[bool], "bool", "Optional[bool]")
+def _is_bool_field(group, name) -> bool:
+    # Resolved hints catch string and PEP 604 (``bool | None``) annotations as well.
+    return typing.get_type_hints(group)[name] in (bool, typing.Optional[bool])
 
 
 def _bool_flags():
-    return sorted({f.name for group in GROUPS for f in dataclasses.fields(group) if _is_bool_field(f)})
+    return sorted({
+        f.name for group in GROUPS for f in dataclasses.fields(group) if _is_bool_field(group, f.name)
+    })
 
 
 def _smoke_cases():
@@ -394,6 +396,47 @@ def test_speculative_greedy_matches_plain_greedy(max_new_tokens):
     assert max(s["drafted"] for s in stats) <= 3
 
 
+def _spec_pair(**overrides):
+    spec = _model(enable_speculative_decoding=True, draft_loops=1, max_draft_tokens=3, **overrides).eval()
+    plain = _model(**overrides).eval()
+    plain.load_state_dict(spec.state_dict(), strict=True)
+    return spec, plain
+
+
+@pytest.mark.parametrize("overrides,num_loops,reason", [
+    (dict(), None, "thinking budget"),
+    (dict(enable_act=False), None, "thinking budget"),
+    (dict(enable_thinking_budget=False), 3, "ACT early stop"),
+])
+def test_speculative_falls_back_outside_its_exactness_conditions(caplog, overrides, num_loops, reason):
+    spec, plain = _spec_pair(**overrides)
+    if reason == "ACT early stop":
+        # Make ACT halt early so early stop changes the result.
+        for m in (spec, plain):
+            for name, p in m.named_parameters():
+                if "halt" in name and name.endswith("bias"):
+                    p.data.fill_(10.0)
+    torch.manual_seed(1)
+    ids = torch.randint(5, 1000, (2, 5))
+    with caplog.at_level("INFO", logger="rhen.optim.advanced_loops"):
+        a, _ = spec.generate(ids, max_new_tokens=12, temperature=0.0, num_loops=num_loops)
+        spec.generate(ids, max_new_tokens=2, temperature=0.0, num_loops=num_loops)
+    b, _ = plain.generate(ids, max_new_tokens=12, temperature=0.0, num_loops=num_loops, use_kv_cache=False)
+    assert torch.equal(a, b)
+    messages = [r.getMessage() for r in caplog.records if reason in r.getMessage()]
+    assert len(messages) == 1, [r.getMessage() for r in caplog.records]
+
+
+def test_speculative_falls_back_past_the_context_window(caplog):
+    spec, plain = _spec_pair(max_position_embeddings=16, **SPEC_BASE)
+    ids = torch.randint(5, 1000, (1, 14))
+    with caplog.at_level("INFO", logger="rhen.optim.advanced_loops"):
+        a, _ = spec.generate(ids, max_new_tokens=10, temperature=0.0, num_loops=3)
+    b, _ = plain.generate(ids, max_new_tokens=10, temperature=0.0, num_loops=3, use_kv_cache=False)
+    assert torch.equal(a, b)
+    assert any("max_position_embeddings" in r.getMessage() for r in caplog.records)
+
+
 def test_speculative_sampling_returns_the_requested_length():
     model = _model(enable_speculative_decoding=True, max_draft_tokens=2, **SPEC_BASE).eval()
     torch.manual_seed(1)
@@ -475,9 +518,59 @@ def test_grouped_gemm_matches_sparse_moe(top_k):
 ])
 def test_no_op_knobs_are_removed_with_a_future_warning(key, value):
     with pytest.warns(FutureWarning, match=key):
-        cfg = EOSConfig(**{key: value})
-    assert not hasattr(cfg, key)
+        cfg = EOSConfig(**{key: 99 if key != "router_type" else "softmax"})
+    assert key not in vars(cfg)
     assert key not in cfg.to_dict()
+    assert key not in EOSConfig.from_dict(cfg.to_dict()).to_dict()
+    # A read-only deprecation property keeps reads working for one release: it warns and
+    # returns the 1.0.0 default, whatever value was passed.
+    with pytest.warns(FutureWarning, match=key):
+        assert getattr(cfg, key) == value
+    with pytest.raises(AttributeError):
+        setattr(cfg, key, value)
+
+
+def test_ring_size_warns_only_when_set():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        EOSConfig(ring_size=2)
+    with pytest.warns(UserWarning, match="ring_size"):
+        EOSConfig(ring_size=4)
+
+
+def test_optim_submodules_are_reachable_as_attributes():
+    import importlib
+    import subprocess
+    import sys
+
+    code = (
+        "import rhen.optim\n"
+        "assert rhen.optim.quantized_kv.QuantizedMultiLatentAttention\n"
+        "assert rhen.optim.ring_mla.RingMLAAttention\n"
+        "assert rhen.optim.QuantizedMultiLatentAttention is rhen.optim.quantized_kv.QuantizedMultiLatentAttention\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)
+    assert proc.returncode == 0, proc.stderr
+    with pytest.raises(AttributeError):
+        importlib.import_module("rhen.optim").no_such_name
+
+
+def test_grouped_gemm_renormalises_given_router_weights():
+    mlp = _grouped_layer_mlp(num_experts_per_tok=2)
+    x = torch.randn(1, 5, 32)
+    scores = torch.sigmoid(mlp.router(x.view(-1, 32)))
+    seen = []
+    original = mlp._fused_forward_cpu
+
+    def spy(xf, w, sel, rp):
+        seen.append(w)
+        return original(xf, w, sel, rp)
+
+    mlp._fused_forward_cpu = spy
+    out_given, _ = mlp(x, router_weights=scores)
+    out_internal, _ = mlp(x)
+    assert torch.allclose(seen[0].sum(-1), torch.ones(5), atol=1e-5)
+    assert torch.allclose(out_given, out_internal, atol=1e-6)
 
 
 @pytest.mark.parametrize("overrides,module_path", [
