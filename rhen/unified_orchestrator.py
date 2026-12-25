@@ -42,6 +42,16 @@ def _get(result: Any, name: str) -> Any:
     return result.get(name) if isinstance(result, dict) else getattr(result, name, None)
 
 
+def _calibrated_ambiguity(conformal: Any) -> bool:
+    """Whether a calibrated conformal set, or a calibrated stage set of a cascade, is ambiguous."""
+    if not isinstance(conformal, dict):
+        return False
+    if conformal.get("is_ambiguous") and conformal.get("calibrated") is True:
+        return True
+    stages = conformal.get("stage_conformal_sets")
+    return isinstance(stages, list) and any(_calibrated_ambiguity(stage) for stage in stages)
+
+
 def _distribution(result: Any, question: Any) -> Optional[dict[Any, float]]:
     """The result's option probabilities keyed by label, or ``None`` if it has none."""
     p_true = _get(result, "p_true")
@@ -228,12 +238,17 @@ class UnifiedAIOrchestrator:
             for item in result["final_answers"]:
                 answer = item.get("final_answer", {})
                 index = item.get("question_index", 0)
+                certificate = self._certificate(self._assess(answer, questions[index]))
+                if "active_branch" in item:
+                    # Speculative mode stages the root, but the action also rests on the branch
+                    # the root selected: if any result on it abstained, so does the card.
+                    self._withhold_on_abstained_branch(certificate, item.get("active_branch") or [])
                 card = self.stage_action(
                     decision_result=answer,
                     title=f"AutoAction-{item.get('question_type', 'Decision')}",
                     persona="AutoRemediator",
                     risk_tier=auto_risk,
-                    decision_certificate=self._certificate(self._assess(answer, questions[index])),
+                    decision_certificate=certificate,
                 )
                 result["staged_actions"].append(card.to_dict())
                 if card.decision_certificate["abstained"]:
@@ -365,6 +380,23 @@ class UnifiedAIOrchestrator:
         }
 
     @staticmethod
+    def _withhold_on_abstained_branch(certificate: dict[str, Any], active_branch: list) -> None:
+        """Mark ``certificate`` abstained if any result on the active speculative branch abstained."""
+        abstained = []
+        for position, branch_result in enumerate(active_branch):
+            try:
+                flagged = bool(_get(branch_result, "should_abstain"))
+            except Exception:  # the flag could not be read: fail closed
+                flagged = True
+            if flagged:
+                abstained.append(position)
+        if abstained:
+            certificate["abstained"] = True
+            certificate["abstention_reasons"] = list(certificate["abstention_reasons"]) + [
+                f"active branch result {position} abstained" for position in abstained
+            ]
+
+    @staticmethod
     def _certificate(assessment: dict[str, Any]) -> dict[str, Any]:
         """The explicit ``decision_certificate`` fields that the orchestrator can supply."""
         certificate: dict[str, Any] = {
@@ -392,7 +424,7 @@ class UnifiedAIOrchestrator:
             found = {
                 "abstained": assessment["abstained"],
                 "energy_ood": assessment["is_ood"],
-                "conformal_ambiguity": bool(conformal.get("is_ambiguous") and conformal.get("calibrated")),
+                "conformal_ambiguity": _calibrated_ambiguity(conformal),
             }
             flags.update({name: True for name, hit in found.items() if hit})
             meta["per_result"].append(

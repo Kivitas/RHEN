@@ -89,11 +89,13 @@ _REMOVED_LEGACY_KEYS = (
 )
 
 
-def _pop_removed_legacy_keys(owner: str, *mappings: dict) -> None:
+def _pop_removed_legacy_keys(owner: str, *mappings: dict, saved_at: Optional[str] = None) -> None:
     """Remove ``_REMOVED_LEGACY_KEYS`` from each mapping in place, then warn once.
 
     ``owner`` names the constructor in the message. The warning lists every
     removed key found across all mappings, in tuple order, without repeats.
+    ``saved_at`` names a saved checkpoint the keys were read from: the user did not
+    write them and cannot delete them, so the message says the checkpoint is fine.
     """
     found = []
     for mapping in mappings:
@@ -103,12 +105,18 @@ def _pop_removed_legacy_keys(owner: str, *mappings: dict) -> None:
                 found.append(key)
     if found:
         names = ", ".join(dict.fromkeys(found))
-        warnings.warn(
-            f"{owner}: the config key(s) {names} were removed and are ignored. They had no "
-            f"effect; delete them from your config and code.",
-            FutureWarning,
-            stacklevel=3,
-        )
+        if saved_at is not None:
+            message = (
+                f"{owner}: the checkpoint at {saved_at} has the config key(s) {names}, which were "
+                f"removed and are ignored. They never had an effect, so the checkpoint loads and "
+                f"behaves as before; no action is needed."
+            )
+        else:
+            message = (
+                f"{owner}: the config key(s) {names} were removed and are ignored. They had no "
+                f"effect; delete them from your config and code."
+            )
+        warnings.warn(message, FutureWarning, stacklevel=3)
 
 
 # ---------------------------------------------------------------------------

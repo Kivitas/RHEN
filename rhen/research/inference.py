@@ -7,10 +7,11 @@ named in ``trainer_state.json`` and, once ``rhen-eval`` has run, the decision ca
 
 from __future__ import annotations
 
-import functools
+import inspect
 import json
 import os
 import pickle
+import types
 from typing import Any, Optional
 
 import torch
@@ -109,26 +110,50 @@ def apply_calibration(engine, calibration: DecisionCalibration) -> None:
     Noul, Choice and Score branches are temperature-scaled before the engine builds its
     results, and get a conformal set at the fitted threshold. MultiChoice, Range and Extract
     were not part of the fit, so the engine's own uncalibrated behaviour is left in place.
-    A later call replaces the earlier calibration.
+    A later call replaces the earlier calibration. The calibrated ``evaluate_rhen`` holds
+    the model it wraps as data, so a deep copy or an unpickled model evaluates itself.
     """
     conformal = None
     if calibration.conformal_qhat is not None:
         conformal = ConformalPredictionEngine(alpha=calibration.conformal_alpha)
         conformal.quantile_threshold = float(calibration.conformal_qhat)
         conformal.calibrated = True
-    original = getattr(engine.model, "_uncalibrated_evaluate_rhen", None) or engine.model.evaluate_rhen
-    engine.model._uncalibrated_evaluate_rhen = original
+    current = engine.model.evaluate_rhen
+    original = current.original if isinstance(current, _CalibratedEvaluate) else current
+    engine.model.evaluate_rhen = _CalibratedEvaluate(original, calibration, conformal)
+    engine.calibration = calibration
 
-    @functools.wraps(original)  # the engine inspects the signature for num_loops
-    def evaluate_rhen(*args: Any, **kwargs: Any):
-        results = original(*args, **kwargs)
+
+class _CalibratedEvaluate:
+    """``evaluate_rhen`` with calibration applied to each branch of the result.
+
+    A bound method is stored as its function and its model, not as a closure, so that
+    ``copy.deepcopy`` and pickling carry the model reference over to the copy.
+    """
+
+    def __init__(self, original: Any, calibration: DecisionCalibration, conformal: Optional[ConformalPredictionEngine]):
+        if inspect.ismethod(original):
+            self._func, self._owner = original.__func__, original.__self__
+        else:
+            self._func, self._owner = original, None
+        self.calibration = calibration
+        self.conformal = conformal
+
+    @property
+    def original(self) -> Any:
+        """The uncalibrated ``evaluate_rhen``, bound to the current owner."""
+        return self._func if self._owner is None else types.MethodType(self._func, self._owner)
+
+    @property
+    def __signature__(self) -> inspect.Signature:  # the engine inspects it for num_loops
+        return inspect.signature(self.original)
+
+    def __call__(self, *args: Any, **kwargs: Any):
+        results = self.original(*args, **kwargs)
         branches = results["all_results"] if isinstance(results, dict) else results
         for branch in branches:
-            _calibrate_branch(branch, calibration, conformal)
+            _calibrate_branch(branch, self.calibration, self.conformal)
         return results
-
-    engine.model.evaluate_rhen = evaluate_rhen
-    engine.calibration = calibration
 
 
 def _calibrate_branch(

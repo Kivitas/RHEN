@@ -293,7 +293,7 @@ def _build_range_result(q: "Range", raw: dict[str, Any], ctx: _ResultContext) ->
     energy = None if energy is None else float(energy)
     verdict = ctx.verdict(probabilities=None, free_energy=energy, conformal_set=conf_set)
     # No probabilities reach the gate for a range, so check its own outputs here.
-    if not all(math.isfinite(v) for v in (expected_val, int_low, int_high, conf)):
+    if not all(math.isfinite(v) for v in (expected_val, int_low, int_high, conf, ci)):
         verdict = _forced_abstain(verdict, "non-finite range output")
     return RangeResult(
         question=q.question,
@@ -409,6 +409,17 @@ def _stage_context_value(res: Any) -> tuple[Optional[str], Any]:
     return None, None
 
 
+def _stage_set_size(conformal: dict[str, Any]) -> int:
+    """Size of one stage's conformal set: its ``set_size``, else its ``prediction_set`` length."""
+    size = conformal.get("set_size")
+    if isinstance(size, int) and not isinstance(size, bool):
+        return size
+    members = conformal.get("prediction_set")
+    if isinstance(members, (list, tuple)):
+        return len(members)
+    return 2 if conformal.get("is_ambiguous") else 1  # size unknown: at least 2 if ambiguous
+
+
 def _assemble_cascade_result(cascade: "Cascade", stage_results: list[Any]) -> "CascadeResult":
     """Aggregate finished stage results into a :class:`CascadeResult`."""
     context: dict[str, Any] = {}
@@ -432,10 +443,18 @@ def _assemble_cascade_result(cascade: "Cascade", stage_results: list[Any]) -> "C
     if stage_conformal:
         is_ambiguous = any(c.get("is_ambiguous", False) for c in stage_conformal)
         is_empty = any(c.get("is_empty", False) for c in stage_conformal)
+        is_singleton = not is_ambiguous and not is_empty
         conformal_set = {
             "is_ambiguous": is_ambiguous,
-            "is_singleton": not is_ambiguous and not is_empty,
+            "is_singleton": is_singleton,
             "is_empty": is_empty,
+            # 1 when every stage is a singleton, 0 when any stage set is empty, else the
+            # size of the largest stage set.
+            "set_size": 1 if is_singleton else (0 if is_empty else max(_stage_set_size(c) for c in stage_conformal)),
+            # The cascade's set is calibrated only if every stage has a set that says so.
+            # A stage that is uncalibrated, does not say, or has no set makes it uncalibrated.
+            "calibrated": len(stage_conformal) == len(stage_results)
+            and all(c.get("calibrated") is True for c in stage_conformal),
             "stage_conformal_sets": stage_conformal,
         }
     else:
