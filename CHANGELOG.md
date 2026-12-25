@@ -48,7 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **Selective coverage and conformal inputs** (ENG-06, ENG-22, ENG-23). `compute_coverage_at_error_budget` counts every error and keeps confidence ties together. The monitor uses the engine's calibrated alpha. `ConformalPredictionEngine` rejects alpha outside (0, 1) and non-finite scores, and its quantile rank no longer rounds up on float error.
 - **Energy and Platt inputs** (ENG-18, ENG-41). Tensor scores give a finite energy; `apply_platt_scaling` no longer overflows.
-- **RLCD updates** (ENG-24). `num_epochs > 1` on model outputs takes a `logits_fn` (otherwise `ValueError`), and `grad_norm` covers the optimizer's parameters.
+- **RLCD updates** (ENG-24). `num_epochs > 1` on model outputs takes a `logits_fn` (otherwise `ValueError`), and `grad_norm` covers the optimizer's parameters. An out-of-range `label_index` or non-finite `old_logits` raises `ValueError`, and a group with equal rewards has zero advantage.
 - **Language routing** (ENG-25). Greek, Gujarati and more ranges are covered, unknown letters count, kana implies Japanese, and Latin-script languages are scored by stopword hits.
 - **Savings and guard arithmetic** (ENG-38, ENG-39, ENG-40). A branch that moves again is unfrozen; the duration baseline no longer scales with `min_loops`; a drop of exactly `tolerance` is accepted.
 - **Audit receiver no longer loses records** (ENG-02). It keeps idle connections open and serves each on its own thread; `SocketAuditSink` reconnects when the peer has closed. There is still no acknowledgement. A store write failure now stops the receiver with `OSError`.

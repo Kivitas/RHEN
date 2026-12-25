@@ -210,13 +210,18 @@ class RLCDOptimizer:
                 updated parameters, called for every epoch after the first. Required
                 for ``num_epochs > 1`` when ``logits`` is a model output (not a leaf).
 
+        The label is not forced into the sampled group. A group that misses it only
+        ranks wrong options against each other, so its correction is weak or noisy;
+        a larger ``group_size`` makes that less likely. A group whose rewards are all
+        equal has zero advantage.
+
         Returns:
             Dict with mean reward, advantage spread, KL, gradient norm (over all
             optimiser parameters) and the per-sample reward breakdown.
 
         Raises:
-            ValueError: non-1-D, empty or non-finite logits, mismatched
-                ``old_logits``, or a multi-epoch update that needs ``logits_fn``.
+            ValueError: non-1-D, empty or non-finite logits, out-of-range
+                ``label_index``, mismatched or non-finite ``old_logits``, or a multi-epoch update that needs ``logits_fn``.
         """
         if logits.dim() != 1:
             raise ValueError("policy_gradient_step expects a 1-D logits tensor")
@@ -228,6 +233,8 @@ class RLCDOptimizer:
             raise ValueError("cannot run RLCD on an empty option set")
         if not bool(torch.isfinite(logits).all()):
             raise ValueError("logits must be finite")
+        if not 0 <= label_index < k:
+            raise ValueError(f"label_index must be in [0, {k}), got {label_index}")
 
         epochs = max(1, int(num_epochs))
         updates = optimizer is not None and logits.requires_grad
@@ -240,6 +247,8 @@ class RLCDOptimizer:
         if old_logits is not None:
             if old_logits.shape != logits.shape:
                 raise ValueError("old_logits must have the same shape as logits")
+            if not bool(torch.isfinite(old_logits).all()):
+                raise ValueError("old_logits must be finite")
             ref_log_probs = F.log_softmax(old_logits.detach(), dim=-1)
             ref_probs = F.softmax(old_logits.detach(), dim=-1)
         else:
@@ -263,7 +272,11 @@ class RLCDOptimizer:
         )
         mean_r = reward_tensor.mean()
         std_r = reward_tensor.std(unbiased=False)
-        advantages = (reward_tensor - mean_r) / (std_r + 1e-6)
+        if reward_tensor.max() == reward_tensor.min():
+            # Float error in the mean would otherwise be amplified by the tiny divisor.
+            advantages = torch.zeros_like(reward_tensor)
+        else:
+            advantages = (reward_tensor - mean_r) / (std_r + 1e-6)
 
         grad_norm = 0.0
         clipped_fraction = 0.0
@@ -1036,10 +1049,10 @@ class MultilingualDecisionRouter:
         ("de", frozenset("der die das und nicht einen ist sind ein eine mit für".split())),
         ("fr", frozenset("le les une est des pour avec".split())),
         ("es", frozenset("el los las del que por para con esta como servidor".split())),
-        ("pt", frozenset("uma nao não dos em como pelo manutencao manutenção esta servidor".split())),
-        ("it", frozenset("che per non sono della gli".split())),
+        ("pt", frozenset("o uma nao não isso faço dos em como pelo manutencao manutenção esta servidor".split())),
+        ("it", frozenset("il che per non sono della gli".split())),
         ("nl", frozenset("het een niet van zijn voor".split())),
-        ("en", frozenset("the and if of are this that with when not be has per".split())),
+        ("en", frozenset("the and if of are this that with when not be has".split())),
     ]
 
     def __init__(self) -> None:
