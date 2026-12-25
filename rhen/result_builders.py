@@ -41,44 +41,6 @@ if TYPE_CHECKING:
 # use them, so the same branch output always yields the same result and verdict.
 
 
-def _conformal_and_energy(
-    conformal_engine: Any,
-    ood_detector: Any,
-    raw_res: Dict[str, Any],
-    probabilities: Union[List[float], Dict[str, float], None] = None,
-    scores: Optional[List[float]] = None,
-    temperature: float = 1.0,
-) -> Tuple[Optional[Dict[str, Any]], Optional[float]]:
-    """
-    Body of ``RhenEngine._extract_conformal_and_energy``: the conformal set and free
-    energy from raw branch output, or from ``conformal_engine`` and ``ood_detector``.
-    """
-    conformal_set = raw_res.get("conformal_set")
-    if conformal_set is None and conformal_engine is not None and probabilities is not None:
-        conformal_set = conformal_engine.predict_set(probabilities)
-
-    free_energy = raw_res.get("free_energy")
-    if free_energy is not None:
-        try:
-            free_energy = float(free_energy)
-        except (ValueError, TypeError):
-            free_energy = None
-    elif ood_detector is not None:
-        # Energy comes only from explicit raw scores or logits. Never from log(probabilities):
-        # at temperature 1, logsumexp(log p) = log(sum p) = 0 for normalized p, so that
-        # energy carries no information and the OOD detector could never fire.
-        # No explicit scores or logits means no energy (None).
-        target_scores = scores if scores is not None else raw_res.get("scores")
-        if target_scores is None:
-            target_scores = raw_res.get("logits")
-        if target_scores is not None and len(target_scores) > 0:
-            free_energy = float(ood_detector.compute_energy(target_scores, temperature=temperature))
-        else:
-            free_energy = None
-
-    return conformal_set, free_energy
-
-
 def _schema_mutation_from_raw(
     raw_res: Union[Dict[str, Any], Any],
     question_text: str = "",

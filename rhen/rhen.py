@@ -18,7 +18,6 @@ import inspect
 import json
 import logging
 import numbers
-import sys
 import threading
 import weakref
 from contextlib import contextmanager
@@ -92,7 +91,6 @@ from .result_builders import (  # noqa: F401  (re-exported)
     _build_result,
     _build_score_result,
     _check_packed_matches,
-    _conformal_and_energy,
     _flatten_questions,
     _forced_abstain,
     _primitive_from_branch,
@@ -104,11 +102,6 @@ from .result_builders import (  # noqa: F401  (re-exported)
     _stage_context_value,
 )
 from .latent_ops import LatentOpsMixin  # noqa: F401  (re-exported)
-from . import abstention as _abstention_mod
-from . import latent_ops as _latent_ops_mod
-from . import latent_search as _latent_search_mod
-from . import primitives as _primitives_mod
-from . import result_builders as _result_builders_mod
 
 logger = logging.getLogger(__name__)
 
@@ -418,10 +411,30 @@ class RhenEngine(LatentOpsMixin):
         Extracts conformal prediction set and free energy from raw branch output,
         or queries ConformalPredictionEngine and EnergyOODDetector.
         """
-        return _conformal_and_energy(
-            self.conformal_engine, self.ood_detector, raw_res,
-            probabilities=probabilities, scores=scores, temperature=temperature,
-        )
+        conformal_set = raw_res.get("conformal_set")
+        if conformal_set is None and self.conformal_engine is not None and probabilities is not None:
+            conformal_set = self.conformal_engine.predict_set(probabilities)
+
+        free_energy = raw_res.get("free_energy")
+        if free_energy is not None:
+            try:
+                free_energy = float(free_energy)
+            except (ValueError, TypeError):
+                free_energy = None
+        elif self.ood_detector is not None:
+            # Energy comes only from explicit raw scores or logits. Never from log(probabilities):
+            # at temperature 1, logsumexp(log p) = log(sum p) = 0 for normalized p, so that
+            # energy carries no information and the OOD detector could never fire.
+            # No explicit scores or logits means no energy (None).
+            target_scores = scores if scores is not None else raw_res.get("scores")
+            if target_scores is None:
+                target_scores = raw_res.get("logits")
+            if target_scores is not None and len(target_scores) > 0:
+                free_energy = float(self.ood_detector.compute_energy(target_scores, temperature=temperature))
+            else:
+                free_energy = None
+
+        return conformal_set, free_energy
 
     def _extract_schema_mutation(
         self,
@@ -1330,49 +1343,3 @@ def decide(
 
 evaluate = decide
 
-
-# --------------------------------------------------------------------------------------
-# Patch forwarding for the names that moved out of this module
-# --------------------------------------------------------------------------------------
-
-#: Modules split out of ``rhen.rhen``. Their code reads its own globals.
-_SPLIT_MODULES = (
-    _abstention_mod,
-    _primitives_mod,
-    _latent_search_mod,
-    _result_builders_mod,
-    _latent_ops_mod,
-)
-
-_MISSING = object()
-
-
-class _SplitCompatModule(type(sys.modules[__name__])):
-    """Module type of ``rhen.rhen`` that forwards attribute writes to the split modules.
-
-    Before the split every function read its globals from ``rhen.rhen``, so
-    ``monkeypatch.setattr(rhen.rhen, "_min_norm_point", fake)`` changed what the
-    abstention gate called. Code that moved now reads the globals of its new module.
-    Setting (or deleting) a name here therefore also sets (or deletes) it in every
-    split module that holds the same object under that name, which keeps such
-    patches, and their undo, effective.
-    """
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        current = self.__dict__.get(name, _MISSING)
-        if current is not _MISSING and not name.startswith("__"):
-            for mod in _SPLIT_MODULES:
-                if mod.__dict__.get(name, _MISSING) is current:
-                    setattr(mod, name, value)
-        super().__setattr__(name, value)
-
-    def __delattr__(self, name: str) -> None:
-        current = self.__dict__.get(name, _MISSING)
-        if current is not _MISSING and not name.startswith("__"):
-            for mod in _SPLIT_MODULES:
-                if mod.__dict__.get(name, _MISSING) is current:
-                    delattr(mod, name)
-        super().__delattr__(name)
-
-
-sys.modules[__name__].__class__ = _SplitCompatModule

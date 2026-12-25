@@ -212,7 +212,10 @@ def test_hull_solver_failure_abstains(monkeypatch):
     def boom(*a, **k):
         raise RuntimeError("solver failed")
 
-    monkeypatch.setattr(R, "_min_norm_point", boom)
+    import rhen.abstention
+
+    # Patch the defining module: rhen.rhen only re-exports the name.
+    monkeypatch.setattr(rhen.abstention, "_min_norm_point", boom)
     v = GeometricAbstentionGate().evaluate([0.9, 0.1], option_latents=[[1.0, 0.0], [0.0, 1.0]], query_latent=[0.5, 0.5])
     assert v.decision == ABSTAIN
 
