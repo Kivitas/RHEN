@@ -25,14 +25,12 @@ from rhen.rhen import (
     Cascade,
     Choice,
     ChoiceResult,
-    Extract,
     GeometricAbstentionGate,
     JointChoice,
     LatentSearchEngine,
     MultiChoice,
     Noul,
     NoulResult,
-    Range,
     RhenAbstentionError,
     RhenEngine,
     Score,
@@ -569,6 +567,103 @@ def test_to_json_keeps_text_that_looks_like_a_constant():
 
 def test_latent_option_values_use_core_block():
     e = _tiny_engine(gradient_checkpointing=True, enable_selective_checkpoint=True)
-    assert getattr(e.model.recurrent_core, "rhen", None) is None or hasattr(e.model, "_core_block")
+    # The checkpoint wrapper hides the Rhen module; only _core_block reaches it.
+    assert not hasattr(e.model.recurrent_core, "rhen")
+    assert e.model._core_block.rhen is not None
     vals = e._latent_option_values("s", "q", ["a", "b"], horizon=2)
     assert vals is not None and set(vals) == {"a", "b"}
+
+
+# ---------------------------------------------------------------------------
+# Review fixes
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        dict(expected_value=float("nan"), confidence=float("nan"), temperature=1.0),
+        dict(expected_value=50.0, interval_low=float("-inf"), interval_high=60.0, confidence=0.9, temperature=1.0),
+        dict(expected_value=50.0, interval_low=40.0, interval_high=60.0, confidence=float("nan"), temperature=1.0),
+    ],
+)
+def test_non_finite_range_abstains(raw):
+    r = _engine(lambda b: dict(raw)).range("s", "how long", 0.0, 100.0)
+    assert r.abstention_verdict.decision == ABSTAIN
+    assert "non-finite range output" in r.abstention_verdict.reasons
+
+
+def test_finite_range_still_answers():
+    r = _engine(
+        lambda b: dict(expected_value=50.0, interval_low=40.0, interval_high=60.0, confidence=0.9, temperature=1.0)
+    ).range("s", "how long", 0.0, 100.0)
+    assert r.abstention_verdict.decision == ANSWER
+
+
+def test_multichoice_without_probabilities_abstains():
+    r = _engine(lambda b: dict(temperature=1.0)).multichoice("s", "q", ["a", "b", "c"])
+    assert r.abstention_verdict.decision == ABSTAIN
+
+
+def test_multichoice_probability_count_mismatch_raises():
+    with pytest.raises(ValueError):
+        _engine(lambda b: _res([0.9, 0.1])).multichoice("s", "q", ["a", "b", "c"])
+
+
+class _OldSignatureGate:
+    def evaluate(self, probabilities=None, free_energy=None, conformal_set=None, option_latents=None, query_latent=None):
+        return AbstentionVerdict(ANSWER)
+
+
+class _OldSignatureSubclassGate(GeometricAbstentionGate):
+    def evaluate(self, probabilities=None, free_energy=None, conformal_set=None, option_latents=None, query_latent=None):
+        return AbstentionVerdict(ANSWER, reasons=["old"])
+
+
+@pytest.mark.parametrize("gate_cls", [_OldSignatureGate, _OldSignatureSubclassGate])
+def test_old_signature_gates_still_work(gate_cls):
+    e = _engine(lambda b: _res([0.97, 0.96, 0.01], extracted_value="zz", start_idx=0, end_idx=1))
+    e.abstention_gate = gate_cls()
+    assert e.multichoice("s", "q", ["a", "b", "c"]).abstention_verdict.decision == ANSWER
+    assert e.extract("s", "region").abstention_verdict.decision == ANSWER
+
+
+def test_raw_multichoice_tuple_uses_threshold_distance():
+    e = _engine(lambda b: _res([0.97, 0.96, 0.01]))
+    out = decide("s", [("q", ["a", "b", "c"], "multichoice", {"threshold": 0.5})], engine=e, on_abstain="raise")
+    assert out[0]["probabilities"] == [0.97, 0.96, 0.01]
+    e2 = _engine(lambda b: _res([0.97, 0.52, 0.01]))
+    with pytest.raises(RhenAbstentionError):
+        decide("s", [("q", ["a", "b", "c"], "multichoice", {"threshold": 0.5})], engine=e2, on_abstain="raise")
+
+
+def test_latent_paths_pack_under_the_model_lock():
+    e = _tiny_engine()
+    held = []
+    pack = e.packer.pack
+
+    def spy(*a, **k):
+        lock = e._inference_lock()
+        got = []
+        t = threading.Thread(target=lambda: got.append(lock.acquire(blocking=False)))
+        t.start()
+        t.join()
+        if got[0]:
+            lock.release()
+        held.append(not got[0])
+        return pack(*a, **k)
+
+    e.packer.pack = spy
+    e.latent_search("s", "q", ["a", "b"])
+    e._latent_option_values("s", "q", ["a", "b"], horizon=2)
+    assert held and all(held), held
+
+
+def test_inference_context_restores_mixed_training_flags():
+    e = _tiny_engine()
+    e.model.train()
+    frozen = e.model.embed_tokens
+    frozen.eval()
+    e.latent_search("s", "q", ["a", "b"])
+    assert e.model.training is True
+    assert frozen.training is False
