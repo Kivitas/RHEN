@@ -23,7 +23,7 @@ flowchart LR
 | Tokenization/packing | [`RhenPacker`](../rhen/rhen_packer.py) and [tokenizer](../rhen/tokenizer.py) | Encodes state once per packed input, adds branch delimiters, and records explicit offsets for reading model outputs. |
 | Visibility | [`Rhen2DBranchMask`](../rhen/optim/rhen_mask.py) | Supplies an additive attention mask. A zero permits attention and negative infinity blocks it. |
 | Native model | [`EOSModel.forward_rhen`](../rhen/model.py) | Runs embeddings, the recurrent backbone, and the decision heads. Returns tensor outputs for research callers. |
-| Inference | [`EOSModel.evaluate_rhen`](../rhen/model.py) and [`ResultBase`](../rhen/rhen.py) | Converts the native outputs for inference. The SDK attaches typed fields, serialization, and an abstention verdict. |
+| Inference | [`EOSModel.evaluate_rhen`](../rhen/model.py) and [`ResultBase`](../rhen/primitives.py) | Converts the native outputs for inference. The SDK attaches typed fields, serialization, and an abstention verdict. |
 | External encoder | [`HuggingFaceEncoderAdapter`](../rhen/adapter.py) | Reads encoder hidden states and applies RHEN's pointer head for question/option scoring. |
 
 For a support request such as “My payment to the landlord is still processing,” the state is the request text. One branch can pick an intent from `pending_transfer`, `failed_transfer`, and `transfer_timing`. A second branch can ask whether the transfer has settled. Both branches see the same request. With the standard packed mask, the settlement branch cannot use the hidden states of the intent branch. Pass a previous decision back as explicit state when the next question depends on it.
@@ -45,13 +45,15 @@ A flat pack has the following layout. The abbreviated sequence omits tokenizer-s
 | State token | All state tokens | — | Blocked |
 | Branch token | All state tokens | Visible, including itself | Blocked in a flat pack |
 
-Causality applies inside each branch. State tokens can attend to one another bidirectionally. The dense mask itself allocates `L²` elements, where `L` includes state, questions, options, and control tokens. Packing shares the state prefix across questions. Increasing the number or length of candidates still increases attention work and mask memory.
+Causality applies inside each branch. State tokens can attend to one another bidirectionally. Branches are independent: non-isolated packs also restart positions at the state length, the learned Rhen slots read only the state prefix, and a branch's probabilities do not depend on which other questions share its pack or its position in it. Sliding-window layers add a distance limit to this mask and no causal term. The dense mask itself allocates `L²` elements, where `L` includes state, questions, options, and control tokens. Packing shares the state prefix across questions. Increasing the number or length of candidates still increases attention work and mask memory.
 
 The native `isolate_branch_options` switch defaults to false. When enabled, tokens inside one option span cannot attend directly to other option spans, and rotary positions restart from the same base for each option. The decision token still sees all candidates. The switch addresses intra-branch ordering effects. The mask, position IDs, recurrent features, and output probabilities are separate pieces to check when measuring permutation consistency.
 
 The packer neutralizes text that resembles control delimiters. Latent slot preservation requires supplying latent tensors or explicitly enabling slots. A structured delta pack includes a base state and a delta in the packed request. Conditional speculative tree packs use parent metadata and an ancestor-aware mask, which differs from the flat mask above.
 
 ## How the native heads read the pack
+
+A `forward_rhen` batch of collated items with different lengths runs item by item. Items whose questions differ in primitive or option count raise `ValueError`.
 
 The native model builds shallow, middle, and deep hidden representations. The pointer head fuses layers and uses a question representation from the decision-token offset. Where option boundaries are available, the model pools option spans. Older or manually constructed metadata can supply only end offsets for boundary-token pooling.
 
@@ -69,15 +71,15 @@ The head mixture uses learned weights $w_h = \operatorname{softmax}(\texttt{head
 | `MultiChoice` | Independent option probabilities | Each candidate can cross the selection threshold. Several or zero candidates may be selected. |
 | `Range` | Beta parameters mapped to supplied bounds | The point and interval use the caller's units. This branch has no categorical free-energy score. |
 | `Extract` | Start and end positions over packed state | These are token positions. The native decoder restricts the chosen end to positions at or after the chosen start. |
-| `Cascade` | SDK stage results and aggregate verdict | The normal SDK cascade evaluates each stage against the given state and accumulates results. A caller can feed a result into a subsequent call for explicit conditioning. |
+| `Cascade` | SDK stage results and aggregate verdict | A list of primitives runs as one batched forward, and no stage sees another's answer. A list of callables runs one forward per stage, so each can read earlier results. |
 
 The adapter attempts a packed 4D mask first. An encoder that rejects it may receive a 2D padding mask or be called without the mask keyword if that keyword is unsupported. Check the encoder path before assuming branch visibility matches the native model. The adapter requires compatible tokenizer and embedding IDs, matching hidden width, and suitable pointer-head weights for semantic accuracy. An arbitrary pretrained encoder supplies embeddings and hidden states, while the RHEN head still needs task evidence.
 
 ## From a score to a disposition
 
 - **Model output.** The head can apply a question-dependent temperature to its scores. This changes the distribution's sharpness. The evaluation pipeline can additionally fit a post-hoc scalar temperature to labeled validation data.
-- **Selective decision.** `RhenEngine` can combine supplied conformal information, free energy, confidence, and latent geometry. A result may carry a candidate and still have a verdict of `Abstain` or `NeedClarification`. Use the verdict when deciding whether to route or ask a follow-up.
-- **Policy and audit.** [Action cards](../rhen/agent_tools.py) provide a separate staging and verification path. [Forecast-aware decisions](../rhen/decision_pipeline.py) add forecast features before scoring, apply constraints, rank admissible options, and gate approval based on risk. The default forecast policy uses the union bound for threshold risk across a horizon. A copula estimate is available when its inputs permit one. The in-process approval registry and the ledger embody application workflow and audit state.
+- **Selective decision.** `RhenEngine` can combine supplied conformal information, free energy, confidence, and latent geometry. A result may carry a candidate and still have a verdict of `Abstain` or `NeedClarification`. Use the verdict when deciding whether to route or ask a follow-up. The gate fails closed on non-finite values.
+- **Policy and audit.** [Action cards](../rhen/agent_tools.py) provide a separate staging and verification path: each new card signs a decision certificate (abstention verdict, conformal set, free energy), an abstained decision cannot execute, and cards expire (see the [README](../README.md#card-expiry-decision-certificate--abstention-gate)). [Forecast-aware decisions](../rhen/decision_pipeline.py) add forecast features before scoring, apply constraints, rank admissible options, and gate approval based on risk. The default forecast policy uses the union bound for threshold risk across a horizon. A copula estimate is available when its inputs permit one. The in-process approval registry and the ledger embody application workflow and audit state.
 - **Measurement.** The [research evaluator](../rhen/research/evaluate.py) collects native model outputs. It reports model metrics, while application policy behavior and SDK abstention require their respective evaluation paths.
 
 ## Joint choice with source checks

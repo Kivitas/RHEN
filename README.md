@@ -23,6 +23,8 @@ result = engine.choice("Cluster node cpu=99%, disk=full", "Action", ["Throttle",
 print(f"Action: {result.choice_label} (Confidence: {result.confidence:.2%}, Abstained: {result.should_abstain})")
 ```
 
+The repository ships no trained decision weights. A default `RhenEngine()` is randomly initialised, so the answers in this README are not meaningful and confidence is near zero. Train a model (see [CLI Reference](#cli-reference)) before judging decisions.
+
 ---
 
 ## Table of Contents
@@ -51,13 +53,10 @@ print(f"Action: {result.choice_label} (Confidence: {result.confidence:.2%}, Abst
 - [Cryptographic Safety Fabric](#cryptographic-safety-fabric)
   - [Action Cards & Risk Tiers](#action-cards--risk-tiers)
   - [Dual-Custody Co-Signing & BFT Quorum Consensus](#dual-custody-co-signing--bft-quorum-consensus)
+  - [Card Expiry, Decision Certificate & Abstention Gate](#card-expiry-decision-certificate--abstention-gate)
   - [Merkle Action Ledger](#merkle-action-ledger)
   - [Out-of-Band Audit Trail](#out-of-band-audit-trail)
 - [Cognitive Extensions](#cognitive-extensions)
-  - [RLCD: RL for Calibrated Decisions](#rlcd-rl-for-calibrated-decisions)
-  - [Decision Duration Thresholding (TDT)](#decision-duration-thresholding-tdt)
-  - [Hierarchical Choice Router (77+ Intents)](#hierarchical-choice-router-77-intents)
-  - [OOD Regression Guard & Verification Lattice](#ood-regression-guard--verification-lattice)
 - [Predictive layer and forecast-aware decisions](#predictive-layer-and-forecast-aware-decisions)
 - [Installation & Quickstart](#installation--quickstart)
 - [Agent Framework Integrations](#agent-framework-integrations)
@@ -65,6 +64,7 @@ print(f"Action: {result.choice_label} (Confidence: {result.confidence:.2%}, Abst
   - [2. CrewAI / AutoGen Action Guard](#2-crewai--autogen-action-guard)
   - [3. FastAPI Low-Latency Decision Microservice](#3-fastapi-low-latency-decision-microservice)
 - [Serialization & Storage Guide](#serialization--storage-guide)
+- [Experimental configuration flags](#experimental-configuration-flags)
 - [CLI Reference](#cli-reference)
 - [Verification & Test Battery](#verification--test-battery)
 - [Known limitations](#known-limitations)
@@ -97,7 +97,7 @@ RHEN replaces autoregression with **Joint Evaluation (JEV)**:
 
 | Dimension | Monolithic Autoregressive LLM | RHEN JEV Decision Engine |
 | :--- | :--- | :--- |
-| **Inference Latency** | $O(N)$ sequential autoregressive token steps (200ms - 3000ms+) | **$O(1)$ single forward pass**. Design target: <15ms on GPU, <50ms CPU (not yet benchmarked in this repo; see [Known limitations](#known-limitations)) |
+| **Inference Latency** | $O(N)$ sequential autoregressive token steps (200ms - 3000ms+) | **$O(1)$ single forward pass**. Design target: <15ms on GPU, <50ms CPU. The CPU target is not met by the untrained example configuration (see [Known limitations](#known-limitations)) |
 | **Decision Representation** | Free-form text / JSON strings subject to syntax errors | **Typed Semantic Primitives** (`Choice`, `Range`, `Extract`, etc.) |
 | **Confidence Calibration** | Uncalibrated token-level softmax; overconfident on hallucinations | Temperature scaling and a Brier term are implemented; calibration is not yet measured on labelled data in this repo. |
 | **Statistical Guarantees** | None (heuristic prompting) | Split-conformal and adaptive conformal machinery is implemented and unit-tested on synthetic data; empirical coverage on labelled data is not yet measured. |
@@ -129,7 +129,7 @@ state = "Database cluster db-east-02 CPU 97.8%, disk I/O saturated, lag 1420ms, 
 ```
 
 ### 1. Noul (Binary Semantic Truth)
-Evaluates whether a proposition is semantically true or false with calibrated probability.
+Evaluates whether a proposition is semantically true or false and returns a probability.
 
 ```python
 res = engine.noul(state, "Is database replication severely degraded?")
@@ -155,7 +155,7 @@ print(f"Severity Score: {res.score:.2f}, Level Distribution: {res.level_probabil
 ```
 
 ### 4. MultiChoice (Independent Subset Selection)
-Selects zero, one, or multiple applicable items from an option pool based on calibrated thresholds.
+Selects zero, one, or multiple applicable items from an option pool whose probability passes a threshold.
 
 ```python
 policies = ["PageOnCall", "QuarantineHost", "RateLimitIngress", "ArchiveTelemetry"]
@@ -181,7 +181,7 @@ print(f"Extracted Value: '{res.extracted_value}' at span ({res.start_idx}, {res.
 ```
 
 ### 7. Cascade (Multi-Stage Workflows)
-Evaluates a sequence of stages against the supplied state and returns their decisions and aggregate verdict.
+Evaluates a sequence of stages against the supplied state and returns their decisions and aggregate verdict. A list of primitives (or a `Cascade`) runs as one batched forward; a list of callables runs one forward per stage so each can read the earlier answers.
 
 ```python
 workflow = [
@@ -202,7 +202,7 @@ For an opt-in decision path with stricter evidence and uncertainty handling, use
 
 ### 2D Block-Causal Sequence Packing
 
-`RhenPacker` lays out the state once followed by one token block per question. A native flat pack lets each state token see all state tokens and each branch token see the state plus its own causal prefix. The state cannot attend to the branches, and sibling branches have no direct attention links. The optional `isolate_branch_options` setting also masks attention between distinct option spans and resets rotary positions at each span. The decision token can still attend to the entire current branch. The dense mask grows with the square of the total sequence length.
+`RhenPacker` lays out the state once followed by one token block per question. A native flat pack lets each state token see all state tokens and each branch token see the state plus its own causal prefix. The state cannot attend to the branches, and sibling branches have no direct attention links, so a branch's probabilities do not depend on which other questions share its pack. The optional `isolate_branch_options` setting also masks attention between distinct option spans and resets rotary positions at each span. The decision token can still attend to the entire current branch. The dense mask grows with the square of the total sequence length.
 
 ### Multi-Head Factorized Bilinear Pointer Head
 
@@ -233,7 +233,7 @@ result = engine.choice("CPU at 98%", "Remediation", ["Scale", "Reboot", "Wait"])
 ```
 
 ### Mode 2: Attached to a HuggingFace / PyTorch Encoder
-`HuggingFaceEncoderAdapter` connects a compatible encoder to RHEN's pointer head. The encoder must expose hidden states at the expected width. Verify its mask support and use a head trained for the task when measuring decision quality.
+`HuggingFaceEncoderAdapter` connects a compatible encoder to RHEN's pointer head. The encoder must expose hidden states at the expected width. Verify its mask support and use a head trained for the task when measuring decision quality. The first run of this snippet downloads `bert-base-uncased` from Hugging Face (network required). `examples/04_huggingface_adapter.py` runs offline with a locally configured BERT. With a `BertTokenizer`, one warning that latent slot indices are unavailable is logged; this snippet does not use latent slots.
 
 ```python
 from transformers import AutoModel, AutoTokenizer
@@ -272,30 +272,32 @@ RHEN implements finite-sample distribution-free split-conformal prediction, targ
 
 $$C(S) = \left\{ o_k \in \mathcal{O} : P(o_k \mid S) \ge 1.0 - \hat{q} \right\}$$
 
-Where $\hat{q}$ is calibrated on held-out non-conformity scores:
+Where $\hat{q}$ is calibrated on held-out non-conformity scores ($1 - p(\text{true option})$). The finite-sample quantile is the $\lceil (n+1)(1-\alpha) \rceil$-th smallest score and is 1.0 (every option in the set) when that rank exceeds $n$, so at $\alpha = 0.05$ you need at least 19 scores for a non-trivial set:
 
 ```python
 from rhen import ConformalPredictionEngine
 
 engine = ConformalPredictionEngine(alpha=0.05)  # 95% target coverage
-q_hat = engine.calibrate(calibration_scores=[0.05, 0.10, 0.15, 0.22, 0.30])
+q_hat = engine.calibrate(non_conformity_scores=[0.01 * i for i in range(1, 31)])  # 30 held-out scores
 res = engine.predict_set({"ActionA": 0.94, "ActionB": 0.05, "ActionC": 0.01})
-print(f"Prediction Set: {res['prediction_set']}, Singleton: {res['is_singleton']}")
+print(f"Prediction Set: {res['prediction_set']}, Singleton: {res['is_singleton']}, Calibrated: {res['calibrated']}")
 ```
+
+A set from an engine that was never calibrated reports `calibrated: False`. For a trained checkpoint, `rhen-eval` fits the threshold and `rhen-decide` applies it (see [Calibration loading](#calibration-loading)).
 
 ### Online Adaptive Conformal Risk Control
 When data distributions shift over time (non-stationary environments), the `AdaptiveConformalEngine` applies a Robbins-Monro martingale update step:
 
 $$q_{t+1} = \text{clamp}\left(q_t + \eta \cdot (\text{error}_t - \alpha), 0.0, 1.0\right)$$
 
-Three consecutive coverage misses automatically raise an **Unseen Covariate Drift Alert**.
+`drift_detected` becomes True after three consecutive coverage misses, or when at least 10 updates are recorded and the rolling error over the previous (up to 20) updates exceeds $2.5\alpha$. It is a flag only; it does not stop anything by itself.
 
 ### Helmholtz Free Energy OOD Detection
 Confidence metrics derived purely from softmax outputs are notorious for assigning high confidence to corrupted out-of-distribution inputs. RHEN computes the **Helmholtz Free Energy** over decision logits:
 
 $$E(x; T) = -T \cdot \log \sum_{i=1}^K \exp\left(\frac{s_i}{T}\right)$$
 
-In-distribution inputs exhibit negative or low free energy; off-manifold or adversarial inputs produce large positive energies exceeding the threshold ($E(x) > \tau_{\text{OOD}}$), triggering immediate abstention.
+The detector flags a branch when $E(x) > \tau_{\text{OOD}}$ (default 4.5), and the engine then abstains. Free energy also depends on the number of options $K$, and no experiment in this repository shows what energies trained models produce in or out of distribution, so treat the threshold as a heuristic to tune on your own data.
 
 ### Geometric Convex-Hull Selective Gate
 Confidence thresholding alone fails when an anomalous query vector points in an arbitrary direction in representation space (arXiv:2609.29327). `GeometricAbstentionGate` projects candidate option representations into latent space and measures the **signed Euclidean distance to their convex hull**:
@@ -305,50 +307,101 @@ $$\mathcal{H} = \text{Conv}(\{h_{o_1}, h_{o_2}, \dots, h_{o_K}\})$$
 ```python
 from rhen import GeometricAbstentionGate, ANSWER, ABSTAIN, NEED_CLARIFICATION
 
+candidate_vectors = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]  # option latents, [K, D]
+query_vector = [0.25, 0.25]                               # query latent, [D]
+
 gate = GeometricAbstentionGate()
 verdict = gate.evaluate(
     probabilities=[0.92, 0.05, 0.03],
     free_energy=1.2,
-    conformal_set={"set": ["Restart"]},
+    conformal_set={"prediction_set": ["Restart"]},
     option_latents=candidate_vectors,
     query_latent=query_vector,
 )
 
 if verdict.decision == ANSWER:
-    execute_action()
+    print("answer")
 elif verdict.decision == ABSTAIN:
-    log_safety_rejection(verdict.reasons)
+    print("reject:", verdict.reasons)
 elif verdict.decision == NEED_CLARIFICATION:
-    prompt_human_operator()
+    print("ask a human:", verdict.reasons)
 ```
 
 ---
 
 ## Cryptographic Safety Fabric
 
-RHEN provides a zero-trust cryptographic fabric to prevent unauthorized, forged, or rogue agent actions.
+RHEN signs, gates and records proposed agent actions.
 
 ### Action Cards & Risk Tiers
-Every proposed action is staged as an immutable `ActionCard` categorized into one of four Risk Tiers:
-- **Low**: Read-only diagnostics, metric queries. Auto-approved.
-- **Medium**: Cache invalidation, pod scaling. Verified via preflight checks.
-- **High**: Service restarts, firewall modifications. Requires confidence $\ge 0.95$ and singleton conformal set.
-- **Critical**: Database migrations, traffic drainage, credential rotation. Requires **Dual-Custody** and **BFT Quorum**.
+Every proposed action is staged as a signed `ActionCard` with one of four risk tiers. Preflight verification (`preflight_verification`, re-run by every `execute_action`) applies these confidence floors (`ActionStagingEngine.RISK_CONFIDENCE_THRESHOLDS`):
 
-Each card is sealed with a canonical **HMAC-SHA256 signature** covering normalized JSON payload fields. Any mutation to the payload immediately invalidates the signature.
+| Tier | Typical use | Minimum confidence | Extra requirements |
+| :--- | :--- | :--- | :--- |
+| **low** | Read-only diagnostics, metric queries | 0.40 | none |
+| **medium** | Cache invalidation, pod scaling | 0.65 | none |
+| **high** | Service restarts, firewall modifications | 0.85 | none |
+| **critical** | Database migrations, traffic drainage, credential rotation | 0.95 | dual custody, BFT quorum, signed singleton conformal set |
+
+The singleton conformal set is required for the critical tier only. All tiers also need the tier's permissions, a valid signature, a fresh and never-executed card, and a decision that did not abstain. No tier is auto-approved.
+
+Each card carries a canonical **HMAC-SHA256 signature** over its signed fields. Changing one of them (the payload included) invalidates the signature. `metadata` is not signed. There is no built-in signing key: pass `secret_key=`, pass `ephemeral_key=True`, or set `RHEN_ACTION_SIGNING_KEY` (at least 16 bytes).
 
 ### Dual-Custody Co-Signing & BFT Quorum Consensus
-Destructive operations cannot be executed by a single agent persona. For `critical` actions:
-1. The initiating agent generates and signs the `ActionCard`.
-2. A separate registered validator or security auditor co-signs the revision:
-   ```python
-   engine.request_dual_custody_cosign(card.id, "SecurityOfficer", auditor_secret_key)
-   ```
-3. In multi-agent clusters, a **Byzantine Fault Tolerant (BFT) Quorum** of independent peer agents must submit cryptographic affirmative ballots before preflight passes.
+A `critical` card needs a second party. Co-signers and BFT voters are registered out of band; nothing is provisioned on first use.
+
+1. The initiating agent stages and signs the card.
+2. A separate registered co-signer (not the card's persona) co-signs that revision.
+3. A **Byzantine Fault Tolerant (BFT) quorum** (by default two thirds of the registered voters, rounded up) submits signed affirmative ballots.
+
+```python
+from rhen import ActionStagingEngine
+
+voters = {"Validator-Beta": b"bft-beta-secret-key-0001", "Validator-Gamma": b"bft-gamma-secret-key-0002"}
+staging = ActionStagingEngine(ephemeral_key=True, registered_bft_agents=voters)
+auditor_secret_key = b"security-auditor-cosigner-key"
+staging.register_cosigner_agent("SecurityOfficer", auditor_secret_key)
+
+card = staging.stage_action(
+    decision_result={"confidence": 0.99},  # normally the engine's result object
+    payload={"action": "drain_traffic", "datacenter": "eu-central-1"},
+    risk_tier="critical",
+    # A calibrated engine result carries its own conformal set; this hand-built one does not.
+    metadata={"conformal_set": {"is_singleton": True, "set_size": 1}},
+)
+staging.request_dual_custody_cosign(card.id, "SecurityOfficer", auditor_secret_key)
+for voter, key in voters.items():
+    staging.collect_bft_ballot(card.id, voter, vote=True, secret_key=key)
+
+print(staging.preflight_verification(card.id)["allowed"])  # True
+done = staging.execute_action(card.id, lambda payload: {"status": "drained"})
+print(done.status)  # executed
+```
+
+The certificate records what the staging process supplies, so it protects the card after staging. It does not prove that the conformal set came from a calibrated model.
+
+### Card Expiry, Decision Certificate & Abstention Gate
+- **Signed decision certificate.** New cards use the `eos-action-v3` digest, which signs the decision's abstention verdict, conformal set and free energy. It is derived from the decision result (and `metadata["conformal_set"]`, read only at staging), or passed as `decision_certificate=`. Older `eos-action-v2` cards without a certificate still verify for low, medium and high tiers, never for critical. The critical tier needs a singleton set that is not marked `calibrated: False`.
+- **Abstention gate.** An abstained decision is still staged, but fails the "Decision Abstention Gate" preflight check and cannot execute, whatever its action type. Route an abstained decision to a human through something other than card execution. A card with `action_type="escalate"` whose tier RHEN inferred is exempt from the confidence floor only, not from this gate.
+- **Expiry and replay.** A card older than `max_card_age_s` (default 86400 s; `None` disables the age check) or stamped more than 300 s in the future fails preflight. An executed card id is recorded in `executed_id_store` (default: in memory, lost on restart). Pass a shared or persistent store with `seen(card_id)` / `add(card_id)` (and ideally an atomic `claim`) to refuse replays across engines and restarts. An executor that raises still consumes the id.
+
+```python
+from rhen import ActionStagingEngine
+
+staging = ActionStagingEngine(ephemeral_key=True, max_card_age_s=600)
+card = staging.stage_action(
+    decision_result={"confidence": 0.99, "should_abstain": True},
+    payload={"action": "restart"},
+    risk_tier="medium",
+)
+result = staging.preflight_verification(card.id)
+print(result["allowed"])  # False
+print([c["name"] for c in result["checks"] if not c["passed"]])  # ['Decision Abstention Gate']
+```
 
 ### Merkle Action Ledger
 All staged and executed actions are appended into a domain-separated cryptographic Merkle tree:
-- Leaf hash: $\text{SHA256}(0\text{x}00 \parallel \text{JSON}(\text{stage}, \text{card\_id}, \text{risk\_tier}, \text{status}, \text{signature}, \text{timestamp}))$
+- Leaf hash: `SHA256(0x00 || data)`, where `data` is the compact JSON array `[event, card.id, card.risk_tier, status, card.signature, repr(float(card.timestamp))]` and `event` is `stage`, `approve`, `execute` or `reject`. Interior nodes are `SHA256(0x01 || left || right)` and the root is `SHA256(0x02 || leaf_count || top)`.
 - Design target: inclusion proofs verify in **under 0.1 milliseconds** ($\approx 10\ \mu\text{s}$). This has not been benchmarked in this repository, and no benchmark script for it is included yet.
 
 ### Out-of-Band Audit Trail
@@ -363,7 +416,7 @@ Recent research (arXiv:2609.30266) demonstrated that LLM agents rewarded for tas
 | Component | Purpose | Key Metric / Guarantee |
 | :--- | :--- | :--- |
 | **RLCDOptimizer** | Reinforcement Learning for Calibrated Decisions | Confident-wrong decisions receive severe quadratic penalties; encourages well-calibrated confidence |
-| **DurationThresholdingHead (TDT)** | Decision Duration Thresholding | Dynamically exits recurrent reasoning loops when certainty threshold is met. TDT reduces loop iterations adaptively; the savings figure is not measured in this repo |
+| **DurationThresholdingHead (TDT)** | Decision Duration Thresholding | Standalone head that plans a recurrent loop budget per branch. The native forward pass does not exit loops on its own, and no savings figure is measured in this repo |
 | **HierarchicalChoiceRouter** | Coarse-to-fine candidate routing | The hierarchical router narrows the candidate set before scoring. Its accuracy against a flat scorer is not measured in this repo; see `benchmarks/banking77/README.md` for the measured baselines. |
 | **OODRegressionGuard** | Held-out distribution regression monitor | Rejects updates that degrade held-out OOD accuracy beyond configured tolerance |
 | **EvidenceVerificationLattice** | Verification protocol | Seeded observer, permutation-invariance critic, and controlled baseline verifier |
@@ -395,6 +448,12 @@ from rhen import (
     NaiveQuantileForecaster,
 )
 
+weekly_demand = [120.0, 131.0, 118.0, 125.0, 140.0, 137.0, 150.0, 144.0, 139.0, 152.0, 148.0, 160.0]
+realized_demand = [158.0, 171.0, 166.0, 169.0, 175.0, 162.0]
+
+def place_order(option):
+    print("ordering:", option)
+
 policy = DecisionPolicy(
     utility=lambda option, features: {"restock_now": 1.0, "hold": 0.8}[option],
     constraints=[("within_budget", lambda option, features: features["series"]["demand"]["median_end"] <= 200)],
@@ -414,13 +473,19 @@ decision = decider.decide(
     thresholds={"demand": 165.0},              # the risk tier is gated on the upper bound on P(demand > 165 at some step)
 )
 
-if decision.outcome.status.value == "NEEDS_APPROVAL":
+status = decision.outcome.status.value
+if status == "NEEDS_APPROVAL":
     decider.approve(decision.decision_id, approver="ops-lead")
-decider.execute(decision, lambda option, d: place_order(option))   # refuses anything not EXECUTE or approved
+if status in ("EXECUTE", "NEEDS_APPROVAL"):
+    decider.execute(decision, lambda option, d: place_order(option))
+else:
+    print("not executed:", status, decision.outcome.reasons)
 
 ledger.record_outcome(decision.decision_id, {"demand": realized_demand})   # later, when outcomes are known
 print(ledger.calibration_report())
 ```
+
+`execute` raises `DecisionGateError` for anything that is not EXECUTE or approved. The untrained default engine abstains, so this snippet takes the `else` branch; reaching EXECUTE needs a trained engine.
 
 **Components** (module `rhen/forecasting.py` and `rhen/decision_pipeline.py`):
 
@@ -458,8 +523,8 @@ print(ledger.calibration_report())
 
 ```bash
 # Clone the standalone RHEN repository
-git clone https://github.com/your-org/rhen.git
-cd rhen
+git clone https://github.com/Kivitas/RHEN.git
+cd RHEN
 
 # Install in editable mode
 pip install -e .
@@ -470,10 +535,10 @@ pip install -e ".[dev]"
 
 ### Try the Examples
 
-RHEN includes five standalone, copy-pasteable examples in `examples/`:
+RHEN includes eight standalone examples in `examples/`. They run from a source checkout without network access. All use randomly initialised models, so their decisions are not meaningful.
 
 ```bash
-# 1. Evaluate all 7 typed primitives in a single pass
+# 1. The typed primitives, one call each
 python examples/01_quickstart_primitives.py
 
 # 2. Cryptographic action cards, dual-custody, and Merkle inclusion proofs
@@ -482,17 +547,21 @@ python examples/02_action_cards_and_merkle_audit.py
 # 3. Conformal prediction sets, free-energy OOD, and geometric abstention
 python examples/03_conformal_and_abstention.py
 
-# 4. Mount RHEN decision heads onto a HuggingFace transformer
+# 4. Mount RHEN decision heads onto a HuggingFace transformer (built locally)
 python examples/04_huggingface_adapter.py
 
-# 5. Banking77 hierarchical routing, RLCD calibration RL, and TDT loop reduction
+# 5. Hierarchical routing, RLCD calibration RL, and TDT loop planning
 python examples/05_hierarchical_and_rlcd.py
 
-# 6. Latency, throughput and schema error rate benchmark (JEV vs. Autoregressive LLM)
+# 6. Measured RHEN latency next to a SIMULATED autoregressive estimate
 python examples/06_latency_and_jev_comparison.py
 
-# 7. Agent framework integrations (LangChain/LangGraph, CrewAI/AutoGen, FastAPI)
+# 7. Agent framework patterns (router node, action guard, FastAPI); needs extra packages
+pip install fastapi pydantic httpx
 python examples/07_agent_framework_integrations.py
+
+# 8. Forecast-aware decisions. The optional --timesfm path downloads non-commercial weights
+python examples/08_forecast_aware_decisions.py
 ```
 
 ---
@@ -502,7 +571,7 @@ python examples/07_agent_framework_integrations.py
 RHEN is designed as a drop-in deterministic decision engine for popular agentic frameworks, replacing brittle prompt-based JSON tool callers with typed, calibrated, non-autoregressive decision layers. Complete executable implementations are provided in [`examples/07_agent_framework_integrations.py`](examples/07_agent_framework_integrations.py).
 
 ### 1. LangChain / LangGraph Semantic Router
-Use RHEN as a fast conditional edge or router node in LangGraph state graphs. Rather than prompting an LLM to generate JSON specifying the next node, RHEN evaluates candidate routes in a single forward pass:
+Use RHEN as a fast conditional edge or router node in LangGraph state graphs. Rather than prompting an LLM to generate JSON specifying the next node, RHEN evaluates candidate routes in a single forward pass (the snippet shows the node; it does not import LangGraph):
 
 ```python
 from rhen import RhenEngine, Choice
@@ -524,7 +593,7 @@ def rhen_router_node(state: dict) -> dict:
 ```
 
 ### 2. CrewAI / AutoGen Action Guard
-In multi-agent systems, agents frequently attempt destructive tool calls without calibrated safety checks. RHEN acts as an in-line **Action Guard**:
+In multi-agent systems, agents frequently attempt destructive tool calls without calibrated safety checks. RHEN can act as an in-line **Action Guard**. An untrained model abstains, so here every call is blocked:
 
 ```python
 from rhen import RhenEngine, ActionStagingEngine
@@ -534,27 +603,35 @@ staging = ActionStagingEngine(secret_key=b"corp-agent-signing-key")
 
 def gate_agent_tool_call(agent_name: str, tool_name: str, args: dict, risk_tier: str = "medium"):
     state = f"Agent: {agent_name}\nTool: {tool_name}\nArgs: {args}\nTier: {risk_tier}"
-    
+
     # Single pass policy check
     is_safe = engine.noul(state, "Is this tool invocation safe and compliant?")
-    
-    # Stage cryptographic ActionCard
+    if not is_safe.decision:
+        raise PermissionError(f"Action {tool_name} blocked: judged unsafe")
+
+    # Stage a signed ActionCard. Passing the result keeps its confidence and abstention verdict.
     card = staging.stage_action(
-        decision_result={"p_safe": is_safe.p_true},
+        decision_result=is_safe,
         action_type="execute",
         payload={"tool": tool_name, "args": args},
         risk_tier=risk_tier,
         title=f"Tool Gate: {tool_name}",
     )
-    
+
     preflight = staging.preflight_verification(card.id)
     if not preflight["allowed"]:
-        raise PermissionError(f"Action {tool_name} blocked by RHEN Action Guard. Requires dual custody.")
+        failed = "; ".join(c["message"] for c in preflight["checks"] if not c["passed"])
+        raise PermissionError(f"Action {tool_name} blocked by RHEN Action Guard: {failed}")
     return card
+
+try:
+    gate_agent_tool_call("OpsAgent", "restart_service", {"name": "api"})
+except PermissionError as exc:
+    print(exc)
 ```
 
 ### 3. FastAPI Low-Latency Decision Microservice
-Deploy RHEN as a dedicated, sub-5ms internal microservice serving agent fleets across your infrastructure:
+Serve RHEN as an internal microservice (needs `pip install fastapi pydantic`; latency depends on your model and hardware):
 
 ```python
 from fastapi import FastAPI
@@ -584,12 +661,16 @@ def decide(req: DecisionRequest):
 
 ## Serialization & Storage Guide
 
-All RHEN primitives, result objects, action cards, and audit ledgers natively support zero-loss JSON serialization and deserialization.
+Result objects and action cards support JSON serialization and deserialization. Non-finite floats are written as the strings `"Infinity"`, `"-Infinity"` and `"NaN"` and restored in numeric fields.
 
 ### 1. Decision Results Serialization
 Every result object (`NoulResult`, `ChoiceResult`, `ScoreResult`, `MultiChoiceResult`, `RangeResult`, `ExtractResult`, `CascadeResult`) implements `.to_dict()` and `.to_json()` methods, as well as classmethod constructors `.from_dict()` and `.from_json()`:
 
 ```python
+from rhen import RhenEngine
+
+result = RhenEngine().choice("CPU at 98%", "Remediation", ["Scale", "Reboot", "Wait"])
+
 # Serialize to Python dict or JSON string
 data = result.to_dict()
 json_str = result.to_json()
@@ -605,7 +686,10 @@ assert restored.confidence == result.confidence
 Action cards carry cryptographic signatures, canonical payload digests, and risk-tier metadata:
 
 ```python
-from rhen import ActionCard
+from rhen import ActionCard, ActionStagingEngine
+
+staging = ActionStagingEngine(ephemeral_key=True)
+card = staging.stage_action(decision_result={"confidence": 0.9}, payload={"action": "noop"})
 
 # Export signed card for transmission / storage
 card_dict = card.to_dict()
@@ -614,13 +698,14 @@ card_json = card.to_json()
 # Reconstruct and verify
 restored_card = ActionCard.from_dict(card_dict)
 assert restored_card.signature == card.signature
+assert staging.verify_action_digest(restored_card)
 ```
 
 ### 3. Canonical JSON Hashing
-To prevent subtle whitespace or key-ordering tampering across distributed agent boundaries, RHEN uses RFC-8785 canonical JSON formatting (`canonical_payload_json`):
+So that whitespace and key order do not change the signature, RHEN signs a deterministic JSON form of the payload (`canonical_payload_json`: sorted keys, no whitespace, non-JSON values refused). It is not a full RFC 8785 implementation.
 
 ```python
-from agent_tools import canonical_payload_json
+from rhen import canonical_payload_json
 
 # Canonical representation guarantees byte-for-byte identical HMAC digest
 clean_json = canonical_payload_json({"b": 2, "a": [1, 2, 3]})
@@ -629,50 +714,75 @@ clean_json = canonical_payload_json({"b": 2, "a": [1, 2, 3]})
 
 ---
 
+## Experimental configuration flags
+
+These `RhenConfig` flags are off by default and not validated for decision quality. Each has been made to construct and run on CPU, or is rejected with an error:
+
+| Flag | Status |
+| :--- | :--- |
+| `quantized_kv_cache` (with `kv_quant_dtype` `"fp8"` or `"int8"`) | Stores the decoding cache quantized; uncached outputs match the standard attention. |
+| `enable_cross_loop_attention` | Attention over earlier loop states; causal, reset on every forward. |
+| `enable_loop_bypass` | Learned gate that can skip loop steps (straight-through in training). |
+| `enable_speculative_decoding` (`draft_loops`, `max_draft_tokens`) | Draft and verify generation; `use_kv_cache=True` is refused with it. |
+| `enable_grouped_gemm` | Grouped-GEMM mixture-of-experts path. |
+| `fuse_multiloop_attn` | **Rejected** with `ValueError`; the multi-GPU Ring-MLA path needs `torch.distributed`. |
+
+`num_key_value_heads`, `router_type` and `rhen_halt_confidence_threshold` had no effect and are now legacy keys: accepted, dropped with a `FutureWarning`, and not readable as attributes.
+
+---
+
 ## CLI Reference
 
-RHEN provides high-performance command-line utilities for evaluations and production decisions:
+Run these from the repository root after `pip install -e .`. Without `--checkpoint`, `rhen-decide` and `rhen-eval` use a randomly initialised preset (`--preset tiny`), so the numbers show the plumbing only. `-d/--device` accepts `auto`, `cpu`, `cuda` or `cuda:0`.
 
 ### `rhen-decide`
-Evaluates decision schemas over state strings or JSON files:
+Evaluates typed questions over a state string or file. `--choice` takes the question followed by each option as a separate argument. `--noul`, `--score`, `--multichoice`, `--range` and `--extract` work the same way.
 
 ```bash
-# Evaluate decision over text
-rhen-decide \
-  --state "Node srv-04 CPU 99%, Disk saturated" \
-  --question "Recommended mitigation" \
-  --options "Throttle,Restart,Failover,Ignore" \
+rhen-decide --state "Node srv-04 CPU 99%, Disk saturated" \
+  --choice "Recommended mitigation" Throttle Restart Failover Ignore \
   --format pretty
-
-# Evaluate decision schema file with conformal coverage and OOD checks
-rhen-decide \
-  --state-file telemetry.json \
-  --schema-file decisions.json \
-  --alpha 0.05 \
-  --ood-threshold 4.5 \
-  --format json \
-  --out results.json
 ```
 
-### `rhen-eval`
-Benchmarks accuracy, calibration error (ECE), and conformal coverage over test suites:
+A state file is passed as `--state @file`, and questions as a JSON array (`-q/--questions-file`, or inline `--questions-json`):
 
 ```bash
-rhen-eval --dataset benchmark_decisions.jsonl --device cuda:0 --batch-size 32
+echo '{"node": "srv-04", "cpu": 0.99}' > telemetry.json
+echo '[{"type": "choice", "question": "Recommended mitigation", "options": ["Throttle", "Restart", "Ignore"]}]' > decisions.json
+
+rhen-decide --state @telemetry.json --questions-file decisions.json \
+  --alpha 0.05 --ood-threshold 4.5 --format json --out results.json
 ```
 
-### `rhen-train`
-End-to-end multi-task training with Option Permutation Invariance ($L_{\text{perm}}$) and Preference Loss ($L_{\text{DDPO}}$):
+### `rhen-tasks`, `rhen-train` and `rhen-eval`
+`rhen-tasks` generates synthetic decision data, `rhen-train` trains (in optimizer steps, not epochs) and `rhen-eval` reports accuracy, calibration error (ECE), conformal coverage and OOD AUROC.
 
 ```bash
-rhen-train --config configs/rhen_base.json --lr 3e-4 --epochs 5
+rhen-tasks data/tasks --train 64 --val 32 --test 32 --ood 32
+
+rhen-train --config configs/decisions_tiny_cpu.json \
+  --train-data data/tasks/train.jsonl --val-data data/tasks/val.jsonl \
+  --run-dir runs/t1 --lr 3e-4 --max-steps 5 --eval-every 5 --save-every 5
+
+rhen-eval --checkpoint runs/t1/checkpoints/step_00000005 \
+  --decision-dir data/tasks --device cpu -o eval_report.json
 ```
+
+### Calibration loading
+When `rhen-eval` evaluates a checkpoint with a validation split, it writes `decision_calibration.json` into that checkpoint directory. `rhen-decide --checkpoint` then applies the fitted temperature and conformal threshold to Noul, Choice and Score answers (`conformal_set.calibrated: true`, and the output names the calibration). `--alpha` defaults to the fitted value, and a different value is refused. A malformed calibration file is an error. MultiChoice, Range and Extract stay uncalibrated. Both tools use the tokenizer recorded at training unless `--tokenizer` is given.
+
+```bash
+rhen-decide --checkpoint runs/t1/checkpoints/step_00000005 --device cpu \
+  --state "Node srv-04 CPU 99%" --noul "Is the node overloaded?" --format pretty
+```
+
+`rhen-sweep` runs a parameter sweep; see `rhen-sweep --help`.
 
 ---
 
 ## Verification & Test Battery
 
-RHEN is backed by a regression and mathematical verification test battery (25 test modules in `tests/`, covering all 13 architectural pillars):
+RHEN is backed by a regression and mathematical verification test battery (49 test modules in `tests/`):
 
 ```bash
 # Run the master verification battery
@@ -683,10 +793,10 @@ pytest tests/
 ```
 
 Key verified properties:
-- **Permutation Invariance**: Maximum deviation $|P(\mathcal{O}) - \pi^{-1}(P(\pi(\mathcal{O})))| \le 10^{-5}$ across random candidate orderings.
+- **Permutation Invariance**: With `isolate_branch_options=True` (off by default), tests check a maximum deviation $|P(\mathcal{O}) - \pi^{-1}(P(\pi(\mathcal{O})))| \le 10^{-5}$ on sample candidate reorderings. Without isolation, option order can change probabilities.
 - **Proof-of-Staging**: Merkle inclusion proof generation and verification is checked for correctness by the test battery. The $< 0.1\ \text{ms}$ per-leaf figure is a design target and is not benchmarked in this repository.
-- **Tamper Detection**: Payload modifications or trace omissions trigger immediate cryptographic rejection.
-- **Differentiable Backprop**: Multi-task gradients flow seamlessly into both pointer heads and underlying encoder backbones.
+- **Tamper Detection**: Changes to signed card fields and broken audit chains are detected.
+- **Differentiable Backprop**: Gradients reach both the pointer head and the encoder backbone.
 
 ---
 
@@ -699,9 +809,9 @@ Key verified properties:
 - **No trained RHEN decision head is committed.** The only RHEN accuracy figure in the Banking77 benchmark comes from an untrained model on 3 examples (0 of 3 correct). It is a pipeline check, not an accuracy estimate.
 - **No comparison has been run** against JEV, Kev, Open-Jev, LAYA or Microsoft-Decision-1. Figures that those projects publish are their own and are not reproduced or ranked here.
 - **Audit threat model.** The audit ledger does not prove that logged content is true. A compromised agent can emit new records with false content, and they will verify. A silent stop at the end of the stream is not detectable from the stored records alone. Local sealing modes hold the key inside the agent process. See [Out-of-Band Audit Trail](#out-of-band-audit-trail).
-- **Benchmark numbers are unreproduced.** The latency and proof-timing figures in this README (<15ms on GPU, <50ms on CPU, <0.1ms for Merkle proofs) are design targets. No committed benchmark output exists yet. `examples/06_latency_and_jev_comparison.py` measures decision latency on your hardware and model, but no script in the repository times Merkle proof verification.
-- **Checkpoint loading trusts the file.** `rhen/research/checkpointing.py` loads the RNG state files (`rng_rank*.pt`) with `torch.load(..., weights_only=False)`, which can execute code embedded in a crafted file. Optimizer and model files load with `weights_only=True`. Load checkpoints only from a trusted source.
-- **Large flat configuration.** `RhenConfig` (an alias of `EOSConfig` in `rhen/config.py`) takes 128 named keyword parameters, plus `**kwargs`. Check parameter names against the source before use.
+- **Latency targets are not met or measured.** The figures <15ms on GPU, <50ms on CPU and <0.1ms for Merkle proofs are design targets. On a 4-core CPU with `OMP_NUM_THREADS=1`, `examples/06_latency_and_jev_comparison.py` (5 questions, 359-character state, untrained 256-wide model) measured a mean of about 250 ms. GPU latency has not been measured, and no script times Merkle proofs.
+- **Checkpoint trust.** `rhen/research/checkpointing.py` loads model, optimizer and RNG state files with `weights_only=True`. An RNG file in the old (NumPy-object) layout is refused unless `load_checkpoint(..., allow_unsafe_legacy_rng=True)` is passed, which loads it with `weights_only=False` and can execute code in the file. Load checkpoints only from a trusted source.
+- **Large flat configuration.** `RhenConfig` (an alias of `EOSConfig` in `rhen/config.py`) takes 125 named keyword parameters, plus `**kwargs`. Check parameter names against the source before use.
 
 ---
 

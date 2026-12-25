@@ -10,26 +10,30 @@ The [decision corpus guide](corpus.md) covers dataset generation, the 97-intent 
 ## Reproduce
 
 ```bash
-# Baselines only (numpy). Works without torch.
-python3 benchmarks/banking77/run_eval.py --seed 0
+# Baselines only (numpy). Downloads the dataset on first run (network).
+python3 benchmarks/banking77/run_eval.py --seed 0 --skip-rhen
 
-# Quick run on a reproducible random subset of the test split.
-python3 benchmarks/banking77/run_eval.py --limit 1000 --seed 0
+# Baselines on a reproducible random subset of the test split.
+python3 benchmarks/banking77/run_eval.py --limit 1000 --seed 0 --skip-rhen
+
+# Add the untrained RHEN variant on the first 3 examples only (slow without a GPU).
+python3 benchmarks/banking77/run_eval.py --seed 0 --rhen-limit 3
 
 # Tests (no network, no torch needed).
 python3 -m pytest tests/test_benchmark_banking77.py -q -p no:cacheprovider
 ```
 
-The script writes `benchmarks/banking77/results.json` (override with `--output`) and prints a
+Without `--skip-rhen`, the RHEN variant also runs, on every evaluated example unless `--rhen-limit` bounds it. The script writes `benchmarks/banking77/results.json` (override with `--output`; a plain run overwrites the committed file) and prints a
 markdown table. Downloaded splits are cached under `~/.cache/rhen-benchmarks/banking77`
 (override with `--cache-dir`). The cache is never written inside the repository.
 
 Options: `--limit N` (random subset of N test examples), `--seed` (default 0), `--rhen-limit N`
 (run the RHEN variant on only the first N examples of the evaluated set), `--skip-rhen`.
 
-The RHEN variant is much slower than the baselines. With the default configuration on a 4-core CPU
-without a GPU, a single `choice()` call with the 77 labels takes minutes, so the full test split is
-not practical for it. Use `--rhen-limit` to bound that cost. The `n` reported for each variant in
+The RHEN variant is much slower than the baselines. At commit `4b51f1c` a single `choice()` call with
+the 77 labels on a 4-core CPU took minutes. A later 3-example run of the current code on a 4-core CPU
+(`OMP_NUM_THREADS=1`, torch 2.16.0) took about 11 seconds per call, which is still over 9 hours for the
+full split. Use `--rhen-limit` to bound that cost. The `n` reported for each variant in
 `results.json` is the number of examples that variant actually ran on.
 
 ## Data
@@ -106,11 +110,6 @@ Notes:
 
 ## Context from the repository README
 
-The repository `README.md` makes claims about this task that this directory does not verify:
-latency of "<15ms on GPU, <50ms CPU" (line 98), and that the `HierarchicalChoiceRouter` "scores
-<25% of options without accuracy loss" on the 77 Banking77 intents (line 468). The `rhen-eval`
-section (line 682) refers to a `benchmark_decisions.jsonl` file that is not in the repository.
-Those claims remain unmeasured until a run on this split or another labelled set supports them.
-The one latency number this run produced is far from the README figure: the default-configuration
-RHEN took 248 to 352 seconds per call on a 4-core CPU (3 calls, 77 options). The README's "<50ms CPU"
-figure is not reproduced here, and this run does not establish which configuration it refers to.
+The repository `README.md` gives design targets of "<15ms on GPU, <50ms CPU" that this directory
+does not support. The measured run here took 248 to 352 seconds per `choice()` call on a 4-core CPU
+(3 calls, 77 options, default configuration), far from the CPU target. Nothing was measured on a GPU.

@@ -2,7 +2,7 @@
 03. Conformal Prediction, OOD Energy & Geometric Abstention
 -----------------------------------------------------------
 Demonstrates Rhen's statistical guarantees and selective abstention:
-1. Split-Conformal Prediction calibration with finite-sample (1 - alpha) coverage.
+1. Split-Conformal Prediction calibration targeting (1 - alpha) coverage (under exchangeability).
 2. Online Adaptive Conformal Engine with Robbins-Monro martingale updates.
 3. Covariate shift and non-stationary drift detection.
 4. Helmholtz Free Energy OOD detection: E(x; T) = -T * logsumexp(s_i / T).
@@ -28,7 +28,7 @@ def main():
 
     # 1. Finite-Sample Conformal Calibration
     print("\n--- 1. Split-Conformal Prediction Calibration (1 - alpha) ---")
-    alpha = 0.10  # 90% guaranteed coverage
+    alpha = 0.10  # 90% target coverage
     conformal_engine = ConformalPredictionEngine(alpha=alpha)
 
     # Calibration non-conformity scores (e.g. 1 - P(y_true))
@@ -135,7 +135,7 @@ def main():
     )
     print(f"Case D (Close Margin):     Verdict={v_clarify.decision} (Top-2 delta too narrow, asks for clarification)")
 
-    print("\n[SUCCESS] Statistical guarantees and selective abstention verified!")
+    print("\n[SUCCESS] Conformal, free-energy and geometric gates demonstrated on hand-written inputs.")
 
 if __name__ == "__main__":
     main()

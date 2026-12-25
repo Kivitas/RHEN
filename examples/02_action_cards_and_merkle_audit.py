@@ -6,7 +6,7 @@ Demonstrates Rhen's cryptographic safety fabric:
 2. HMAC-SHA256 canonical payload hashing and tamper rejection.
 3. Cryptographic Dual-Custody co-signing protocol for Critical actions.
 4. Multi-Agent BFT Quorum Consensus before executing destructive operations.
-5. Tamper-evident Merkle Action Ledger with inclusion proofs (<0.1ms).
+5. Tamper-evident Merkle Action Ledger with inclusion proofs.
 6. Out-of-Band Audit Ledger (arXiv:2609.30266) with gap and link tampering detection.
 """
 
