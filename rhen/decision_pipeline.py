@@ -226,6 +226,12 @@ class DecisionPolicy:
                 reasons.append("no options were supplied to the choice")
             return PolicyOutcome(PolicyStatus.BLOCKED, None, None, reasons, None)
 
+        invalid = [o for o, p in probabilities.items() if not math.isfinite(p)]
+        if invalid:
+            # NaN makes the ranking depend on option order, so no option is named.
+            reasons.append(f"non-finite probability for option(s): {', '.join(map(repr, invalid))}")
+            return PolicyOutcome(PolicyStatus.ABSTAIN, None, None, reasons, None)
+
         scored: List[Tuple[str, float, float]] = []
         for option in admissible:
             utility = float(self.utility(option, features))
@@ -261,6 +267,9 @@ class DecisionPolicy:
             abstain_reasons.append(
                 f"forecast uncertainty {uncertainty:.3f} exceeds max_forecast_uncertainty {self.max_forecast_uncertainty}"
             )
+        breach = features.get("breach_prob_any_step_upper")
+        if breach is not None and not math.isfinite(float(breach)):
+            abstain_reasons.append(f"breach probability {float(breach)} is not finite")
         if _engine_abstains(choice_result):
             abstain_reasons.append("the engine's own abstention gate fired")
         if abstain_reasons:
