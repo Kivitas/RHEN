@@ -457,3 +457,71 @@ def test_p16_num_loops_above_the_model_limit_and_binary_inputs(data_dir, tmp_pat
     _fails(capsys, decide.run, ["-s", f"@{binary}", "--noul", "ok?", "--device", "cpu"])
     _fails(capsys, decide.run, ["-s", STATE, "-q", str(binary), "--device", "cpu"])
     _fails(capsys, rhen_eval.run, ["--val", str(binary), "--device", "cpu"])
+
+
+# -- review round 2: user data that reaches constructors ----------------------------------------
+
+def _row(**question):
+    question = {"question": "q", "primitive": "choice", "options": ["a", "b"], "label": 0, **question}
+    return json.dumps({"state": "s", "questions": [question]}) + "\n"
+
+
+@pytest.mark.parametrize("flag", ["--test", "--challenge"])
+@pytest.mark.parametrize("metadata", [
+    {"source_requirements": {"zz": {"s": "p"}}},
+    {"source_requirements": {"a": {"s": ""}}},
+    {"expected_verdict": "Answer", "challenge_family": [1]},
+    {"expected_verdict": "Answer", "counterfactual_id": [1]},
+])
+def test_p16_bad_joint_choice_metadata_is_a_user_error(tmp_path, capsys, flag, metadata):
+    path = tmp_path / "f.jsonl"
+    path.write_text(_row(metadata=metadata), encoding="utf-8")
+    extra = ["--joint-choice", "reverse"] if flag == "--test" else []
+    _fails(capsys, rhen_eval.run, [flag, str(path), *extra, "--device", "cpu", "-q", "-o", str(tmp_path / "r.json")])
+
+
+@pytest.mark.parametrize("question", [
+    {"primitive": "multichoice", "options": [], "label": []},
+    {"primitive": "multichoice", "label": [0], "metadata": {"threshold": "abc"}},
+    {"primitive": "noul", "options": ["x"], "label": False},
+])
+def test_p16_unusable_data_rows_are_refused_with_their_line(tmp_path, capsys, question):
+    path = tmp_path / "f.jsonl"
+    path.write_text(_row(**question), encoding="utf-8")
+    err = _fails(capsys, rhen_eval.run, ["--val", str(path), "--device", "cpu", "-q", "-o", str(tmp_path / "r.json")])
+    assert "f.jsonl:1" in err
+
+
+def _corpus(path, tokens=600, meta=None):
+    path.mkdir()
+    (path / "meta.json").write_text(
+        json.dumps({"dtype": "uint16", "vocab_size": 100}) if meta is None else meta, encoding="utf-8"
+    )
+    (path / "val.bin").write_bytes(b"\x01\x00" * tokens)
+    return str(path)
+
+
+@pytest.mark.parametrize("kwargs, extra", [
+    ({"tokens": 4}, []),
+    ({"meta": "{broken"}, []),
+    ({"meta": "{}"}, []),
+    ({"meta": "[]"}, []),
+    ({"meta": '{"dtype": "nope", "vocab_size": 100}'}, []),
+    ({"meta": '{"dtype": "uint16", "vocab_size": 10000000}'}, []),
+    ({}, ["--batch-size", "0"]),
+    ({}, ["--seq-len", "0"]),
+    ({}, ["--lm-batches", "0"]),
+])
+def test_p16_bad_lm_data_is_a_user_error(checkpoint, tmp_path, kwargs, extra):
+    # batch-size 0 would otherwise collect every window into one batch, not fail
+    argv = ["--checkpoint", checkpoint, "--device", "cpu", "--lm-data", _corpus(tmp_path / "lm", **kwargs), *extra]
+    with pytest.raises(SystemExit) as exc:
+        research_evaluate.main(argv)
+    assert str(exc.value).startswith("Error: ")
+
+
+def test_lm_data_still_evaluates(checkpoint, tmp_path):
+    research_evaluate.main(["--checkpoint", checkpoint, "--device", "cpu", "--seq-len", "16",
+                            "--lm-data", _corpus(tmp_path / "lm", tokens=64)])
+    with open(os.path.join(checkpoint, "eval_report.json"), encoding="utf-8") as fh:
+        assert json.load(fh)["lm"]["lm_eval_tokens"] > 0
