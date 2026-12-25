@@ -22,6 +22,24 @@ except ImportError:
     from config import EOSConfig
 
 
+def _check_alpha(alpha: float) -> float:
+    """Return alpha as a float; a miscoverage level must lie strictly inside (0, 1)."""
+    value = float(alpha)
+    if not 0.0 < value < 1.0:  # also rejects NaN
+        raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
+    return value
+
+
+def _conformal_quantile(sorted_scores: List[float], alpha: float) -> float:
+    """The ceil((n + 1) * (1 - alpha))-th smallest score, or 1.0 when that rank exceeds n."""
+    n = len(sorted_scores)
+    # The tolerance stops float error (e.g. 123.00000000000001) from adding a rank.
+    k = math.ceil((n + 1) * (1.0 - alpha) - 1e-9)
+    if k > n:
+        return 1.0
+    return sorted_scores[max(k, 1) - 1]
+
+
 class ConformalPredictionEngine:
     """
     Finite-sample Split-Conformal Prediction Sets with guaranteed coverage (1 - alpha).
@@ -34,7 +52,7 @@ class ConformalPredictionEngine:
     """
 
     def __init__(self, alpha: float = 0.05):
-        self.alpha = float(alpha)
+        self.alpha = _check_alpha(alpha)
         self.calibration_scores: List[float] = []
         self.quantile_threshold: float = 1.0 - self.alpha  # Fallback until calibrate() runs
         self.calibrated: bool = False
@@ -45,29 +63,24 @@ class ConformalPredictionEngine:
         q_hat = Quantile(scores; ceil((n + 1) * (1 - alpha)) / n)
         where non-conformity score is E_i = 1.0 - p(y_i).
         Sets ``calibrated`` to True for a non-empty score list; an empty list does not
-        change the calibration state (scores, threshold or ``calibrated``).
+        change the calibration state (alpha, scores, threshold or ``calibrated``).
+
+        Raises:
+            ValueError: alpha outside (0, 1) or a non-finite score. No state changes.
         """
-        if alpha is not None:
-            self.alpha = float(alpha)
-        target_alpha = self.alpha
+        target_alpha = self.alpha if alpha is None else _check_alpha(alpha)
 
-        if not non_conformity_scores:
+        if hasattr(non_conformity_scores, "tolist"):
+            non_conformity_scores = non_conformity_scores.tolist()
+        scores = [float(s) for s in non_conformity_scores]
+        if not scores:
             return self.quantile_threshold
+        if not all(math.isfinite(s) for s in scores):
+            raise ValueError("non-conformity scores must be finite")
 
-        self.calibration_scores = [float(s) for s in non_conformity_scores]
-        n = len(self.calibration_scores)
-        sorted_scores = sorted(self.calibration_scores)
-
-        # Finite-sample conformal quantile: ceil((n + 1) * (1 - alpha))
-        k = math.ceil((n + 1) * (1.0 - target_alpha))
-        if k > n:
-            q_hat = 1.0
-        elif k <= 0:
-            q_hat = sorted_scores[0]
-        else:
-            q_hat = sorted_scores[k - 1]
-
-        self.quantile_threshold = float(q_hat)
+        self.alpha = target_alpha
+        self.calibration_scores = scores
+        self.quantile_threshold = float(_conformal_quantile(sorted(scores), target_alpha))
         self.calibrated = True
         return self.quantile_threshold
 
@@ -92,18 +105,10 @@ class ConformalPredictionEngine:
         if hasattr(probabilities, "tolist"):
             probabilities = probabilities.tolist()  # arrays and tensors -> plain Python values
 
-        target_alpha = float(alpha) if alpha is not None else self.alpha
+        target_alpha = self.alpha if alpha is None else _check_alpha(alpha)
 
         if alpha is not None and self.calibration_scores:
-            n = len(self.calibration_scores)
-            sorted_scores = sorted(self.calibration_scores)
-            k = math.ceil((n + 1) * (1.0 - target_alpha))
-            if k > n:
-                q_hat = 1.0
-            elif k <= 0:
-                q_hat = sorted_scores[0]
-            else:
-                q_hat = sorted_scores[k - 1]
+            q_hat = _conformal_quantile(sorted(self.calibration_scores), target_alpha)
         elif alpha is not None:
             q_hat = 1.0 - target_alpha
         else:
@@ -233,6 +238,9 @@ class EnergyOODDetector:
     normalised (softmax outputs), so a log-sum-exp over them is not the energy of the
     model's scores and the value is meaningless. Callers must pass explicit scores or
     logits, and skip the energy when only probabilities are available.
+
+    ``ood_threshold`` is the single source of the OOD cut-off: callers that gate on
+    energy should read this attribute, and treat ``energy > ood_threshold`` as OOD.
     """
 
     def __init__(self, ood_threshold: float = 5.0):
@@ -245,14 +253,22 @@ class EnergyOODDetector:
     ) -> float:
         """
         Computes -temperature * log(sum(exp(s_i / temperature))) over raw scores or
-        logits (never probabilities). Returns inf for empty input.
+        logits (never probabilities). Accepts a list, tuple, dict or a 1-D array or
+        tensor (anything with ``tolist()``). Returns inf for empty input.
+
+        Raises:
+            TypeError: any other input type, or nested (multi-dimensional) scores.
         """
-        if isinstance(logits_or_scores, dict):
-            scores = [float(v) for v in logits_or_scores.values()]
-        elif isinstance(logits_or_scores, (list, tuple)):
-            scores = [float(v) for v in logits_or_scores]
-        else:
-            scores = []
+        values: Any = logits_or_scores
+        if isinstance(values, dict):
+            values = list(values.values())
+        elif hasattr(values, "tolist"):
+            values = values.tolist()
+        if not isinstance(values, (list, tuple)):
+            raise TypeError(
+                f"scores must be a 1-D sequence, dict, array or tensor, got {type(logits_or_scores).__name__}"
+            )
+        scores = [float(v) for v in values]
 
         if not scores:
             return float("inf")
@@ -271,7 +287,7 @@ class EnergyOODDetector:
         thresh = float(threshold_override) if threshold_override is not None else self.ood_threshold
         if math.isnan(energy):
             return True
-        return bool(energy >= thresh)
+        return bool(energy > thresh)
 
 
 class MetaCognitiveMonitor:
@@ -448,7 +464,12 @@ class MetaCognitiveMonitor:
         p = max(1e-6, min(1.0 - 1e-6, float(confidence)))
         logit = math.log(p / (1.0 - p))
         scaled_logit = (logit * a + b) / max(0.01, temperature)
-        scaled_conf = 1.0 / (1.0 + math.exp(-scaled_logit))
+        # Both branches only exponentiate a non-positive number, so neither can overflow.
+        if scaled_logit >= 0:
+            scaled_conf = 1.0 / (1.0 + math.exp(-scaled_logit))
+        else:
+            odds = math.exp(scaled_logit)
+            scaled_conf = odds / (1.0 + odds)
         return max(0.001, min(0.999, scaled_conf))
 
     def detect_confidence_anomaly(
@@ -474,12 +495,12 @@ class MetaCognitiveMonitor:
     def compute_conformal_set(
         self,
         probabilities: Union[List[float], Dict[str, float]],
-        alpha: float = 0.05,
+        alpha: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Computes finite-sample conformal prediction set C(S) with guaranteed coverage (1 - alpha).
         The guarantee only holds once the engine is calibrated; the result's ``calibrated``
-        key reports this.
+        key reports this. ``alpha=None`` uses the alpha the engine was calibrated with.
         """
         return self.conformal_engine.predict_set(probabilities, alpha=alpha)
 
@@ -930,31 +951,36 @@ class RhenCalibrator:
         """
         Evaluates selective classification: accepts predictions with confidence >= threshold
         guaranteeing the empirical error on accepted samples does not exceed error_budget.
+        Rows with equal confidence are accepted or rejected together.
         """
         if not probabilities or not labels or len(probabilities) != len(labels):
             return {"coverage": 0.0, "threshold": 1.0, "accepted_error": 0.0, "accepted_count": 0}
 
         samples = []
-        for i, (probs, target) in enumerate(zip(probabilities, labels)):
+        for probs, target in zip(probabilities, labels):
             pred_idx = max(range(len(probs)), key=lambda k: probs[k])
             conf = probs[pred_idx]
-            is_correct = (pred_idx == target)
-            samples.append((conf, is_correct))
+            if not math.isfinite(conf):
+                raise ValueError("probabilities must be finite")
+            samples.append((conf, pred_idx == target))
 
         # Sort descending by confidence
         samples.sort(key=lambda s: s[0], reverse=True)
 
+        errors = 0
         accepted_errors = 0
         best_threshold = 1.0
         best_count = 0
 
-        for i, (conf, correct) in enumerate(samples):
-            current_errors = accepted_errors + (0 if correct else 1)
-            current_count = i + 1
-            if current_errors / current_count <= error_budget:
-                accepted_errors = current_errors
+        for count, (conf, correct) in enumerate(samples, 1):
+            errors += 0 if correct else 1
+            # A threshold can only cut between distinct confidences.
+            if count < len(samples) and samples[count][0] == conf:
+                continue
+            if errors / count <= error_budget:
+                accepted_errors = errors
                 best_threshold = conf
-                best_count = current_count
+                best_count = count
 
         total_n = len(samples)
         coverage = best_count / total_n if total_n > 0 else 0.0

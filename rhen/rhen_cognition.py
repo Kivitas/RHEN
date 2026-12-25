@@ -49,7 +49,7 @@ from __future__ import annotations
 
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -191,6 +191,7 @@ class RLCDOptimizer:
         optimizer: Optional[torch.optim.Optimizer] = None,
         old_logits: Optional[torch.Tensor] = None,
         num_epochs: int = 1,
+        logits_fn: Optional[Callable[[], torch.Tensor]] = None,
     ) -> Dict[str, Any]:
         """
         Perform one or more GRPO / PPO updates on a single decision distribution.
@@ -205,10 +206,17 @@ class RLCDOptimizer:
                 measured against ``old_logits``; otherwise a detached snapshot of
                 ``logits`` before the first epoch is used as the reference policy.
             num_epochs: number of inner PPO update epochs over the sampled group.
+            logits_fn: zero-argument callable that recomputes ``logits`` from the
+                updated parameters, called for every epoch after the first. Required
+                for ``num_epochs > 1`` when ``logits`` is a model output (not a leaf).
 
         Returns:
-            Dict with mean reward, advantage spread, KL, gradient norm and the
-            per-sample reward breakdown.
+            Dict with mean reward, advantage spread, KL, gradient norm (over all
+            optimiser parameters) and the per-sample reward breakdown.
+
+        Raises:
+            ValueError: non-1-D, empty or non-finite logits, mismatched
+                ``old_logits``, or a multi-epoch update that needs ``logits_fn``.
         """
         if logits.dim() != 1:
             raise ValueError("policy_gradient_step expects a 1-D logits tensor")
@@ -218,6 +226,16 @@ class RLCDOptimizer:
         k = int(probs.numel())
         if k == 0:
             raise ValueError("cannot run RLCD on an empty option set")
+        if not bool(torch.isfinite(logits).all()):
+            raise ValueError("logits must be finite")
+
+        epochs = max(1, int(num_epochs))
+        updates = optimizer is not None and logits.requires_grad
+        if updates and epochs > 1 and logits_fn is None and not logits.is_leaf:
+            raise ValueError(
+                "num_epochs > 1 on model-produced logits needs logits_fn to recompute them "
+                "after each optimizer step"
+            )
 
         if old_logits is not None:
             if old_logits.shape != logits.shape:
@@ -228,13 +246,11 @@ class RLCDOptimizer:
             ref_log_probs = log_probs.detach()
             ref_probs = probs.detach()
 
-        # Sample a group of candidate indices.
-        group = torch.randint(
-            low=0, high=k, size=(self.group_size,), generator=self.generator
-        )
-        if int(label_index) not in group.tolist():
-            # Always include the label so the advantage signal is non-degenerate.
-            group[0] = int(label_index)
+        # Sample the group from the reference (rollout) policy, so that the importance
+        # ratio below has a matching proposal. The generator lives on the CPU.
+        group = torch.multinomial(
+            ref_probs.float().cpu(), self.group_size, replacement=True, generator=self.generator
+        ).to(logits.device)
 
         # Score the group against the reference / rollout distribution.
         rewards: List[RLCDReward] = []
@@ -249,15 +265,19 @@ class RLCDOptimizer:
         std_r = reward_tensor.std(unbiased=False)
         advantages = (reward_tensor - mean_r) / (std_r + 1e-6)
 
-        epochs = max(1, int(num_epochs))
         grad_norm = 0.0
         clipped_fraction = 0.0
         loss = torch.zeros((), dtype=logits.dtype, device=logits.device)
         kl = torch.zeros((), dtype=logits.dtype, device=logits.device)
         ratio = torch.ones_like(advantages)
 
-        for _ in range(epochs):
-            curr_log_probs = F.log_softmax(logits, dim=-1)
+        current = logits
+        for epoch in range(epochs):
+            if epoch and logits_fn is not None:
+                current = logits_fn()
+                if current.shape != logits.shape:
+                    raise ValueError("logits_fn must return a tensor shaped like logits")
+            curr_log_probs = F.log_softmax(current, dim=-1)
 
             # Clipped surrogate objective over the sampled group.
             ratio = torch.exp(curr_log_probs[group] - ref_log_probs[group])
@@ -273,11 +293,16 @@ class RLCDOptimizer:
                 is_clipped = (ratio < (1.0 - self.clip_eps)) | (ratio > (1.0 + self.clip_eps))
                 clipped_fraction = float(is_clipped.float().mean().item())
 
-            if optimizer is not None and logits.requires_grad:
+            if updates:
                 optimizer.zero_grad()
                 loss.backward()
-                if logits.grad is not None:
-                    grad_norm = float(logits.grad.norm())
+                squared = sum(
+                    float(p.grad.detach().norm()) ** 2
+                    for g in optimizer.param_groups
+                    for p in g["params"]
+                    if p.grad is not None
+                )
+                grad_norm = squared ** 0.5
                 optimizer.step()
             else:
                 break
@@ -376,9 +401,8 @@ class DurationThresholdingHead(torch.nn.Module):
             "loop_budget": loop_budget.tolist(),
             "halt_flags": [self.should_halt(int(d)) for d in durations.tolist()],
             "expected_total_loops": float(loop_budget.sum().item()),
-            "naive_total_loops": float(
-                int(durations.numel()) * int(min_loops) * self.max_duration
-            ),
+            # Budgets are capped at max_duration, so that is the most a branch can run.
+            "naive_total_loops": float(int(durations.numel()) * self.max_duration),
         }
 
     def compute_savings(self, hidden: torch.Tensor, min_loops: int = 1) -> float:
@@ -756,7 +780,8 @@ class OODRegressionGuard:
         accuracy = self.optimal_action_accuracy(predictions, labels)
         delta = accuracy - self.baseline["accuracy"]
         enough = len(labels) >= self.min_examples
-        accepted = bool(delta >= -self.tolerance) and enough
+        # The epsilon keeps a drop of exactly ``tolerance`` from failing on float error.
+        accepted = bool(delta >= -self.tolerance - 1e-9) and enough
 
         record = {
             "name": name,
@@ -960,26 +985,61 @@ class MultilingualDecisionRouter:
 
     # Compact script ranges; deliberately coarse (script family, not language).
     SCRIPT_RANGES: List[Tuple[int, int, str]] = [
-        (0x0400, 0x04FF, "cyrillic"),
+        (0x0250, 0x02AF, "latin"),
+        (0x0370, 0x03FF, "greek"),
+        (0x0400, 0x052F, "cyrillic"),
+        (0x0530, 0x058F, "armenian"),
         (0x0590, 0x05FF, "hebrew"),
         (0x0600, 0x06FF, "arabic"),
         (0x0700, 0x074F, "syriac"),
+        (0x0750, 0x077F, "arabic"),
+        (0x08A0, 0x08FF, "arabic"),
         (0x0900, 0x097F, "devanagari"),
         (0x0980, 0x09FF, "bengali"),
         (0x0A00, 0x0A7F, "gurmukhi"),
+        (0x0A80, 0x0AFF, "gujarati"),
         (0x0B00, 0x0B7F, "oriya"),
         (0x0B80, 0x0BFF, "tamil"),
         (0x0C00, 0x0C7F, "telugu"),
         (0x0C80, 0x0CFF, "kannada"),
         (0x0D00, 0x0D7F, "malayalam"),
+        (0x0D80, 0x0DFF, "sinhala"),
         (0x0E00, 0x0E7F, "thai"),
+        (0x0E80, 0x0EFF, "lao"),
         (0x0F00, 0x0FFF, "tibetan"),
+        (0x1000, 0x109F, "myanmar"),
         (0x10A0, 0x10FF, "georgian"),
         (0x1100, 0x11FF, "hangul"),
+        (0x1200, 0x139F, "ethiopic"),
+        (0x1780, 0x17FF, "khmer"),
+        (0x1E00, 0x1EFF, "latin"),
+        (0x1F00, 0x1FFF, "greek"),
         (0x3040, 0x309F, "hiragana"),
         (0x30A0, 0x30FF, "katakana"),
+        (0x3130, 0x318F, "hangul"),
+        (0x31F0, 0x31FF, "katakana"),
+        (0x3400, 0x4DBF, "han"),
         (0x4E00, 0x9FFF, "han"),
         (0xAC00, 0xD7AF, "hangul"),
+        (0xF900, 0xFAFF, "han"),
+        (0xFB1D, 0xFB4F, "hebrew"),
+        (0xFB50, 0xFDFF, "arabic"),
+        (0xFE70, 0xFEFF, "arabic"),
+        (0xFF21, 0xFF5A, "latin"),
+        (0xFF66, 0xFF9F, "katakana"),
+        (0x20000, 0x2A6DF, "han"),
+    ]
+
+    # Latin-script stopword signatures, in tie-break order. The language with the
+    # most matching tokens wins; English wins any tie it is part of.
+    STOPWORDS: List[Tuple[str, frozenset]] = [
+        ("de", frozenset("der die das und nicht einen ist sind ein eine mit für".split())),
+        ("fr", frozenset("le les une est des pour avec".split())),
+        ("es", frozenset("el los las del que por para con esta como servidor".split())),
+        ("pt", frozenset("uma nao não dos em como pelo manutencao manutenção esta servidor".split())),
+        ("it", frozenset("che per non sono della gli".split())),
+        ("nl", frozenset("het een niet van zijn voor".split())),
+        ("en", frozenset("the and if of are this that with when not be has per".split())),
     ]
 
     def __init__(self) -> None:
@@ -991,84 +1051,65 @@ class MultilingualDecisionRouter:
 
         Returns:
             Dict with ``script``, ``confidence`` (share of letters attributable
-            to the winning script) and ``char_counts``.
+            to the winning script) and ``char_counts``. Letters outside the known
+            ranges count as ``"other"``. Han and kana are one writing system when
+            any kana is present: they win or lose together.
         """
         if not text:
             return {"script": "unknown", "confidence": 0.0, "char_counts": {}}
 
         counts: Counter = Counter()
-        letters = 0
         for ch in text:
             if not ch.isalpha():
                 continue
             cp = ord(ch)
-            if cp < 0x0250:  # Latin / Greek / Cyrillic block
-                if cp < 0x0370:
-                    counts["latin"] += 1
-                elif cp < 0x0400:
-                    counts["greek"] += 1
-                else:
-                    counts["cyrillic"] += 1
-                letters += 1
+            if cp < 0x0250:
+                counts["latin"] += 1
                 continue
             for lo, hi, name in self.SCRIPT_RANGES:
                 if lo <= cp <= hi:
                     counts[name] += 1
-                    letters += 1
                     break
+            else:
+                counts["other"] += 1
 
+        letters = sum(counts.values())
         if letters == 0:
             return {"script": "unknown", "confidence": 0.0, "char_counts": {}}
 
         script, count = counts.most_common(1)[0]
+        kana = counts["hiragana"] + counts["katakana"]
+        japanese = kana + counts["han"]
+        if kana and japanese >= count:
+            script = max(("han", "hiragana", "katakana"), key=lambda name: counts[name])
+            count = japanese
         return {
             "script": script,
             "confidence": count / letters,
-            "char_counts": dict(counts),
+            "char_counts": {name: n for name, n in counts.items() if n},
         }
 
     def detect_language(self, text: str) -> str:
         """
         Map a script detection onto a coarse language tag.
 
-        Latin-script languages are disambiguated by a small stopword signature;
-        otherwise the script name is returned as the tag.
+        Latin-script languages are disambiguated by counting stopword hits;
+        scripts without a language mapping are returned as the tag.
         """
-        script = self.detect_script(text)["script"]
+        info = self.detect_script(text)
+        script = info["script"]
 
         if script == "latin":
-            tokens = {t.strip(".,!?;:").lower() for t in text.split()}
-            # Order matters: the more distinctive signatures are tested first so
-            # that short, frequently-overlapping words ("is" in both English and
-            # Dutch) can only decide the result once a stronger signal exists.
-            if tokens & {"der", "die", "das", "und", "nicht", "einen"}:
-                return "de"
-            if tokens & {"le", "les", "une", "est", "des", "pour", "avec"}:
-                return "fr"
-            # Portuguese is tested before Spanish because short function words
-            # ("para", "com", "as") overlap heavily between the two languages.
-            if tokens & {"uma", "nao", "dos", "como", "pelo", "manutencao"}:
-                return "pt"
-            if tokens & {"los", "las", "que", "por", "para", "con", "esta", "servidor"}:
-                return "es"
-            if tokens & {"che", "per", "non", "sono", "della", "gli"}:
-                return "it"
-            if tokens & {"het", "een", "niet", "van", "zijn", "voor"}:
-                return "nl"
-            return "en"
-        if script == "han":
-            return "zh"
-        if script in ("hiragana", "katakana"):
-            return "ja"
-        if script == "hangul":
-            return "ko"
-        if script == "cyrillic":
-            return "ru"
-        if script == "arabic":
-            return "ar"
-        if script == "devanagari":
-            return "hi"
-        return script
+            tokens = [t.strip(".,!?;:").lower() for t in text.split()]
+            hits = {lang: sum(t in words for t in tokens) for lang, words in self.STOPWORDS}
+            best = max(hits.values())
+            if best == 0 or hits["en"] == best:
+                return "en"
+            return next(lang for lang, n in hits.items() if n == best)
+        if script in ("han", "hiragana", "katakana"):
+            kana = {"hiragana", "katakana"} & info["char_counts"].keys()
+            return "ja" if kana else "zh"
+        return {"hangul": "ko", "cyrillic": "ru", "arabic": "ar", "devanagari": "hi"}.get(script, script)
 
     def route(
         self,
