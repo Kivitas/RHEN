@@ -381,7 +381,7 @@ print(done.status)  # executed
 The certificate records what the staging process supplies, so it protects the card after staging. It does not prove that the conformal set came from a calibrated model.
 
 ### Card Expiry, Decision Certificate & Abstention Gate
-- **Signed decision certificate.** New cards use the `eos-action-v3` digest, which signs the decision's abstention verdict, conformal set and free energy. It is derived from the decision result (and `metadata["conformal_set"]`, read only at staging), or passed as `decision_certificate=`. Older `eos-action-v2` cards without a certificate still verify for low, medium and high tiers, never for critical. The critical tier needs a singleton set that is not marked `calibrated: False`.
+- **Signed decision certificate.** New cards use the `eos-action-v3` digest, which signs the decision's abstention verdict, conformal set and free energy. It is derived from the decision result (and `metadata["conformal_set"]`, read only at staging), or passed as `decision_certificate=`. Older `eos-action-v2` cards without a certificate still verify for low, medium and high tiers, never for critical. The critical tier needs a singleton set that is not marked `calibrated: False`. A cascade's set is marked calibrated only when every stage has a calibrated set, so one uncalibrated stage keeps a cascade out of the critical tier.
 - **Abstention gate.** An abstained decision is still staged, but fails the "Decision Abstention Gate" preflight check and cannot execute, whatever its action type. Route an abstained decision to a human through something other than card execution. A card with `action_type="escalate"` whose tier RHEN inferred is exempt from the confidence floor only, not from this gate.
 - **Expiry and replay.** A card older than `max_card_age_s` (default 86400 s; `None` disables the age check) or stamped more than 300 s in the future fails preflight. An executed card id is recorded in `executed_id_store` (default: in memory, lost on restart). Pass a shared or persistent store with `seen(card_id)` / `add(card_id)` (and ideally an atomic `claim`) to refuse replays across engines and restarts. An executor that raises still consumes the id.
 
@@ -782,7 +782,7 @@ rhen-decide --checkpoint runs/t1/checkpoints/step_00000005 --device cpu \
 
 ## Verification & Test Battery
 
-RHEN is backed by a regression and mathematical verification test battery (49 test modules in `tests/`):
+RHEN is backed by a regression and mathematical verification test battery (51 test modules in `tests/`):
 
 ```bash
 # Run the master verification battery
@@ -812,6 +812,8 @@ Key verified properties:
 - **Latency targets are not met or measured.** The figures <15ms on GPU, <50ms on CPU and <0.1ms for Merkle proofs are design targets. On a 4-core CPU with `OMP_NUM_THREADS=1`, `examples/06_latency_and_jev_comparison.py` (5 questions, 359-character state, untrained 256-wide model) measured a mean of about 250 ms. GPU latency has not been measured, and no script times Merkle proofs.
 - **Checkpoint trust.** `rhen/research/checkpointing.py` loads model, optimizer and RNG state files with `weights_only=True`. An RNG file in the old (NumPy-object) layout is refused unless `load_checkpoint(..., allow_unsafe_legacy_rng=True)` is passed, which loads it with `weights_only=False` and can execute code in the file. Load checkpoints only from a trusted source.
 - **Large flat configuration.** `RhenConfig` (an alias of `EOSConfig` in `rhen/config.py`) takes 125 named keyword parameters, plus `**kwargs`. Check parameter names against the source before use.
+- **`EOSModel.save_pretrained` fails.** It raises because `recurrent_core.rhen.d_slots` and `recurrent_core.rhen.d_slots_base` share storage and transformers refuses to save shared tensors that are not declared as tied. Save with the project's own checkpointing instead (`rhen-train` checkpoints, or `torch.save(model.state_dict(), ...)` plus `model_config.json`, which `load_model_from_checkpoint` reads).
+- **2-D attention masks are not supported by `EOSModel.forward`.** A `[batch, seq]` `attention_mask` raises a size mismatch. Pass a 4-D mask (as the packers build) or no mask.
 
 ---
 
