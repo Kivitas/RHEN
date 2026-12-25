@@ -59,6 +59,13 @@ def _as_series(values: Any, min_len: int, label: str = "series") -> np.ndarray:
     return arr
 
 
+def _finite_threshold(threshold: float) -> float:
+    thr = float(threshold)
+    if not math.isfinite(thr):
+        raise ValueError(f"threshold must be finite, got {threshold}")
+    return thr
+
+
 def _exceed_at(row: np.ndarray, threshold: float) -> float:
     """P(value > threshold) for one step, from its nine quantiles.
 
@@ -220,7 +227,7 @@ class Forecast:
         and extrapolation rules.
         """
         rows = self._require_quantiles()
-        thr = float(threshold)
+        thr = _finite_threshold(threshold)
         return [_exceed_at(row, thr) for row in rows]
 
     def prob_exceeds(self, threshold: float, step: Optional[int] = None) -> float:
@@ -238,7 +245,7 @@ class Forecast:
         ``step_exceedance_probs``. The joint law of the steps is not modelled, so the true
         probability lies between the two bounds.
         """
-        thr = float(threshold)
+        thr = _finite_threshold(threshold)
         if step is None:
             return float(max(self.step_exceedance_probs(thr)))
         rows = self._require_quantiles()
@@ -266,7 +273,7 @@ class Forecast:
         ``[prob_exceeds(threshold, step=None), min(1.0, sum(step_exceedance_probs(threshold)))]``.
         """
         rows = self._require_quantiles()
-        thr = float(threshold)
+        thr = _finite_threshold(threshold)
         rho_f = float(rho)
         if not math.isfinite(rho_f) or not -1.0 <= rho_f <= 1.0:
             raise ValueError(f"rho must be finite and in [-1, 1], got {rho}")

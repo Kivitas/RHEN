@@ -297,7 +297,10 @@ def test_trajectory_graph_value_iteration_converges():
         graph.add_rollout(["a", "b", "c"], [0.1, 0.1], terminal_reward=1.0)
     values = graph.solve()
     assert all(abs(v) < 100.0 for v in values.values()), f"values must stay bounded: {values}"
-    assert values["c"] == max(values.values())
+    # The terminal value is the mean reward of the three rollouts, not their sum.
+    assert abs(values["c"] - 1.0) < 1e-8
+    assert abs(values["b"] - (0.1 + 0.95 * 1.0)) < 1e-8
+    assert abs(values["a"] - (0.1 + 0.95 * values["b"])) < 1e-8
 
 
 @test

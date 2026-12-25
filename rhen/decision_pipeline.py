@@ -166,7 +166,7 @@ class DecisionPolicy:
 
         if not 0.0 <= float(min_confidence) <= 1.0:
             raise ValueError(f"min_confidence must be in [0, 1], got {min_confidence}")
-        if float(max_forecast_uncertainty) < 0.0:
+        if not float(max_forecast_uncertainty) >= 0.0:
             raise ValueError("max_forecast_uncertainty must be >= 0")
         self.min_confidence = float(min_confidence)
         self.max_forecast_uncertainty = float(max_forecast_uncertainty)
@@ -248,7 +248,7 @@ class DecisionPolicy:
 
         abstain_reasons: List[str] = []
         confidence = float(choice_result.confidence)
-        if confidence < self.min_confidence:
+        if not confidence >= self.min_confidence:
             abstain_reasons.append(f"confidence {confidence:.3f} is below min_confidence {self.min_confidence}")
         selected_probability = float(probabilities[best_option])
         if not selected_probability >= self.min_confidence:
@@ -505,6 +505,9 @@ class ForecastAwareDecider:
         unknown = [k for k in thresholds_map if k not in histories]
         if unknown:
             raise ValueError(f"thresholds name series that were not supplied: {unknown}")
+        for name, thr in thresholds_map.items():
+            if not math.isfinite(thr):
+                raise ValueError(f"threshold for series {name!r} must be finite, got {thr}")
 
         predicted = list(self.forecaster.predict([histories[n] for n in names], horizon))
         if len(predicted) != len(names):

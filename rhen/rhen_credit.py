@@ -77,6 +77,8 @@ class TrajectoryNode:
     parents: List[str] = field(default_factory=list)
     visits: int = 0
     terminal: bool = False
+    terminal_reward_sum: float = 0.0
+    terminal_count: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return dict(self.__dict__)
@@ -123,7 +125,10 @@ class TrajectoryGraph:
             self.edges.append((tail, head, float(reward)))
         last = states[-1]
         self.nodes[last].terminal = True
-        self.nodes[last].outcome_reward += float(terminal_reward)
+        node = self.nodes[last]
+        node.terminal_reward_sum += float(terminal_reward)
+        node.terminal_count += 1
+        node.outcome_reward = node.terminal_reward_sum / node.terminal_count
 
     def solve(self) -> Dict[str, float]:
         """Value iteration over the graph; returns the node value map.
@@ -182,22 +187,37 @@ class TrajectoryGraph:
     def step_level_advantage(
         self, discount: Optional[float] = None
     ) -> Dict[str, float]:
-        """Per-tail-state mean advantage, comparable to a group baseline.
+        """Per-tail-state advantage, normalised against all steps in the graph.
+
+        Each step backs up ``reward + gamma * V(head)``. A state's advantage is
+        the mean backup of its outgoing steps, minus the mean backup of every
+        step, divided by the standard deviation of every step. It is 0 for all
+        states when the backups do not differ. ``V(head)`` comes from the last
+        :meth:`solve`, which this method runs.
+
+        The baseline is the group of all steps rather than ``V(state)``: the
+        value of a state is itself the mean of its backups, so that difference
+        would always be zero.
 
         This is the drop-in replacement for the group-normalised advantage that
         ``RLCDOptimizer`` currently uses at the *sequence* level.
         """
         gamma = self.gamma if discount is None else float(discount)
+        values = self.solve()
         buckets: Dict[str, List[float]] = defaultdict(list)
         for tail, head, reward in self.edges:
-            buckets[tail].append(reward + gamma * self.nodes[head].value)
-        result: Dict[str, float] = {}
-        for state, vals in buckets.items():
-            mean = sum(vals) / len(vals)
-            var = sum((v - mean) ** 2 for v in vals) / len(vals)
-            std = var ** 0.5
-            result[state] = mean / (std + 1e-8) if len(vals) > 1 else mean
-        return result
+            buckets[tail].append(reward + gamma * values[head])
+        backups = [v for vals in buckets.values() for v in vals]
+        if not backups:
+            return {}
+        baseline = sum(backups) / len(backups)
+        std = (sum((v - baseline) ** 2 for v in backups) / len(backups)) ** 0.5
+        if std < 1e-8:
+            return {state: 0.0 for state in buckets}
+        return {
+            state: (sum(vals) / len(vals) - baseline) / std
+            for state, vals in buckets.items()
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -543,10 +563,14 @@ def fit_boptr(
     base_scores: Sequence[float],
     rl_scores: Sequence[float],
 ) -> Dict[str, Any]:
-    """Fit ``N_base ~ alpha * N_rl ** beta`` in log space (arXiv:2609.01274).
+    """Fit the base curve ``score ~ alpha * n ** beta`` in log space.
 
     ``base_scores[i]`` is the best score reachable by the base policy with
     ``i + 1`` samples; ``rl_scores[j]`` is the RL policy's best at ``j + 1``.
+    The regression is of ``log(base score)`` on ``log(sample count)`` over the
+    first ``min(len(base_scores), len(rl_scores))`` points. The RL score values
+    do not enter the fit, so this is not the score-matching
+    ``N_base ~ alpha * N_rl ** beta`` rule of arXiv:2609.01274.
 
     With fewer than two usable points the fit is refused rather than guessed: a
     two-point fit always looks perfect and would manufacture a spurious claim.
@@ -556,8 +580,9 @@ def fit_boptr(
             "fitted": False,
             "reason": "need >= 2 points on each curve to fit two parameters",
         }
-    xs = [math.log(j + 1.0) for j in range(len(rl_scores))]
-    ys = [math.log(max(float(s), 1e-9)) for s in base_scores[: len(xs)]]
+    points = min(len(base_scores), len(rl_scores))
+    xs = [math.log(j + 1.0) for j in range(points)]
+    ys = [math.log(max(float(s), 1e-9)) for s in base_scores[:points]]
     n = len(xs)
     mean_x = sum(xs) / n
     mean_y = sum(ys) / n
