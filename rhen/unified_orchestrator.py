@@ -13,6 +13,8 @@ been removed; generation requests are rejected with NotImplementedError.
 """
 
 import asyncio
+import json
+import math
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 import torch
@@ -21,16 +23,57 @@ try:
     from rhen.rhen import AdvancedRhenEngine
     from rhen.config import EOSConfig
     from rhen.meta_cognitive_monitor import MetaCognitiveMonitor
-    from rhen.agent_tools import ActionCard, ActionStagingEngine
+    from rhen.agent_tools import ActionCard, ActionStagingEngine, build_decision_certificate
     from rhen.context_builder import ContextBuilder
     from rhen.rhen_pillars import PillarStack, RhenPillarConfig
 except ImportError:
     from rhen import AdvancedRhenEngine
     from config import EOSConfig
     from meta_cognitive_monitor import MetaCognitiveMonitor
-    from agent_tools import ActionCard, ActionStagingEngine
+    from agent_tools import ActionCard, ActionStagingEngine, build_decision_certificate
     from context_builder import ContextBuilder
     from rhen_pillars import PillarStack, RhenPillarConfig
+
+
+def _get(result: Any, name: str) -> Any:
+    """Read a field from a typed result or a raw result dict."""
+    return result.get(name) if isinstance(result, dict) else getattr(result, name, None)
+
+
+def _distribution(result: Any, question: Any) -> Optional[Dict[Any, float]]:
+    """The result's option probabilities keyed by label, or ``None`` if it has none."""
+    p_true = _get(result, "p_true")
+    if p_true is not None:
+        probs: Any = {"Yes": p_true, "No": 1.0 - p_true}
+    else:
+        probs = _get(result, "probabilities") or _get(result, "level_probabilities")
+    if isinstance(probs, (list, tuple)):
+        names = getattr(question, "levels", None) or getattr(question, "options", None)
+        if not names or len(names) != len(probs):
+            names = range(len(probs))
+        probs = dict(zip(names, probs))
+    if not isinstance(probs, dict) or not probs:
+        return None
+    return {key: float(value) for key, value in probs.items()}
+
+
+def _resolve_label(label: Any, options: List[Any]) -> Any:
+    """Map a feedback label (option name, index or bool) to one of ``options``."""
+    if hasattr(label, "item"):
+        label = label.item()
+    binary = options == ["Yes", "No"]
+    if isinstance(label, bool):
+        if binary:
+            return "Yes" if label else "No"
+    elif label in options:
+        return label
+    elif binary:
+        # An integer is ambiguous here: 1 usually means True, but index 1 is "No".
+        if isinstance(label, str) and label.strip().lower() in ("yes", "true", "no", "false"):
+            return "Yes" if label.strip().lower() in ("yes", "true") else "No"
+    elif isinstance(label, int) and 0 <= label < len(options):
+        return options[label]
+    raise ValueError(f"feedback label {label!r} does not name one of the options {options}")
 
 
 class UnifiedAIOrchestrator:
@@ -161,20 +204,7 @@ class UnifiedAIOrchestrator:
         else:
             raise ValueError("unified_decide needs questions or speculative_branches")
 
-        # Optional Auto-Staging of Action Cards with automatic Merkle ledger recording.
-        # The risk tier defaults to None: the staging engine infers it from action and confidence.
-        if auto_stage_actions and "final_answers" in result:
-            auto_risk = kwargs.get("auto_stage_risk_tier")
-            for item in result["final_answers"]:
-                card = self.stage_action(
-                    decision_result=item.get("final_answer", {}),
-                    title=f"AutoAction-{item.get('question_type', 'Decision')}",
-                    persona="AutoRemediator",
-                    risk_tier=auto_risk,
-                )
-                result["staged_actions"].append(card.to_dict())
-
-        # Update adaptive_conformal if feedback/label is present
+        # Score feedback first, so that an invalid label raises before any card is staged.
         target_label = feedback_label
         if target_label is None:
             for k in ("label", "y_true", "true_label", "ground_truth", "feedback"):
@@ -182,45 +212,36 @@ class UnifiedAIOrchestrator:
                     target_label = kwargs[k]
                     break
 
-        if target_label is not None and hasattr(self.meta_monitor, "adaptive_conformal") and self.meta_monitor.adaptive_conformal is not None:
-            pred_set: List[Any] = []
-            if "results" in result and result["results"]:
-                first_r = result["results"][0]
-                conf_dict = getattr(first_r, "conformal_set", None) or (first_r.get("conformal_set") if isinstance(first_r, dict) else None)
-                if conf_dict and isinstance(conf_dict, dict) and "prediction_set" in conf_dict:
-                    pred_set = conf_dict["prediction_set"]
-                elif hasattr(first_r, "choice_label") and first_r.choice_label:
-                    pred_set = [first_r.choice_label]
-                elif hasattr(first_r, "decision"):
-                    pred_set = ["Yes" if first_r.decision else "No"]
-                elif isinstance(first_r, dict):
-                    if first_r.get("chosen_option"):
-                        pred_set = [first_r["chosen_option"]]
-                    elif "decision" in first_r:
-                        pred_set = ["Yes" if first_r["decision"] else "No"]
-            elif "final_answers" in result and result["final_answers"]:
-                fa = result["final_answers"][0].get("final_answer", {})
-                conf_dict = getattr(fa, "conformal_set", None) or (fa.get("conformal_set") if isinstance(fa, dict) else None)
-                if conf_dict and isinstance(conf_dict, dict) and "prediction_set" in conf_dict:
-                    pred_set = conf_dict["prediction_set"]
-                elif hasattr(fa, "choice_label") and fa.choice_label:
-                    pred_set = [fa.choice_label]
-                elif hasattr(fa, "decision"):
-                    pred_set = ["Yes" if fa.decision else "No"]
-                elif isinstance(fa, dict):
-                    if fa.get("chosen_option"):
-                        pred_set = [fa["chosen_option"]]
-                    elif "decision" in fa:
-                        pred_set = ["Yes" if fa["decision"] else "No"]
-
-            if not pred_set and target_label is not None:
-                pred_set = [target_label]
-
-            update_res = self.meta_monitor.adaptive_conformal.update(
-                y_true=target_label,
-                prediction_set=pred_set,
+        if target_label is not None and self.adaptive_conformal is not None and result.get("final_answers"):
+            result["adaptive_conformal_update"] = self._score_feedback(
+                target_label, result["final_answers"][0].get("final_answer"), questions[0]
             )
-            result["adaptive_conformal_update"] = update_res
+
+        # Optional Auto-Staging of Action Cards with automatic Merkle ledger recording.
+        # The risk tier defaults to None: the staging engine infers it from action and confidence.
+        # Abstained results are staged too, but fail the "Decision Abstention Gate".
+        result["withheld_actions"] = []
+        if auto_stage_actions and "final_answers" in result:
+            auto_risk = kwargs.get("auto_stage_risk_tier")
+            for item in result["final_answers"]:
+                answer = item.get("final_answer", {})
+                index = item.get("question_index", 0)
+                card = self.stage_action(
+                    decision_result=answer,
+                    title=f"AutoAction-{item.get('question_type', 'Decision')}",
+                    persona="AutoRemediator",
+                    risk_tier=auto_risk,
+                    decision_certificate=self._certificate(self._assess(answer, questions[index])),
+                )
+                result["staged_actions"].append(card.to_dict())
+                if card.decision_certificate["abstained"]:
+                    result["withheld_actions"].append({
+                        "question_index": index,
+                        "question_type": item.get("question_type"),
+                        "card_id": card.id,
+                        "abstention_verdict": card.decision_certificate.get("abstention_verdict"),
+                        "abstention_reasons": card.decision_certificate.get("abstention_reasons", []),
+                    })
 
         result["latency_ms"] = (time.time() - start_time) * 1000.0
         return result
@@ -301,8 +322,105 @@ class UnifiedAIOrchestrator:
                 for i, (q, res) in enumerate(zip(questions, results))
             ],
         }
-        decision["meta_cognitive"] = await self.meta_cognitive.monitor_decision(decision, state)
+        # The monitor writes into the dict it is given. Hand it a copy, so that the result
+        # does not contain itself, then mirror the added diagnostics on the result.
+        meta = await self.meta_cognitive.monitor_decision(dict(decision), state)
+        self._monitor_each_result(meta, results, questions)
+        decision.update({k: v for k, v in meta.items() if k not in decision})
+        decision["meta_cognitive"] = meta
         return decision
+
+    def _assess(self, result: Any, question: Any) -> Dict[str, Any]:
+        """Diagnostics for one result: uncertainty, conformal sets, energy and abstention."""
+        monitor = self.meta_cognitive
+        probs = _distribution(result, question)
+        if probs is not None and not all(math.isfinite(p) for p in probs.values()):
+            probs = None
+        conformal = monitor.compute_conformal_set(probs) if probs else None
+        certificate = build_decision_certificate(result)
+        verdict = certificate["abstention_verdict"]
+        energy = _get(result, "free_energy")
+        # A verdict from the engine outranks the monitor's own energy threshold.
+        is_ood = (
+            energy is not None
+            and verdict != "Answer"
+            and not energy <= monitor.energy_detector.ood_threshold
+        )
+        abstained = certificate["abstained"] or (verdict is None and is_ood)
+        reasons = list(certificate["abstention_reasons"])
+        if abstained and not certificate["abstained"]:
+            reasons.append("free energy above the OOD threshold")
+        own_set = _get(result, "conformal_set")
+        return {
+            "uncertainty": monitor.compute_uncertainty(probs) if probs else {},
+            "conformal_set": own_set if own_set is not None else conformal,
+            "adaptive_conformal_set": monitor.compute_adaptive_conformal_set(probs) if probs else None,
+            "free_energy": energy,
+            "is_ood": is_ood,
+            "abstention_verdict": verdict,
+            "abstention_reasons": reasons,
+            "abstained": abstained,
+        }
+
+    @staticmethod
+    def _certificate(assessment: Dict[str, Any]) -> Dict[str, Any]:
+        """The explicit ``decision_certificate`` fields that the orchestrator can supply."""
+        certificate: Dict[str, Any] = {
+            "abstained": assessment["abstained"],
+            "abstention_reasons": assessment["abstention_reasons"],
+        }
+        for key in ("conformal_set", "free_energy"):
+            value = assessment[key]
+            if value is None:
+                continue
+            try:
+                json.dumps(value, allow_nan=False)
+            except (TypeError, ValueError):
+                continue  # the engine derives what it can and fails closed on the rest
+            certificate[key] = value
+        return certificate
+
+    def _monitor_each_result(self, meta: Dict[str, Any], results: List, questions: List) -> None:
+        """Add ``per_result`` diagnostics and recommend escalation if any result needs it."""
+        meta["per_result"] = []
+        flags: Dict[str, bool] = {}
+        for index, (question, result) in enumerate(zip(questions, results)):
+            assessment = self._assess(result, question)
+            conformal = assessment["conformal_set"] or {}
+            found = {
+                "abstained": assessment["abstained"],
+                "energy_ood": assessment["is_ood"],
+                "conformal_ambiguity": bool(conformal.get("is_ambiguous") and conformal.get("calibrated")),
+            }
+            flags.update({name: True for name, hit in found.items() if hit})
+            meta["per_result"].append(
+                {"question_index": index, "recommend_escalation": any(found.values()), **assessment}
+            )
+        if flags:
+            correction = meta.get("meta_cognitive_correction")
+            meta["meta_cognitive_correction"] = {
+                **(correction if isinstance(correction, dict) else {}),
+                **flags,
+                "recommend_escalation": True,
+                "recommendation": "deliberative_escalation",
+                "deliberative_escalation": True,
+            }
+
+    def _score_feedback(self, label: Any, result: Any, question: Any) -> Dict[str, Any]:
+        """Score ``label`` against the adaptive set predicted before this update, then update."""
+        probs = _distribution(result, question)
+        if probs is None:
+            return {"skipped": True, "covered": None, "reason": "result has no option probabilities"}
+        options = list(probs)
+        predicted = self.adaptive_conformal.predict_set(probs)["prediction_set"]
+        if _get(result, "selected_options") is not None and isinstance(label, (list, tuple)) and label:
+            # Multi-label truth is covered only if every true label is in the set.
+            labels = [_resolve_label(one, options) for one in label]
+            y_true = next((one for one in labels if one not in predicted), labels[0])
+        else:
+            y_true = _resolve_label(label, options)
+        update = self.adaptive_conformal.update(y_true=y_true, prediction_set=predicted)
+        return {**update, "prediction_set": predicted}
 
     # -------------------------------------------------------------------------
     # Action Staging & Tool Verification Interfaces (Laya / Open-Jev style)
@@ -318,11 +436,12 @@ class UnifiedAIOrchestrator:
         risk_tier: Optional[str] = None,
         required_permissions: Optional[List[str]] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        decision_certificate: Optional[Dict[str, Any]] = None,
     ) -> ActionCard:
         """Stage a new Action Card with preflight verification criteria and Merkle ledger recording.
 
-        ``metadata`` is forwarded verbatim so decision certificates (e.g. the conformal
-        prediction set ``C(S)`` and free-energy OOD verdict) reach the preflight gates.
+        ``metadata`` and ``decision_certificate`` are forwarded to the staging engine, which
+        signs the certificate (abstention, conformal set ``C(S)``, free energy) into the card.
         """
         card = self.action_staging.stage_action(
             decision_result=decision_result,
@@ -333,6 +452,7 @@ class UnifiedAIOrchestrator:
             risk_tier=risk_tier,
             required_permissions=required_permissions,
             metadata=metadata,
+            decision_certificate=decision_certificate,
         )
         if hasattr(self.staging_engine, "merkle_ledger") and self.staging_engine.merkle_ledger is not None:
             if "merkle_leaf_index" not in card.metadata:
@@ -420,6 +540,8 @@ class UnifiedAIOrchestrator:
         card_id: str,
         executor_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         bypass_verification: bool = False,
+        granted_permissions: Optional[List[str]] = None,
+        require_approval: bool = False,
     ) -> ActionCard:
         """Execute an Action Card across the execution boundary.
 
@@ -430,6 +552,8 @@ class UnifiedAIOrchestrator:
             card_id=card_id,
             executor_fn=executor_fn,
             bypass_verification=bypass_verification,
+            granted_permissions=granted_permissions,
+            require_approval=require_approval,
         )
 
     def get_staged_actions(self) -> List[ActionCard]:
