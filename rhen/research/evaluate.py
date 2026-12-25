@@ -28,7 +28,8 @@ from rhen.research import device as devmod
 from rhen.research import distributed as distmod
 from rhen.research.calibration import DecisionCalibration, calibrate_records, fit_decision_calibration
 from rhen.research.data import DecisionExample, DecisionQuestion, TokenWindows, lm_inputs, load_decision_jsonl
-from rhen.research.inference import CALIBRATION_FILE, load_model, load_tokenizer, resolve_device
+from rhen.research.errors import UserInputError, user_input
+from rhen.research.inference import CALIBRATION_FILE, check_num_loops, load_model, load_tokenizer, resolve_device
 from rhen.research.manifest import write_json
 from rhen.research.metrics import ood_detection, summarize
 from rhen_loss import ORDER_FREE_PRIMITIVES, sample_option_permutation
@@ -212,12 +213,13 @@ def decision_report(
 def load_examples(path: str, limit: Optional[int] = None) -> List[DecisionExample]:
     """``load_decision_jsonl`` that also names the line holding a non-object record."""
     try:
-        return load_decision_jsonl(path)[:limit]
+        with user_input():
+            return load_decision_jsonl(path)[:limit]
     except AttributeError as exc:
         with open(path, "r", encoding="utf-8") as fh:
             for line_no, line in enumerate(fh, start=1):
                 if line.strip() and not isinstance(json.loads(line), dict):
-                    raise ValueError(f"{path}:{line_no}: each line must be a JSON object") from exc
+                    raise UserInputError(f"{path}:{line_no}: each line must be a JSON object") from exc
         raise
 
 
@@ -234,7 +236,7 @@ def load_splits(
     the caller must exist.
     """
     if limit is not None and limit < 1:
-        raise ValueError(f"the example limit must be at least 1, got {limit}")
+        raise UserInputError(f"the example limit must be at least 1, got {limit}")
     if decision_dir is not None and not os.path.isdir(decision_dir):
         raise FileNotFoundError(f"Decision directory not found: {decision_dir}")
     splits = {}
@@ -277,18 +279,18 @@ def evaluate_decisions(
 def check_eval_args(alpha: float, num_loops: Optional[int], limit: Optional[int]) -> None:
     """Reject bad numbers before any model is loaded."""
     if not 0.0 < alpha < 1.0:
-        raise ValueError(f"--alpha must be between 0 and 1, got {alpha}")
+        raise UserInputError(f"--alpha must be between 0 and 1, got {alpha}")
     if num_loops is not None and num_loops < 1:
-        raise ValueError(f"--num-loops must be at least 1, got {num_loops}")
+        raise UserInputError(f"--num-loops must be at least 1, got {num_loops}")
     if limit is not None and limit < 1:
-        raise ValueError(f"the example limit must be at least 1, got {limit}")
+        raise UserInputError(f"the example limit must be at least 1, got {limit}")
 
 
 def resolve_precision(precision: str, device: torch.device) -> devmod.PrecisionPolicy:
     try:
         return devmod.resolve_precision(precision, device)
-    except RuntimeError as exc:
-        raise ValueError(str(exc)) from exc
+    except (RuntimeError, ValueError) as exc:
+        raise UserInputError(str(exc)) from exc
 
 
 def _selective_summary(records: Sequence[Tuple[str, Optional[bool]]]) -> Dict[str, Any]:
@@ -409,7 +411,7 @@ def joint_choice_report(
                     expected not in (ANSWER, NEED_CLARIFICATION, ABSTAIN)
                     or (label is not None) != (expected == ANSWER)
                 ):
-                    raise ValueError("Expected Answer requires a real label and other verdicts require a placeholder")
+                    raise UserInputError("Expected Answer requires a real label and other verdicts require a placeholder")
                 for result, records, challenge in (
                     (single, plain_records, plain_challenge),
                     (consensus, joint_records, joint_challenge),
@@ -457,7 +459,7 @@ def main(argv=None) -> None:
 
     try:
         _run(args)
-    except (ValueError, OSError) as exc:
+    except (UserInputError, OSError) as exc:
         raise SystemExit(f"Error: {exc}") from exc
 
 
@@ -467,8 +469,9 @@ def _run(args: argparse.Namespace) -> None:
     policy = resolve_precision(args.precision, device)
     splits = load_splits(args.decision_dir, limit=args.decision_limit) if args.decision_dir else {}
     if args.decision_dir and not splits:
-        raise ValueError(f"No decision splits found in {args.decision_dir}")
+        raise UserInputError(f"No decision splits found in {args.decision_dir}")
     model = load_model(args.checkpoint, device)
+    check_num_loops(model, args.num_loops)
     report: Dict[str, Any] = {
         "checkpoint": os.path.abspath(args.checkpoint), "device": str(device), "precision": policy.name,
     }

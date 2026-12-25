@@ -21,7 +21,15 @@ import time
 from typing import Any, Dict, List, Optional, Sequence
 
 from cli._errors import report_user_errors
-from rhen.research.inference import apply_calibration, load_calibration, load_model, load_tokenizer, resolve_device
+from rhen.research.errors import UserInputError, user_input
+from rhen.research.inference import (
+    apply_calibration,
+    check_num_loops,
+    load_calibration,
+    load_model,
+    load_tokenizer,
+    resolve_device,
+)
 from rhen.research.presets import preset_config
 try:
     from rhen.config import EOSConfig
@@ -54,11 +62,10 @@ DEFAULT_SCORE_LEVELS = ["Level 0", "Level 1", "Level 2", "Level 3", "Level 4"]
 
 
 def _looks_like_path_or_json(text: str) -> bool:
-    if text.startswith(("{", "[", "./", "../", "~/")) or text.endswith(("}", "]")):
+    if text.startswith(("{", "[")) or text.endswith(("}", "]")):
         return True
-    return not any(c.isspace() for c in text) and bool(
-        re.search(r"\.(jsonl?|txt|ya?ml|csv|md|xml|log)\b", text, re.IGNORECASE)
-    )
+    # One token with a path separator or a short extension (".jsn" and other typos included).
+    return not any(c.isspace() for c in text) and bool(re.search(r"[/\\]|\.[A-Za-z0-9]{1,5}\W*$", text))
 
 
 def _parse_state_arg(state_arg: Optional[str]) -> Any:
@@ -69,7 +76,7 @@ def _parse_state_arg(state_arg: Optional[str]) -> Any:
         path = state_arg[1:]
         if not os.path.exists(path):
             raise FileNotFoundError(f"State file not found: {path}")
-        with open(path, "r", encoding="utf-8") as fh:
+        with user_input(), open(path, "r", encoding="utf-8") as fh:
             content = fh.read().strip()
         try:
             return json.loads(content)
@@ -77,7 +84,7 @@ def _parse_state_arg(state_arg: Optional[str]) -> Any:
             return content
 
     if os.path.isfile(state_arg):
-        with open(state_arg, "r", encoding="utf-8") as fh:
+        with user_input(), open(state_arg, "r", encoding="utf-8") as fh:
             content = fh.read().strip()
         try:
             return json.loads(content)
@@ -97,7 +104,7 @@ def _parse_state_arg(state_arg: Optional[str]) -> Any:
 def _string_list(item: Dict[str, Any], key: str) -> List[str]:
     values = item.get(key, [])
     if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
-        raise ValueError(f"{key!r} must be a list of strings, got {values!r}")
+        raise UserInputError(f"{key!r} must be a list of strings, got {values!r}")
     return values
 
 
@@ -105,22 +112,22 @@ def _number(value: Any, name: str) -> float:
     try:
         number = float(value)
     except (TypeError, ValueError):
-        raise ValueError(f"{name} must be a number, got {value!r}") from None
+        raise UserInputError(f"{name} must be a number, got {value!r}") from None
     if not math.isfinite(number):
-        raise ValueError(f"{name} must be finite, got {value!r}")
+        raise UserInputError(f"{name} must be finite, got {value!r}")
     return number
 
 
 def _bounds(low: Any, high: Any, low_name: str, high_name: str) -> Dict[str, float]:
     bounds = {low_name: _number(low, low_name), high_name: _number(high, high_name)}
     if not bounds[low_name] < bounds[high_name]:
-        raise ValueError(f"{low_name} must be below {high_name}, got {low} and {high}")
+        raise UserInputError(f"{low_name} must be below {high_name}, got {low} and {high}")
     return bounds
 
 
 def _score(question: str, levels: List[str], min_score: Any = 0.0, max_score: Any = 10.0) -> Score:
     if len(set(levels)) != len(levels):
-        raise ValueError(f"Score levels must be unique, got {levels}")
+        raise UserInputError(f"Score levels must be unique, got {levels}")
     return Score(
         question=question,
         levels=list(levels) or list(DEFAULT_SCORE_LEVELS),
@@ -128,20 +135,21 @@ def _score(question: str, levels: List[str], min_score: Any = 0.0, max_score: An
     )
 
 
+@user_input()
 def _dict_to_primitive(item: Dict[str, Any]) -> Any:
     """Convert question dict to corresponding RHEN typed primitive."""
     if not isinstance(item, dict):
-        raise ValueError(f"each question must be a JSON object, got {item!r}")
+        raise UserInputError(f"each question must be a JSON object, got {item!r}")
     kind = str(item.get("type", item.get("primitive", "choice"))).lower()
     if kind not in ("noul", "choice", "joint_choice", "score", "multichoice", "range", "extract"):
-        raise ValueError(f"Unknown primitive type: {kind}")
+        raise UserInputError(f"Unknown primitive type: {kind}")
     question = item.get("question", item.get("proposition", ""))
     if kind == "noul":
         question = question or item.get("text", "")
     elif kind == "extract":
         question = item.get("slot_name", item.get("slot", question))
     if not isinstance(question, str) or not question.strip():
-        raise ValueError(f"{kind} question needs non-empty text: {item!r}")
+        raise UserInputError(f"{kind} question needs non-empty text: {item!r}")
 
     if kind == "noul":
         return Noul(proposition=question)
@@ -160,7 +168,7 @@ def _dict_to_primitive(item: Dict[str, Any]) -> Any:
     elif kind == "multichoice":
         threshold = _number(item.get("threshold", 0.5), "threshold")
         if not 0.0 <= threshold <= 1.0:
-            raise ValueError(f"threshold must be in [0, 1], got {threshold}")
+            raise UserInputError(f"threshold must be in [0, 1], got {threshold}")
         return MultiChoice(question=question, options=_string_list(item, "options"), threshold=threshold)
     elif kind == "range":
         return Range(
@@ -172,7 +180,7 @@ def _dict_to_primitive(item: Dict[str, Any]) -> Any:
 
 def _questions_from_list(items: Any, source: str) -> List[Any]:
     if not isinstance(items, list):
-        raise ValueError(f"{source} must be a JSON array of question objects")
+        raise UserInputError(f"{source} must be a JSON array of question objects")
     return [_dict_to_primitive(item) for item in items]
 
 
@@ -180,7 +188,7 @@ def _questions_from_json(text: str, source: str) -> List[Any]:
     try:
         items = json.loads(text)
     except json.JSONDecodeError as exc:
-        raise ValueError(f"{source} is not valid JSON: {exc}") from exc
+        raise UserInputError(f"{source} is not valid JSON: {exc}") from exc
     return _questions_from_list(items, source)
 
 
@@ -312,7 +320,11 @@ def format_table(results: List[Dict[str, Any]]) -> str:
 class _QuestionAction(argparse.Action):
     """Accumulate typed questions in the exact order they appear on the command line."""
 
+    @user_input()
     def __call__(self, parser, namespace, values, option_string=None):
+        text = values if isinstance(values, str) else values[0]
+        if not text.strip():
+            raise UserInputError(f"{option_string} needs non-empty text")
         items = getattr(namespace, "ordered_questions", None)
         if items is None:
             items = []
@@ -480,7 +492,7 @@ def build_questions_from_args(args: argparse.Namespace) -> List[Any]:
     questions: List[Any] = list(getattr(args, "ordered_questions", []) or [])
 
     if args.questions_file:
-        with open(args.questions_file, "r", encoding="utf-8") as fh:
+        with user_input(), open(args.questions_file, "r", encoding="utf-8") as fh:
             questions.extend(_questions_from_json(fh.read(), args.questions_file))
 
     if args.questions_json:
@@ -496,9 +508,9 @@ def initialize_engine(args: argparse.Namespace) -> RhenEngine:
     calibration (see ``rhen.research.inference``).
     """
     if args.alpha is not None and not 0.0 < args.alpha < 1.0:
-        raise ValueError(f"--alpha must be between 0 and 1, got {args.alpha}")
+        raise UserInputError(f"--alpha must be between 0 and 1, got {args.alpha}")
     if math.isnan(args.ood_threshold):
-        raise ValueError("--ood-threshold must be a number, got nan")
+        raise UserInputError("--ood-threshold must be a number, got nan")
     device = resolve_device(args.device)
     calibration = None
     if args.checkpoint:
@@ -510,11 +522,12 @@ def initialize_engine(args: argparse.Namespace) -> RhenEngine:
 
     if calibration is not None and calibration.conformal_qhat is not None and args.alpha is not None:
         if not math.isclose(args.alpha, calibration.conformal_alpha):
-            raise ValueError(
+            raise UserInputError(
                 f"the checkpoint is calibrated for alpha={calibration.conformal_alpha}, not {args.alpha}; "
                 f"drop --alpha or rerun rhen-eval with --alpha {args.alpha}"
             )
 
+    check_num_loops(model, args.num_loops)
     tokenizer = load_tokenizer(args.checkpoint, args.tokenizer)
     engine = RhenEngine(model=model, tokenizer=tokenizer, device=device)
     engine.conformal_engine.alpha = 0.05 if args.alpha is None else args.alpha
