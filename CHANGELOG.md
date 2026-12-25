@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - README section "Predictive layer and forecast-aware decisions".
 
 ### Changed
+- **Packed decision branches are independent** (M-01, M-02). Rhen slots read only the shared state prefix, so its steering, KV gate and confidence no longer carry sibling questions into a branch. Non-isolated packs now carry per-branch `position_ids` that restart at the state length (new `PackedRhenSequence.options_isolated` flag), and `forward_rhen` does the same for packs without positions. The SSM highway pools by the packed mask. A branch's probabilities no longer depend on which questions share its pack or its slot; packed-branch numerics change (no trained checkpoint is affected).
 - **OOD boundary and RLCD sampling** (ENG-18, ENG-24). `EnergyOODDetector.is_ood` is now `energy > ood_threshold` (was `>=`), and `compute_energy` raises `TypeError` for inputs that are not 1-D scores. `RLCDOptimizer` samples its group from the reference policy and no longer forces the label into it.
 - **`verify_sealed_records` verdicts** (ENG-10). `all_valid` is True only for one unbroken chain from GENESIS, so restarts, sequence gaps and mid-chain windows fail it. The new `segments_valid` is True when every segment is intact with no repeats and later segments start at GENESIS; an honest restart gives `all_valid` False, `segments_valid` True.
 - **Legacy config keys emit a `FutureWarning`**. Python shows it under its default filters, whereas a `DeprecationWarning` is hidden from library callers. The warning names every removed key passed to `EOSConfig`, its group classes, `from_dict` or `from_pretrained`. Those keys are still accepted and dropped, so older configs and checkpoints load.
@@ -47,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `OrchestratorConfig`: `use_fused_recurrent_kernels`, `checkpoint_policy`, `use_triton`
 
 ### Fixed
+- **Sliding-window layers keep the packed mask's structure** (M-13). With an explicit mask, SWA adds only a distance limit `|i - j| < window`, never a causal term, so the state prefix stays bidirectional in every layer. Pre- and post-layers now get distinct layer indices and alternate SWA like the core layers.
 - **Selective coverage and conformal inputs** (ENG-06, ENG-22, ENG-23). `compute_coverage_at_error_budget` counts every error and keeps confidence ties together. The monitor uses the engine's calibrated alpha. `ConformalPredictionEngine` rejects alpha outside (0, 1) and non-finite scores, and its quantile rank no longer rounds up on float error.
 - **Energy and Platt inputs** (ENG-18, ENG-41). Tensor scores give a finite energy; `apply_platt_scaling` no longer overflows.
 - **RLCD updates** (ENG-24). `num_epochs > 1` on model outputs takes a `logits_fn` (otherwise `ValueError`), and `grad_norm` covers the optimizer's parameters. An out-of-range `label_index` or non-finite `old_logits` raises `ValueError`, and a group with equal rewards has zero advantage.

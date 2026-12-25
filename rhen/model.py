@@ -693,34 +693,32 @@ class MultiLatentAttention(nn.Module):
             k = k * kv_mod
             v = v * kv_mod
 
-        # Gemma 2 Interleaved SWA & Soft-Capping
+        # Gemma 2 Interleaved SWA & Soft-Capping.
+        # Without an explicit mask the window is causal (|i - j| < W, j <= i). With an
+        # explicit mask (packed decisions) the mask already carries the causal / branch
+        # structure, so the window adds only a distance limit |pos_i - pos_j| < W and never
+        # a causal term: re-imposing causality would break the bidirectional state prefix.
         if getattr(self.config, "interleave_swa", True) and (self.layer_idx % 2 == 1):
             window_size = getattr(self.config, "swa_window_size", 512)
             device = hidden_states.device
-            if position_ids is not None and kv_cache is None and k.shape[2] == seq_len:
+            k_len = k.shape[2]
+            if position_ids is not None and kv_cache is None and k_len == seq_len:
                 pos = position_ids.to(device=device)
-                if pos.ndim == 2 and pos.shape[0] > 1:
-                    pos_r = pos.unsqueeze(2)
-                    pos_c = pos.unsqueeze(1)
-                    swa_b = ((pos_c <= pos_r) & (pos_c > pos_r - window_size)) if attention_mask is None else ((pos_r - pos_c) < window_size)
-                    swa_mask = torch.full((pos.shape[0], 1, seq_len, k.shape[2]), float("-inf"), device=device, dtype=q.dtype)
-                    swa_mask = swa_mask.masked_fill(swa_b.unsqueeze(1), 0.0)
-                else:
-                    pos_1d = pos.reshape(-1)
-                    pos_r = pos_1d.unsqueeze(1)
-                    pos_c = pos_1d.unsqueeze(0)
-                    swa_b = ((pos_c <= pos_r) & (pos_c > pos_r - window_size)) if attention_mask is None else ((pos_r - pos_c) < window_size)
-                    swa_mask = torch.full((seq_len, k.shape[2]), float("-inf"), device=device, dtype=q.dtype)
-                    swa_mask = swa_mask.masked_fill(swa_b, 0.0).unsqueeze(0).unsqueeze(0)
+                if not (pos.ndim == 2 and pos.shape[0] > 1):
+                    pos = pos.reshape(1, -1)
+                pos_r = pos.unsqueeze(2)  # [B or 1, S, 1]
+                pos_c = pos.unsqueeze(1)  # [B or 1, 1, S]
             else:
-                r_idx = torch.arange(seq_len, device=device).unsqueeze(1)
-                c_idx = torch.arange(k.shape[2], device=device).unsqueeze(0)
-                offset = k.shape[2] - seq_len
-                causal_b = (c_idx <= r_idx + offset)
-                swa_b = causal_b & (c_idx > r_idx + offset - window_size)
-
-                swa_mask = torch.full((seq_len, k.shape[2]), float("-inf"), device=device, dtype=q.dtype)
-                swa_mask = swa_mask.masked_fill(swa_b, 0.0).unsqueeze(0).unsqueeze(0)
+                offset = k_len - seq_len
+                pos_r = (torch.arange(seq_len, device=device) + offset).view(1, seq_len, 1)
+                pos_c = torch.arange(k_len, device=device).view(1, 1, k_len)
+            dist = pos_r - pos_c
+            if attention_mask is None:
+                swa_b = (dist >= 0) & (dist < window_size)
+            else:
+                swa_b = dist.abs() < window_size
+            swa_mask = torch.full(swa_b.shape, float("-inf"), device=device, dtype=q.dtype)
+            swa_mask = swa_mask.masked_fill(swa_b, 0.0).unsqueeze(1)  # [B or 1, 1, S, K]
 
             if attention_mask is None:
                 attention_mask = swa_mask
@@ -1919,10 +1917,18 @@ class RhenLatentDecisionEngine(nn.Module):
         self,
         h_loop: torch.Tensor,
         step_idx: Optional[int] = None,
+        context_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
         """
         Bidirectional communication between Recurrent Core and Rhen across 5 channels.
-        
+
+        ``context_mask`` (``[B, S]`` bool, True = readable) limits which positions the slots
+        read in Channel A. The steering vector, KV gate and confidence all derive from the
+        slots, so on the packed decision path forward_rhen passes the shared state prefix
+        here: every branch then receives the same Rhen signal and no branch can see its
+        siblings through Rhen. A row with no readable position yields a zero read-out.
+        ``None`` reads every position.
+
         Returns:
             h_steered: Core residual stream after Rhen steering (Channel B)
             confidence: Instant confidence feedback to ACT halting (Channel E)
@@ -1949,7 +1955,17 @@ class RhenLatentDecisionEngine(nn.Module):
         k = self.k_proj(h_loop)                          # [B, S, d_rhen]
         v = self.v_proj(h_loop)                          # [B, S, d_rhen]
         attn_scores = torch.matmul(q, k.transpose(-1, -2)) / math.sqrt(self.rhen_hidden_dim)
+        if context_mask is not None:
+            if context_mask.shape != (batch_size, seq_len):
+                raise ValueError(
+                    f"context_mask must have shape {(batch_size, seq_len)}, got {tuple(context_mask.shape)}"
+                )
+            readable = context_mask.to(device=attn_scores.device, dtype=torch.bool)
+            # A finite fill keeps fully masked rows NaN-free (uniform weights, zeroed below).
+            attn_scores = attn_scores.masked_fill(~readable.unsqueeze(1), torch.finfo(attn_scores.dtype).min)
         attn_weights = F.softmax(attn_scores, dim=-1)    # [B, K, S]
+        if context_mask is not None:
+            attn_weights = attn_weights * readable.unsqueeze(1).to(attn_weights.dtype)
         z_decision = torch.matmul(attn_weights, v)       # [B, K, d_rhen]
 
         # Channel D: Gated Slot Trajectory Memory (internal recurrent update)
@@ -2088,8 +2104,12 @@ class RecurrentCoreBlock(nn.Module):
         ssm_prefix: Optional[Dict[str, Any]] = None,
         position_ids: Optional[torch.Tensor] = None,
         isolate_options: bool = False,
+        rhen_context_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """One recurrent step.
+
+        ``rhen_context_mask`` (``[B, S]`` bool) is forwarded to the Rhen engine as the set of
+        positions its slots may read (see ``RhenLatentDecisionEngine.forward``).
 
         ``layer_caches`` (cached decoding only) is a list with one ``(kv_latent, k_rope)``
         entry per core layer for this loop step; it is updated in place. ``ssm_prefix`` is the
@@ -2136,7 +2156,9 @@ class RecurrentCoreBlock(nn.Module):
         kv_modulation = None
         self._last_rhen_conf = None
         if use_rhen and self.rhen is not None:
-            hidden_states, rhen_conf, rhen_ortho, kv_modulation, _ = self.rhen(hidden_states, step_idx=step_idx)
+            hidden_states, rhen_conf, rhen_ortho, kv_modulation, _ = self.rhen(
+                hidden_states, step_idx=step_idx, context_mask=rhen_context_mask
+            )
             total_aux_loss = total_aux_loss + rhen_ortho
             self._last_rhen_conf = rhen_conf
 
@@ -2429,8 +2451,8 @@ class EOSModel(PreTrainedModel):
         )
 
         self.pre_layers = nn.ModuleList([
-            TransformerLayer(config, layer_idx=0)
-            for _ in range(config.num_pre_layers)
+            TransformerLayer(config, layer_idx=i)
+            for i in range(config.num_pre_layers)
         ])
 
         base_core = RecurrentCoreBlock(config)
@@ -2457,8 +2479,8 @@ class EOSModel(PreTrainedModel):
         self._checkpointing_at_init = bool(config.gradient_checkpointing)
 
         self.post_layers = nn.ModuleList([
-            TransformerLayer(config, layer_idx=config.num_pre_layers + config.num_recurrent_layers)
-            for _ in range(config.num_post_layers)
+            TransformerLayer(config, layer_idx=config.num_pre_layers + config.num_recurrent_layers + i)
+            for i in range(config.num_post_layers)
         ])
 
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -3198,8 +3220,12 @@ class EOSModel(PreTrainedModel):
 
         # Option isolation mask & RoPE position reset (from packed or config override)
         position_ids = getattr(packed, "position_ids", None)
-        isolate_active = position_ids is not None or isolate_cfg
-        if isolate_cfg and position_ids is None:
+        # A pack whose positions only restart per branch (options_isolated=False) still
+        # needs option isolation when the model config asks for it.
+        needs_isolation = isolate_cfg and (
+            position_ids is None or getattr(packed, "options_isolated", None) is False
+        )
+        if needs_isolation:
             branch_option_spans = extract_branch_option_spans(packed.branches)
             from rhen.optim.rhen_mask import Rhen2DBranchMask
             if not getattr(packed, "is_speculative_tree", False):
@@ -3230,6 +3256,39 @@ class EOSModel(PreTrainedModel):
             )
         elif position_ids is not None:
             position_ids = position_ids.to(device=device, dtype=torch.long)
+        elif not getattr(packed, "is_speculative_tree", False):
+            # Packs built without position_ids (hand-built or older packs): restart every
+            # branch at its state length so a branch's RoPE distance to the state does not
+            # depend on the branches packed before it.
+            batch_state_lengths = getattr(packed, "batch_state_lengths", None) or [packed.state_length] * batch_size
+            batch_branch_lengths = getattr(packed, "batch_branch_lengths", None) or [packed.branch_lengths] * batch_size
+            rows = []
+            for s_len, b_lens in zip(batch_state_lengths, batch_branch_lengths):
+                row = build_isolated_position_ids(
+                    state_length=int(s_len),
+                    branch_lengths=[int(b) for b in b_lens],
+                    branch_option_spans=[[] for _ in b_lens],
+                    total_len=seq_len,
+                    device=device,
+                )
+                rows.append(row)
+            position_ids = torch.cat(rows, dim=0) if batch_size > 1 else rows[0]
+
+        # Rhen slots read only the shared state prefix: every branch then gets the same
+        # Rhen steering / KV gate, and no branch sees its siblings through Rhen (M-01).
+        batch_state_lengths = getattr(packed, "batch_state_lengths", None) or [packed.state_length] * batch_size
+        state_len_t = torch.tensor([int(x) for x in batch_state_lengths], device=device).view(-1, 1)
+        rhen_context_mask = torch.arange(seq_len, device=device).view(1, -1) < state_len_t
+        if rhen_context_mask.shape[0] != batch_size:
+            rhen_context_mask = rhen_context_mask[:1].expand(batch_size, -1)
+
+        # The SSM highway pools by the packed mask (not a causal running mean, which would
+        # carry earlier branches into later ones) whenever a full [S, S] mask is present.
+        isolate_active = (
+            attention_mask is not None
+            and attention_mask.dim() >= 2
+            and tuple(attention_mask.shape[-2:]) == (seq_len, seq_len)
+        )
 
         # Reset recurrent special states
         self.recurrent_core.reset_special_parameters()
@@ -3323,6 +3382,7 @@ class EOSModel(PreTrainedModel):
                 use_rhen=True,
                 position_ids=position_ids,
                 isolate_options=isolate_active,
+                rhen_context_mask=rhen_context_mask,
             )
         h_middle = hidden_states
 

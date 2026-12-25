@@ -378,6 +378,9 @@ def collate_packed_sequences(
                 n = min(int(p_t.numel()), seq_lens[b_idx])
                 pos_tensor[b_idx, :n] = p_t[:n]
             extra_kwargs["position_ids"] = pos_tensor
+    if "options_isolated" in getattr(PackedRhenSequence, "__dataclass_fields__", {}):
+        iso_flags = {getattr(seq, "options_isolated", None) for seq in sequences}
+        extra_kwargs["options_isolated"] = iso_flags.pop() if len(iso_flags) == 1 else None
 
     collated = PackedRhenSequence(
         input_ids=input_ids,
