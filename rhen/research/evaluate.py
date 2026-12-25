@@ -12,6 +12,7 @@ same options are presented in another order).
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import time
@@ -27,6 +28,7 @@ from rhen.research import device as devmod
 from rhen.research import distributed as distmod
 from rhen.research.calibration import DecisionCalibration, calibrate_records, fit_decision_calibration
 from rhen.research.data import DecisionExample, DecisionQuestion, TokenWindows, lm_inputs, load_decision_jsonl
+from rhen.research.inference import CALIBRATION_FILE, load_model, load_tokenizer, resolve_device
 from rhen.research.manifest import write_json
 from rhen.research.metrics import ood_detection, summarize
 from rhen_loss import ORDER_FREE_PRIMITIVES, sample_option_permutation
@@ -178,14 +180,18 @@ def decision_report(
     order_check: bool = True,
     seed: int = 0,
 ) -> Tuple[Dict[str, Any], Optional[DecisionCalibration]]:
-    """Raw and calibrated metrics per split; calibration is fitted on ``val`` when present."""
+    """Raw and calibrated metrics per split.
+
+    Calibration is fitted on ``val`` when it has single-label questions (multichoice answers
+    cannot be temperature-scaled).
+    """
     records = {
         name: decision_records(model, exs, tokenizer, num_loops, order_check=order_check and name != "val", seed=seed)
         for name, exs in splits.items()
     }
     report: Dict[str, Any] = {"splits": {}}
     calibration = None
-    if records.get("val"):
+    if any(r.get("label_index") is not None for r in records.get("val", ())):
         calibration = fit_decision_calibration(records["val"], alpha=alpha, fitted_on="val")
         report["calibration"] = {
             "temperature": calibration.temperature,
@@ -201,6 +207,88 @@ def decision_report(
     if records.get("test") and records.get("test_ood"):
         report["ood_detection"] = ood_detection(records["test"], records["test_ood"])
     return report, calibration
+
+
+def load_examples(path: str, limit: Optional[int] = None) -> List[DecisionExample]:
+    """``load_decision_jsonl`` that also names the line holding a non-object record."""
+    try:
+        return load_decision_jsonl(path)[:limit]
+    except AttributeError as exc:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line_no, line in enumerate(fh, start=1):
+                if line.strip() and not isinstance(json.loads(line), dict):
+                    raise ValueError(f"{path}:{line_no}: each line must be a JSON object") from exc
+        raise
+
+
+def load_splits(
+    decision_dir: Optional[str] = None,
+    val: Optional[str] = None,
+    test: Optional[str] = None,
+    test_ood: Optional[str] = None,
+    limit: Optional[int] = None,
+) -> Dict[str, List[DecisionExample]]:
+    """The val/test/test_ood examples from explicit files, else from ``decision_dir``.
+
+    A split that ``decision_dir`` does not have is left out; a file or directory named by
+    the caller must exist.
+    """
+    if limit is not None and limit < 1:
+        raise ValueError(f"the example limit must be at least 1, got {limit}")
+    if decision_dir is not None and not os.path.isdir(decision_dir):
+        raise FileNotFoundError(f"Decision directory not found: {decision_dir}")
+    splits = {}
+    for name, path in (("val", val), ("test", test), ("test_ood", test_ood)):
+        if path is None:
+            if decision_dir is None:
+                continue
+            path = os.path.join(decision_dir, f"{name}.jsonl")
+            if not os.path.exists(path):
+                continue
+        elif not os.path.isfile(path):
+            raise FileNotFoundError(f"{name} split file not found: {path}")
+        splits[name] = load_examples(path, limit)
+    return splits
+
+
+def evaluate_decisions(
+    model,
+    splits: Dict[str, Sequence[DecisionExample]],
+    *,
+    device: torch.device,
+    policy: devmod.PrecisionPolicy,
+    checkpoint: Optional[str] = None,
+    tokenizer=None,
+    num_loops: Optional[int] = None,
+    alpha: float = 0.1,
+    order_check: bool = True,
+    seed: int = 0,
+) -> Tuple[Dict[str, Any], Optional[DecisionCalibration]]:
+    """``decision_report`` in the requested precision; saves the calibration to ``checkpoint``."""
+    with devmod.autocast(device, policy):
+        report, calibration = decision_report(
+            model, splits, tokenizer, num_loops, alpha, order_check=order_check, seed=seed
+        )
+    if calibration is not None and checkpoint:
+        calibration.save(os.path.join(checkpoint, CALIBRATION_FILE))
+    return report, calibration
+
+
+def check_eval_args(alpha: float, num_loops: Optional[int], limit: Optional[int]) -> None:
+    """Reject bad numbers before any model is loaded."""
+    if not 0.0 < alpha < 1.0:
+        raise ValueError(f"--alpha must be between 0 and 1, got {alpha}")
+    if num_loops is not None and num_loops < 1:
+        raise ValueError(f"--num-loops must be at least 1, got {num_loops}")
+    if limit is not None and limit < 1:
+        raise ValueError(f"the example limit must be at least 1, got {limit}")
+
+
+def resolve_precision(precision: str, device: torch.device) -> devmod.PrecisionPolicy:
+    try:
+        return devmod.resolve_precision(precision, device)
+    except RuntimeError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _selective_summary(records: Sequence[Tuple[str, Optional[bool]]]) -> Dict[str, Any]:
@@ -367,33 +455,34 @@ def main(argv=None) -> None:
     parser.add_argument("--out", default=None, help="report path (default: <checkpoint>/eval_report.json)")
     args = parser.parse_args(argv)
 
-    from rhen.research.checkpointing import load_model_from_checkpoint
+    try:
+        _run(args)
+    except (ValueError, OSError) as exc:
+        raise SystemExit(f"Error: {exc}") from exc
 
-    device = devmod.resolve_device(args.device)
-    policy = devmod.resolve_precision(args.precision, device)
-    model = load_model_from_checkpoint(args.checkpoint, device)
-    report: Dict[str, Any] = {"checkpoint": os.path.abspath(args.checkpoint), "device": str(device)}
+
+def _run(args: argparse.Namespace) -> None:
+    check_eval_args(args.alpha, args.num_loops, args.decision_limit)
+    device = resolve_device(args.device)
+    policy = resolve_precision(args.precision, device)
+    splits = load_splits(args.decision_dir, limit=args.decision_limit) if args.decision_dir else {}
+    if args.decision_dir and not splits:
+        raise ValueError(f"No decision splits found in {args.decision_dir}")
+    model = load_model(args.checkpoint, device)
+    report: Dict[str, Any] = {
+        "checkpoint": os.path.abspath(args.checkpoint), "device": str(device), "precision": policy.name,
+    }
 
     if args.lm_data:
         windows = TokenWindows(args.lm_data, "val", args.seq_len)
         report["lm"] = evaluate_lm(model, windows, args.batch_size, args.lm_batches, device, policy, num_loops=args.num_loops)
 
-    if args.decision_dir:
-        tokenizer = None
-        if args.tokenizer:
-            from tokenizer import get_tokenizer
-
-            tokenizer = get_tokenizer(args.tokenizer)
-        splits = {}
-        for name in ("val", "test", "test_ood"):
-            path = os.path.join(args.decision_dir, f"{name}.jsonl")
-            if os.path.exists(path):
-                splits[name] = load_decision_jsonl(path)[: args.decision_limit]
-        report["decisions"], calibration = decision_report(
-            model, splits, tokenizer, args.num_loops, args.alpha, order_check=not args.no_order_check
+    if splits:
+        report["decisions"], _ = evaluate_decisions(
+            model, splits, device=device, policy=policy, checkpoint=args.checkpoint,
+            tokenizer=load_tokenizer(args.checkpoint, args.tokenizer), num_loops=args.num_loops,
+            alpha=args.alpha, order_check=not args.no_order_check,
         )
-        if calibration is not None:
-            calibration.save(os.path.join(args.checkpoint, "decision_calibration.json"))
 
     out = args.out or os.path.join(args.checkpoint, "eval_report.json")
     write_json(out, report)

@@ -17,10 +17,17 @@ import sys
 from typing import Any, Dict, Optional, Sequence
 
 from rhen import RhenEngine
+from cli._errors import report_user_errors
 from rhen.research import device as devmod
-from rhen.research.checkpointing import load_model_from_checkpoint
-from rhen.research.data import DecisionExample, load_decision_jsonl
-from rhen.research.evaluate import decision_report, joint_choice_report
+from rhen.research.evaluate import (
+    check_eval_args,
+    evaluate_decisions,
+    joint_choice_report,
+    load_examples,
+    load_splits,
+    resolve_precision,
+)
+from rhen.research.inference import apply_calibration, load_calibration, load_model, load_tokenizer, resolve_device
 from rhen.research.manifest import write_json
 from rhen.research.presets import preset_config
 try:
@@ -247,61 +254,54 @@ def format_summary_card(report: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+@report_user_errors
 def run(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    device = devmod.resolve_device(args.device)
-
-    # Load or initialize model
-    if args.checkpoint:
-        if not os.path.isdir(args.checkpoint):
-            sys.stderr.write(f"Error: Checkpoint directory not found: {args.checkpoint}\n")
-            return 1
-        model = load_model_from_checkpoint(args.checkpoint, device=device)
-    else:
-        cfg = EOSConfig(**preset_config(args.preset))
-        model = EOSModel(cfg).to(device)
-        model.eval()
-
-    tokenizer = None
-    if args.tokenizer:
-        from tokenizer import get_tokenizer
-
-        tokenizer = get_tokenizer(args.tokenizer)
-
-    # Locate split datasets
-    splits: Dict[str, Sequence[DecisionExample]] = {}
-    split_paths = {
-        "val": args.val or (os.path.join(args.decision_dir, "val.jsonl") if args.decision_dir else None),
-        "test": args.test or (os.path.join(args.decision_dir, "test.jsonl") if args.decision_dir else None),
-        "test_ood": args.test_ood or (os.path.join(args.decision_dir, "test_ood.jsonl") if args.decision_dir else None),
-    }
-
-    for name, path in split_paths.items():
-        if path and os.path.exists(path):
-            splits[name] = load_decision_jsonl(path)[: args.limit]
-
+    check_eval_args(args.alpha, args.num_loops, args.limit)
+    for flag, value in (
+        ("--joint-min-panel-margin", args.joint_min_panel_margin),
+        ("--joint-min-panel-probability", args.joint_min_panel_probability),
+    ):
+        if not 0.0 <= value <= 1.0:
+            raise ValueError(f"{flag} must be in [0, 1], got {value}")
     if args.challenge and not os.path.isfile(args.challenge):
         parser.error(f"Challenge file not found: {args.challenge}")
-    challenge = load_decision_jsonl(args.challenge)[: args.limit] if args.challenge else []
+    device = resolve_device(args.device)
+    policy = resolve_precision(args.precision, device)
 
+    splits = load_splits(args.decision_dir, args.val, args.test, args.test_ood, args.limit)
+    challenge = load_examples(args.challenge, args.limit) if args.challenge else []
     if not splits and not challenge:
         sys.stderr.write(
             "Error: No decision splits found. Specify --decision-dir, --challenge, --val, --test, or --test-ood.\n"
         )
         return 1
 
+    # Load or initialize model
+    if args.checkpoint:
+        model = load_model(args.checkpoint, device)
+    else:
+        cfg = EOSConfig(**preset_config(args.preset))
+        model = EOSModel(cfg).to(device)
+        model.eval()
+    tokenizer = load_tokenizer(args.checkpoint, args.tokenizer)
+
     report: Dict[str, Any] = {
         "checkpoint": os.path.abspath(args.checkpoint) if args.checkpoint else f"preset:{args.preset}",
         "device": str(device),
+        "precision": policy.name,
     }
 
     calibration = None
     if splits:
-        report["decisions"], calibration = decision_report(
-            model=model,
-            splits=splits,
+        report["decisions"], calibration = evaluate_decisions(
+            model,
+            splits,
+            device=device,
+            policy=policy,
+            checkpoint=args.checkpoint,
             tokenizer=tokenizer,
             num_loops=args.num_loops,
             alpha=args.alpha,
@@ -314,16 +314,18 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
         if challenge:
             comparison_splits["challenge"] = challenge
         engine = RhenEngine(model=model, tokenizer=tokenizer, device=device)
-        report["joint_choice"] = joint_choice_report(
-            engine, comparison_splits, order_strategy=args.joint_choice or "balanced",
-            min_panel_margin=args.joint_min_panel_margin,
-            min_panel_probability=args.joint_min_panel_probability,
-            num_loops=args.num_loops,
-        )
-
-    if calibration is not None and args.checkpoint:
-        cal_path = os.path.join(args.checkpoint, "decision_calibration.json")
-        calibration.save(cal_path)
+        # Compare what rhen-decide would deploy: calibrated, when a calibration exists.
+        if calibration is None and args.checkpoint:
+            calibration = load_calibration(args.checkpoint)
+        if calibration is not None:
+            apply_calibration(engine, calibration)
+        with devmod.autocast(device, policy):
+            report["joint_choice"] = joint_choice_report(
+                engine, comparison_splits, order_strategy=args.joint_choice or "balanced",
+                min_panel_margin=args.joint_min_panel_margin,
+                min_panel_probability=args.joint_min_panel_probability,
+                num_loops=args.num_loops,
+            )
 
     # Determine report output path
     out_path = args.out

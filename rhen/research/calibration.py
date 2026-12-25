@@ -105,8 +105,25 @@ class DecisionCalibration:
 
     @classmethod
     def load(cls, path: str) -> "DecisionCalibration":
+        """Read a saved calibration; raise ``ValueError`` if it is malformed."""
         with open(path, "r", encoding="utf-8") as fh:
-            return cls(**json.load(fh))
+            try:
+                calibration = cls(**json.load(fh))
+                calibration._validate()
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{path}: invalid calibration file: {exc}") from exc
+        return calibration
+
+    def _validate(self) -> None:
+        if not (math.isfinite(self.temperature) and self.temperature > 0):
+            raise ValueError(f"temperature must be a positive number, got {self.temperature!r}")
+        if self.conformal_alpha is not None and not 0.0 < self.conformal_alpha < 1.0:
+            raise ValueError(f"conformal_alpha must be in (0, 1), got {self.conformal_alpha!r}")
+        if self.conformal_qhat is not None:
+            if not 0.0 <= self.conformal_qhat <= 1.0:
+                raise ValueError(f"conformal_qhat must be in [0, 1], got {self.conformal_qhat!r}")
+            if self.conformal_alpha is None:
+                raise ValueError("conformal_qhat needs the conformal_alpha it was fitted for")
 
 
 def fit_decision_calibration(
