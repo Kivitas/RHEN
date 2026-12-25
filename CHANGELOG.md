@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Legacy config keys emit a `FutureWarning`**. Python shows it under its default filters, whereas a `DeprecationWarning` is hidden from library callers. The warning names every removed key passed to `EOSConfig`, its group classes, `from_dict` or `from_pretrained`. Those keys are still accepted and dropped, so older configs and checkpoints load.
 
+- **Action cards are signed as `eos-action-v3`** (ENG-08). New cards carry a signed `decision_certificate` (abstention verdict, conformal set, free energy). Legacy `eos-action-v2` cards still verify for the low, medium and high tiers; the critical tier now needs a v3 certificate whose conformal set is a calibrated singleton. `metadata["conformal_set"]` is read only at staging. Cards older than `max_card_age_s` (default 86400 s) or more than 300 s in the future fail preflight ("Card Freshness"). An executor that raises now also consumes the card id.
+
 ### Removed
 - **BREAKING for code that reads these attributes directly.** The 21 deprecated no-op config fields below were removed in the release after 1.0.0. No code read them. Passing them as keywords or in a config dict still works, with the `FutureWarning` above. Reading them as attributes (for example `cfg.use_triton`) now raises `AttributeError`.
   - `RecurrentLoopConfig`: `enable_symplectic_loop`
@@ -42,6 +44,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `OrchestratorConfig`: `use_fused_recurrent_kernels`, `checkpoint_policy`, `use_triton`
 
 ### Fixed
+- **Action cards execute at most once under concurrency** (ENG-01). `ActionStagingEngine` holds one re-entrant lock for every state transition and claims a card atomically before its executor runs outside the lock.
+- **Abstained decisions cannot execute** (ENG-04, engine part). They are still staged, but carry a signed abstention marker and fail the new "Decision Abstention Gate" preflight check (`escalate` cards are exempt).
+- **Replay and unsigned critical evidence** (ENG-08). Executed ids go to a pluggable `executed_id_store` (`seen`/`add`, optional atomic `claim`; default `InMemoryExecutedIdStore`); a shared store refuses replays across engines. Editing `metadata["conformal_set"]` no longer affects the critical gate.
+- **A narrowed grant binds execution** (ENG-14). `preflight_verification(granted_permissions=...)` is remembered per card and can only shrink; `execute_action` accepts `granted_permissions` and opt-in `require_approval`.
+- **Low-confidence escalations are accepted** (ENG-43). `escalate` cards below the critical tier are not confidence-gated.
 - **Adapter mask order.** `HuggingFaceEncoderAdapter` again tries the packed 4D branch-isolation mask first. Any exception from that attempt is retried once with the 2D padding mask, as in 1.0.0. If the 2D attempt also fails, the original 4D error is raised, chained to the second. An encoder without an `attention_mask` keyword is still called without one (DEBUG log).
 - **Mask downgrade logging.** The 4D-to-2D downgrade logs one WARNING per encoder instance, because branch isolation may not hold for that encoder.
 - **Tokenizer fallback.** `SemanticBoundaryChunker.count_tokens` catches `Exception` again, so tokenizers that raise plain `Exception` subclasses fall back to the character estimate. The fallback logs one WARNING.
