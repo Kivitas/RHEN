@@ -220,7 +220,7 @@ def build_config(args: argparse.Namespace) -> TrainConfig:
         data = apply_overrides(data, args.set)
 
     cfg = TrainConfig.from_dict(data)
-    cfg.validate()
+    cfg.validate(check_paths=True)
     return cfg
 
 
@@ -248,6 +248,7 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
     if cfg.order_consistency_coef > 0.0:
         print(f"  Order Invariance Coef: {cfg.order_consistency_coef}")
 
+    trainer = None
     try:
         trainer = Trainer(cfg)
         metrics = trainer.fit()
@@ -258,7 +259,12 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
                 if isinstance(v, (int, float)):
                     print(f"  {k:<24}: {v:.4f}" if isinstance(v, float) else f"  {k:<24}: {v}")
     except KeyboardInterrupt:
-        print("\nTraining interrupted by user. Saved checkpoint safely.")
+        saved = getattr(trainer, "interrupted_checkpoint", None)
+        if saved:
+            print(f"\nTraining interrupted by user. Saved checkpoint to {saved}")
+        else:
+            print("\nTraining interrupted by user. No checkpoint was saved for this interrupt; "
+                  f"earlier checkpoints, if any, are in {os.path.join(cfg.run_dir, 'checkpoints')}")
         return 130
     finally:
         distmod.cleanup()

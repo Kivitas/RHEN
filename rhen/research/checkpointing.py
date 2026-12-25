@@ -9,7 +9,8 @@ A checkpoint directory ``<run_dir>/checkpoints/step_00001000/`` holds:
 - ``trainer_state.json``: the step and the training configuration.
 
 ``<run_dir>/checkpoints/latest`` names the newest complete checkpoint. It is written last,
-so an interrupted save never becomes the resume point.
+so an interrupted save never becomes the resume point. A ``latest`` that names a missing
+directory is an error, not a reason to start again from step 0.
 """
 
 from __future__ import annotations
@@ -210,18 +211,29 @@ def save_checkpoint(
         with open(os.path.join(run_dir, "checkpoints", LATEST + ".tmp"), "w", encoding="utf-8") as fh:
             fh.write(os.path.basename(path))
         os.replace(os.path.join(run_dir, "checkpoints", LATEST + ".tmp"), os.path.join(run_dir, "checkpoints", LATEST))
-        _prune(run_dir, keep_last)
+        _prune(run_dir, keep_last, step)
     distmod.barrier(ctx)
     return path
 
 
-def _prune(run_dir: str, keep_last: int) -> None:
+def _prune(run_dir: str, keep_last: int, step: int) -> None:
+    """Keep the ``keep_last`` newest checkpoints up to ``step``, the one just written.
+
+    Later steps (left by a branch that was resumed from an earlier checkpoint) are not
+    touched, so they can never push the current checkpoints out.
+    """
     if keep_last <= 0:
         return
     root = os.path.join(run_dir, "checkpoints")
-    steps = sorted(d for d in os.listdir(root) if d.startswith("step_"))
+    current = os.path.basename(checkpoint_dir(run_dir, step))
+    steps = sorted(d for d in os.listdir(root) if d.startswith("step_") and d <= current)
     for old in steps[:-keep_last]:
         shutil.rmtree(os.path.join(root, old), ignore_errors=True)
+
+
+def has_checkpoints(run_dir: str) -> bool:
+    root = os.path.join(run_dir, "checkpoints")
+    return os.path.isdir(root) and any(d.startswith("step_") for d in os.listdir(root))
 
 
 def latest_checkpoint(run_dir: str) -> Optional[str]:
@@ -231,7 +243,12 @@ def latest_checkpoint(run_dir: str) -> Optional[str]:
     with open(pointer, "r", encoding="utf-8") as fh:
         name = fh.read().strip()
     path = os.path.join(run_dir, "checkpoints", name)
-    return path if os.path.isdir(path) else None
+    if not name or not os.path.isdir(path):
+        raise FileNotFoundError(
+            f"{pointer} names {name!r}, which is not a checkpoint directory; fix or delete the "
+            "latest file, or resume from an explicit checkpoint"
+        )
+    return path
 
 
 def load_model_weights(model: torch.nn.Module, path: str, strict: bool = True) -> None:

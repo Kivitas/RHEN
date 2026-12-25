@@ -50,6 +50,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `OrchestratorConfig`: `use_fused_recurrent_kernels`, `checkpoint_policy`, `use_triton`
 
 ### Fixed
+- **Trainer input checks** (P2, P3, P14). Empty decision files, unknown `model_overrides` keys, out-of-range or wrong-typed settings and (in the trainer and `rhen-train`, including `--dry-run`) missing input paths raise `ValueError`.
+- **Checkpoints and resume** (P4, P11, P15). `resume="never"` refuses a run directory that already holds checkpoints, pruning never removes the checkpoint just written, and a `latest` naming a missing directory is an error. Resume applies the current lr, betas and weight decay and records changed settings in `manifest.json`; changing the optimizer is refused. The final step is saved even with `save_every=0`.
+- **Finished and interrupted runs** (P12, P13). Re-running a finished run keeps `final_metrics.json`. Ctrl-C finishes the step and saves a checkpoint; a second Ctrl-C aborts without saving.
+- **Sweeps** (P19). Results from a different configuration are not reused, and the sweep exits 1 when any run fails.
 - **Engine thread safety** (ENG-05, ENG-28). Model calls in `RhenEngine` hold a re-entrant lock keyed to the model, shared by every engine on that model, so concurrent calls on one engine match sequential results. `get_default_engine` builds a single engine under concurrency.
 - **Abstention gate fails closed** (ENG-07, ENG-18). Non-finite probabilities, a non-finite hull distance and a failing hull solver abstain; mismatched latent shapes raise `ValueError`. An empty extract abstains, and an extract needs confidence of at least `(1 + min_margin) / 2`. MultiChoice labels are tested by their distance to the threshold instead of a top-2 margin. Inside an engine the gate uses `ood_detector.ood_threshold` unless it has an explicit `free_energy_threshold`.
 - **Packed-state and result-count checks** (ENG-16). A packed state must hold exactly the requested questions in order, and the model must return one result per question; otherwise `ValueError`.

@@ -6,7 +6,8 @@
 
 Every combination runs ``rhen.research.train`` in its own process (so one failure does not stop
 the sweep) under ``<out>/<name>/seed<k>``. Finished runs are skipped when the sweep is
-restarted. ``summary.json`` and ``summary.csv`` report, per combination, the mean and standard
+restarted with the same configuration; a run directory holding results of a different
+configuration counts as failed. The exit status is 1 when any run failed. ``summary.json`` and ``summary.csv`` report, per combination, the mean and standard
 deviation over seeds of every final evaluation metric.
 """
 
@@ -21,9 +22,13 @@ import os
 import re
 import subprocess
 import sys
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from rhen.research.train import _flatten, _parse_value
+from rhen.research.checkpointing import has_checkpoints
+from rhen.research.manifest import canonical_hash, write_json
+from rhen.research.train import _flatten, _parse_value, apply_overrides
+
+CONFIG_FILE = "sweep_config.json"
 
 
 def parse_grid(items: Sequence[str]) -> List[Tuple[str, List[Any]]]:
@@ -50,6 +55,23 @@ def _stats(values: List[float]) -> Dict[str, float]:
     return {"mean": mean, "std": std, "n": n}
 
 
+def _config_hash(config: str, overrides: Sequence[str]) -> Optional[str]:
+    """Hash of the effective run configuration, or None when the base config cannot be read."""
+    try:
+        with open(config, "r", encoding="utf-8") as fh:
+            return canonical_hash(apply_overrides(json.load(fh), overrides))
+    except (OSError, ValueError):
+        return None
+
+
+def _stored_hash(run_dir: str) -> Optional[str]:
+    try:
+        with open(os.path.join(run_dir, CONFIG_FILE), "r", encoding="utf-8") as fh:
+            return json.load(fh)["config_sha256"]
+    except FileNotFoundError:
+        return None
+
+
 def run_sweep(config: str, out: str, grid: List[Tuple[str, List[Any]]], seeds: List[int], extra: Sequence[str]) -> Dict[str, Any]:
     keys = [k for k, _ in grid]
     combos = [list(zip(keys, values)) for values in itertools.product(*[v for _, v in grid])] or [[]]
@@ -57,21 +79,34 @@ def run_sweep(config: str, out: str, grid: List[Tuple[str, List[Any]]], seeds: L
     for combo in combos:
         name = combo_name(combo)
         per_seed: List[Dict[str, float]] = []
+        failed = 0
         for seed in seeds:
             run_dir = os.path.join(out, name, f"seed{seed}")
             final_path = os.path.join(run_dir, "final_metrics.json")
+            overrides = [f"seed={seed}"] + [f"{key}={json.dumps(value)}" for key, value in combo] + list(extra)
+            digest = _config_hash(config, overrides)
+            stored = _stored_hash(run_dir)
+            has_results = os.path.exists(final_path) or has_checkpoints(run_dir)
+            if has_results and stored is not None and stored != digest:
+                print(f"[sweep] {name} seed={seed} failed: {run_dir} holds results of a different "
+                      "configuration; use a new --out or delete that directory", flush=True)
+                failed += 1
+                continue
             if not os.path.exists(final_path):
+                if digest is not None:
+                    write_json(os.path.join(run_dir, CONFIG_FILE), {"config_sha256": digest})
                 cmd = [sys.executable, "-m", "rhen.research.train", "--config", config,
-                       "--set", f"run_dir={json.dumps(run_dir)}", "--set", f"seed={seed}"]
-                for key, value in combo:
-                    cmd += ["--set", f"{key}={json.dumps(value)}"]
-                for item in extra:
+                       "--set", f"run_dir={json.dumps(run_dir)}"]
+                for item in overrides:
                     cmd += ["--set", item]
                 print(f"[sweep] {name} seed={seed}", flush=True)
                 result = subprocess.run(cmd)
                 if result.returncode != 0 or not os.path.exists(final_path):
                     print(f"[sweep] {name} seed={seed} failed (exit {result.returncode})", flush=True)
+                    failed += 1
                     continue
+            elif stored is None:
+                print(f"[sweep] {name} seed={seed}: reusing results with no recorded config", flush=True)
             with open(final_path, "r", encoding="utf-8") as fh:
                 flat: Dict[str, float] = {}
                 _flatten("", json.load(fh).get("eval", {}), flat)
@@ -80,6 +115,7 @@ def run_sweep(config: str, out: str, grid: List[Tuple[str, List[Any]]], seeds: L
         summary[name] = {
             "overrides": dict(combo),
             "seeds_completed": len(per_seed),
+            "seeds_failed": failed,
             "metrics": {m: _stats([r[m] for r in per_seed if m in r]) for m in metrics},
         }
     os.makedirs(out, exist_ok=True)
@@ -107,8 +143,12 @@ def main(argv=None) -> None:
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="fixed override for every run")
     args = parser.parse_args(argv)
     seeds = [int(s) for s in args.seeds.split(",")]
-    run_sweep(args.config, args.out, parse_grid(args.grid), seeds, args.set)
+    summary = run_sweep(args.config, args.out, parse_grid(args.grid), seeds, args.set)
     print(f"wrote {os.path.join(args.out, 'summary.json')}")
+    failed = sum(entry["seeds_failed"] for entry in summary.values())
+    if failed:
+        sys.stderr.write(f"[sweep] {failed} run(s) failed\n")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
