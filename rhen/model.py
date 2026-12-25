@@ -1,4 +1,6 @@
+import logging
 import math
+import numbers
 import warnings
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -24,6 +26,8 @@ from rhen.optim.advanced_loops import (
 )
 from rhen.optim.ring_mla import RingMLAAttention
 
+
+logger = logging.getLogger(__name__)
 
 class RMSNorm(nn.Module):
     """Root Mean Square Layer Normalization."""
@@ -2451,8 +2455,24 @@ def _branch_layout(branch: Any) -> Tuple[Any, ...]:
         tuple(int(x) for x in (getattr(branch, "option_start_indices", None) or ())),
         tuple(int(x) for x in branch.option_end_indices),
         str(getattr(branch, "primitive_type", "choice")),
-        getattr(branch, "metadata", None) or {},
+        _metadata_key(getattr(branch, "metadata", None) or {}),
     )
+
+
+def _metadata_key(value: Any) -> Any:
+    """A comparable stand-in for branch metadata (tensors compare by dtype, shape and values)."""
+    if isinstance(value, torch.Tensor):
+        t = value.detach().cpu()
+        return ("tensor", str(t.dtype), tuple(t.shape), tuple(t.reshape(-1).tolist()))
+    if isinstance(value, dict):
+        return ("dict", tuple(sorted((str(k), _metadata_key(v)) for k, v in value.items())))
+    if isinstance(value, (list, tuple)):
+        return (type(value).__name__, tuple(_metadata_key(v) for v in value))
+    try:
+        hash(value)
+        return value
+    except TypeError:
+        return ("repr", repr(value))
 
 
 def _collated_layouts_differ(packed: Any, state_lengths: List[int], branch_lengths: List[List[int]]) -> bool:
@@ -2644,6 +2664,7 @@ class EOSModel(PreTrainedModel):
         # checkpointing loads into one without it and vice versa.
         self._register_state_dict_hook(_canonical_core_state_dict_hook)
         self._register_load_state_dict_pre_hook(self._core_layout_load_pre_hook)
+        self._register_load_state_dict_pre_hook(self._fallback_head_load_pre_hook)
         # The per-call ("forward") congestion-bias update moves the bias between a forward and
         # its checkpoint recomputation, which then routes differently and fails. Checkpointed
         # models therefore record loads and update once per step (applied at the next training
@@ -2787,11 +2808,13 @@ class EOSModel(PreTrainedModel):
     def _validate_num_loops(self, num_loops: Any) -> int:
         """Return ``num_loops`` as an int, or raise unless ``1 <= num_loops <= max_recurrent_loops``."""
         max_allowed = int(self.config.max_recurrent_loops)
-        if isinstance(num_loops, bool) or not isinstance(num_loops, int):
-            if isinstance(num_loops, torch.Tensor) and num_loops.numel() == 1 and not num_loops.is_floating_point():
-                num_loops = int(num_loops.item())
-            else:
-                raise TypeError(f"num_loops must be an int, got {type(num_loops).__name__}")
+        if isinstance(num_loops, torch.Tensor) and num_loops.numel() == 1 and not num_loops.is_floating_point() \
+                and num_loops.dtype != torch.bool:
+            num_loops = int(num_loops.item())
+        # numbers.Integral covers numpy integers; numpy.bool_ is not Integral.
+        if isinstance(num_loops, bool) or not isinstance(num_loops, numbers.Integral):
+            raise TypeError(f"num_loops must be an int, got {type(num_loops).__name__}")
+        num_loops = int(num_loops)
         if not 1 <= num_loops <= max_allowed:
             raise ValueError(
                 f"num_loops must be between 1 and max_recurrent_loops={max_allowed}, got {num_loops}"
@@ -2868,6 +2891,26 @@ class EOSModel(PreTrainedModel):
             "layer_core_parameters": layer_core,
             "total_effective_depth": effective_depth,
         }
+
+    def _fallback_head_load_pre_hook(self, state_dict, prefix, *args, **kwargs):
+        """Load ``enable_rhen=False`` checkpoints saved before the fallback pointer head existed.
+
+        If the state dict has none of the head's keys, they are filled from this model's
+        freshly initialised head (with a WARNING), so strict loading still works. A partial
+        set of head keys is left alone and fails strict loading as usual.
+        """
+        head = getattr(self, "fallback_pointer_head", None)
+        if head is None:
+            return
+        head_prefix = prefix + "fallback_pointer_head."
+        if any(key.startswith(head_prefix) for key in state_dict):
+            return
+        for name, value in head.state_dict().items():
+            state_dict[head_prefix + name] = value.detach().clone()
+        logger.warning(
+            "checkpoint has no fallback_pointer_head weights (saved before enable_rhen=False "
+            "models had one); using a freshly initialised decision pointer head"
+        )
 
     def _core_layout_load_pre_hook(self, state_dict, prefix, *args, **kwargs):
         """Map core keys to this model's layout (wrapped or not) before loading."""

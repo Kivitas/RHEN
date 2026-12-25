@@ -256,6 +256,33 @@ def load_model_weights(model: torch.nn.Module, path: str, strict: bool = True) -
     model.load_state_dict(state, strict=strict)
 
 
+def _check_optimizer_layout(path: str, optimizers: List[torch.optim.Optimizer], saved: List[Any]) -> None:
+    """Refuse to resume when the saved optimizer state no longer fits this model's parameters.
+
+    This happens when the model gained or lost parameters since the checkpoint was written
+    (for example an ``enable_rhen=False`` model that now has a fallback pointer head).
+    Optimizer state is never dropped silently.
+    """
+    from rhen.research.errors import UserInputError
+
+    advice = "use init_from to start a new run from these weights instead of resuming"
+    if len(saved) != len(optimizers):
+        raise UserInputError(
+            f"cannot resume from {path}: it has {len(saved)} optimizer state(s), this run builds "
+            f"{len(optimizers)}; {advice}"
+        )
+    for idx, (opt, state) in enumerate(zip(optimizers, saved)):
+        groups = state.get("param_groups", []) if isinstance(state, dict) else []
+        saved_sizes = [len(g.get("params", [])) for g in groups]
+        current_sizes = [len(g["params"]) for g in opt.param_groups]
+        if saved_sizes != current_sizes:
+            raise UserInputError(
+                f"cannot resume from {path}: optimizer {idx} was saved for parameter groups of sizes "
+                f"{saved_sizes}, but the model now has {current_sizes} (its parameters changed since "
+                f"the checkpoint was written); {advice}"
+            )
+
+
 def load_checkpoint(
     path: str,
     wrapped: torch.nn.Module,
@@ -286,6 +313,8 @@ def load_checkpoint(
         load_model_weights(model, path)
 
     extra = torch.load(os.path.join(path, "optimizers.pt"), map_location="cpu", weights_only=True)
+    if not distmod.is_fsdp(wrapped):  # FSDP optimizer state is keyed by name, not group sizes
+        _check_optimizer_layout(path, optimizers, extra["optimizers"])
     for opt, opt_state in zip(optimizers, extra["optimizers"]):
         if distmod.is_fsdp(wrapped):
             from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
