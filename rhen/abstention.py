@@ -7,11 +7,11 @@ module is the lowest layer of the engine (it imports nothing else from ``rhen``)
 
 import json
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field, fields
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Optional
 
 import torch
-
 
 # --------------------------------------------------------------------------------------
 # Strict JSON helpers (shared with rhen.primitives)
@@ -37,14 +37,14 @@ def _strict_json_dumps(data: Any, indent: Optional[int] = None) -> str:
     return json.dumps(_json_safe(data), indent=indent, allow_nan=False)
 
 
-def _leaf_value_types(tp: Any) -> List[Any]:
+def _leaf_value_types(tp: Any) -> list[Any]:
     """Leaf types a value of annotation ``tp`` can hold (dict keys excluded)."""
     origin = getattr(tp, "__origin__", None)
     args = getattr(tp, "__args__", None) or ()
-    if origin in (dict, Dict) and len(args) == 2:
+    if origin in (dict, dict) and len(args) == 2:
         return _leaf_value_types(args[1])
     if origin is not None and args:
-        out: List[Any] = []
+        out: list[Any] = []
         for a in args:
             out.extend(_leaf_value_types(a))
         return out
@@ -67,7 +67,7 @@ def _restore_nonfinite(val: Any) -> Any:
     return val
 
 
-def _restore_nonfinite_fields(cls: Any, data: Dict[str, Any]) -> Dict[str, Any]:
+def _restore_nonfinite_fields(cls: Any, data: dict[str, Any]) -> dict[str, Any]:
     """Undo :func:`_json_safe` for the numeric fields of dataclass ``cls``.
 
     Only fields annotated as numbers are restored, so text such as an extracted
@@ -104,7 +104,7 @@ class AbstentionVerdict:
     """
 
     decision: str
-    reasons: List[str] = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)
     free_energy: Optional[float] = None
     conformal_size: Optional[int] = None
     hull_distance: Optional[float] = None
@@ -120,7 +120,7 @@ class AbstentionVerdict:
         """Whether the engine must refuse rather than guess."""
         return self.decision in (ABSTAIN, NEED_CLARIFICATION)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "decision": self.decision,
             "reasons": list(self.reasons),
@@ -134,7 +134,7 @@ class AbstentionVerdict:
         return _strict_json_dumps(self.to_dict(), indent=indent)
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "AbstentionVerdict":
+    def from_dict(cls, data: dict[str, Any]) -> "AbstentionVerdict":
         valid_fields = {f.name for f in fields(cls)}
         data = _restore_nonfinite_fields(cls, data)
         return cls(**{k: v for k, v in data.items() if k in valid_fields})
@@ -348,9 +348,9 @@ class GeometricAbstentionGate:
 
     def evaluate(
         self,
-        probabilities: Union[Dict[str, float], List[float], None] = None,
+        probabilities: dict[str, float] | list[float] | None = None,
         free_energy: Optional[float] = None,
-        conformal_set: Optional[Dict[str, Any]] = None,
+        conformal_set: Optional[dict[str, Any]] = None,
         option_latents: Optional[Sequence[Sequence[float]]] = None,
         query_latent: Optional[Sequence[float]] = None,
         *,
@@ -382,11 +382,11 @@ class GeometricAbstentionGate:
         """
         if margin_mode not in self._MARGIN_MODES:
             raise ValueError(f"margin_mode must be one of {self._MARGIN_MODES}, got {margin_mode!r}")
-        reasons: List[str] = []
+        reasons: list[str] = []
 
         # Normalize probabilities to a list.
         if probabilities is None:
-            probs: List[float] = []
+            probs: list[float] = []
         elif isinstance(probabilities, dict):
             probs = [float(p) for p in probabilities.values()]
         else:

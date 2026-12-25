@@ -2,8 +2,8 @@
 
 run_tests.py must discover every test_*.py in tests/ as a suite, and its
 --list and banner output must stay pure ASCII (Windows consoles garble
-non-ASCII). ci.yml must keep the Windows and Python 3.10 legs and an all-files
-pyflakes lint. CONTRIBUTING.md must keep a sequential numbered list and no
+non-ASCII). ci.yml must keep the Windows and Python 3.10 legs and a repository-wide
+`ruff check .` lint. CONTRIBUTING.md must keep a sequential numbered list and no
 hard-coded suite counts.
 """
 
@@ -103,9 +103,8 @@ class DiscoveryTests(unittest.TestCase):
             )
 
     def test_missing_registered_suite_is_an_error(self):
-        with fake_repo({"test_real.py": "pass\n"}, {"test_gone.py": 1.0}):
-            with self.assertRaises(SystemExit):
-                run_tests.discover_suites()
+        with fake_repo({"test_real.py": "pass\n"}, {"test_gone.py": 1.0}), self.assertRaises(SystemExit):
+            run_tests.discover_suites()
 
     def test_unregistered_suites_default_to_fast(self):
         with fake_repo(DISCOVERY_FILES, DISCOVERY_HINTS):
@@ -125,9 +124,8 @@ class DiscoveryTests(unittest.TestCase):
         with fake_repo(DISCOVERY_FILES, DISCOVERY_HINTS):
             for bad in ("helper.py", "notes_test.py", "sub/test_nested.py",
                         "run_tests.py", "test_gone"):
-                with self.subTest(bad=bad):
-                    with self.assertRaises(SystemExit):
-                        run_tests.select_suites(_args(suite=bad))
+                with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                    run_tests.select_suites(_args(suite=bad))
 
 
 class RunnerExitCodeAndOutputTests(unittest.TestCase):
@@ -187,8 +185,9 @@ class CiWorkflowTests(unittest.TestCase):
         # Unquoted 3.10 is parsed by YAML as the float 3.1.
         self.assertRegex(self.text, r"""python-version:\s*\[\s*["']3\.10["']""")
 
-    def test_lint_covers_all_tracked_python_files(self):
-        self.assertIn("python -m pyflakes $(git ls-files '*.py')", self.text)
+    def test_lint_runs_ruff_over_the_repository(self):
+        self.assertIn("ruff check .", self.text)
+        self.assertNotIn("pyflakes", self.text)
 
     def test_results_artifact_name_is_unique_per_leg(self):
         line = next((ln for ln in self.text.splitlines()
@@ -215,7 +214,7 @@ class ContributingDocTests(unittest.TestCase):
         self.assertNotRegex(self.text, SUITE_COUNT_RE)
 
     def test_lint_command_matches_ci(self):
-        self.assertIn("python -m pyflakes $(git ls-files '*.py')", self.text)
+        self.assertIn("ruff check .", self.text)
 
 
 if __name__ == "__main__":

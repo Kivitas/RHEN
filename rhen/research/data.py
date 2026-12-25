@@ -24,8 +24,9 @@ import hashlib
 import json
 import numbers
 import os
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Optional
 
 import numpy as np
 import torch
@@ -49,7 +50,7 @@ def prepare_token_corpus(
     eos_token_id: Optional[int] = None,
     val_fraction: float = 0.01,
     source_note: str = "",
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Tokenize documents and write ``train.bin``, ``val.bin`` and ``meta.json``.
 
     ``encode`` maps text to token ids. Each document ends with ``eos_token_id`` when given.
@@ -102,8 +103,8 @@ def prepare_token_corpus(
     return meta
 
 
-def read_meta(data_dir: str) -> Dict[str, Any]:
-    with open(os.path.join(data_dir, META_FILE), "r", encoding="utf-8") as fh:
+def read_meta(data_dir: str) -> dict[str, Any]:
+    with open(os.path.join(data_dir, META_FILE), encoding="utf-8") as fh:
         return json.load(fh)
 
 
@@ -140,7 +141,7 @@ class TokenWindows:
     def sequential(self, batch_size: int, max_batches: Optional[int] = None) -> Iterator[torch.Tensor]:
         """Non-overlapping windows in file order, for deterministic evaluation."""
         produced = 0
-        batch: List[np.ndarray] = []
+        batch: list[np.ndarray] = []
         for w in range(self.num_windows):
             batch.append(self._window(w * self.seq_len))
             if len(batch) == batch_size:
@@ -153,7 +154,7 @@ class TokenWindows:
             yield torch.from_numpy(np.stack(batch))
 
 
-def lm_inputs(window: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+def lm_inputs(window: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """``EOSModel`` shifts labels internally, so inputs and labels are the same tokens."""
     tokens = window[:, :-1].contiguous()
     return tokens, tokens.clone()
@@ -165,10 +166,10 @@ def lm_inputs(window: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
 @dataclass
 class DecisionQuestion:
     question: str
-    options: List[str]
+    options: list[str]
     primitive: str
     label: Any
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.primitive not in PRIMITIVES:
@@ -212,11 +213,11 @@ class DecisionQuestion:
             return int(round(self.label))
         return None
 
-    def packer_item(self) -> Tuple[str, List[str], str, Optional[Dict[str, Any]]]:
+    def packer_item(self) -> tuple[str, list[str], str, Optional[dict[str, Any]]]:
         options = self.options if self.primitive != "noul" else (self.options or ["Yes", "No"])
         return (self.question, list(options), self.primitive, dict(self.metadata) or None)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         out = {"question": self.question, "options": self.options, "primitive": self.primitive, "label": self.label}
         if self.metadata:
             out["metadata"] = self.metadata
@@ -226,11 +227,11 @@ class DecisionQuestion:
 @dataclass
 class DecisionExample:
     state: Any
-    questions: List[DecisionQuestion]
+    questions: list[DecisionQuestion]
     split: str = "train"
     task: str = ""
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "state": self.state,
             "questions": [q.to_dict() for q in self.questions],
@@ -239,7 +240,7 @@ class DecisionExample:
         }
 
     @classmethod
-    def from_dict(cls, record: Dict[str, Any]) -> "DecisionExample":
+    def from_dict(cls, record: dict[str, Any]) -> DecisionExample:
         raw_questions = record.get("questions")
         if raw_questions is None:
             raw_questions = [record]
@@ -270,9 +271,9 @@ def write_decision_jsonl(examples: Sequence[DecisionExample], path: str) -> None
             fh.write(json.dumps(ex.to_dict(), sort_keys=True) + "\n")
 
 
-def load_decision_jsonl(path: str) -> List[DecisionExample]:
-    examples: List[DecisionExample] = []
-    with open(path, "r", encoding="utf-8") as fh:
+def load_decision_jsonl(path: str) -> list[DecisionExample]:
+    examples: list[DecisionExample] = []
+    with open(path, encoding="utf-8") as fh:
         for line_no, line in enumerate(fh, start=1):
             line = line.strip()
             if not line:
@@ -286,7 +287,7 @@ def load_decision_jsonl(path: str) -> List[DecisionExample]:
 
 def sample_decision_batch(
     examples: Sequence[DecisionExample], batch_size: int, seed: int, rank: int, step: int, micro_step: int = 0
-) -> List[DecisionExample]:
+) -> list[DecisionExample]:
     """Deterministic decision minibatch, fixed by (seed, rank, step, micro_step) like the LM windows."""
     gen = np.random.default_rng([int(seed), int(rank), int(step), int(micro_step), 7])
     idx = gen.integers(0, len(examples), size=batch_size)
@@ -376,7 +377,7 @@ def collate_packed_sequences(
                 n = min(int(bd_t.numel()), seq_lens[b_idx])
                 branch_depth_tensor[b_idx, :n] = bd_t[:n]
 
-    extra_kwargs: Dict[str, Any] = {}
+    extra_kwargs: dict[str, Any] = {}
     if any(getattr(seq, "position_ids", None) is not None for seq in sequences):
         pos_tensor = torch.zeros((batch_size, max_len), dtype=torch.long, device=device)
         for b_idx, seq in enumerate(sequences):

@@ -6,9 +6,9 @@ import pytest
 import torch
 
 from cli.decide import run
+from rhen import ABSTAIN, ANSWER, NEED_CLARIFICATION, JointChoice, JointChoiceResult, Noul, RhenEngine, decide
 from rhen.research.data import DecisionExample, DecisionQuestion
 from rhen.research.evaluate import joint_choice_report
-from rhen import ABSTAIN, ANSWER, NEED_CLARIFICATION, JointChoice, JointChoiceResult, Noul, RhenEngine, decide
 
 
 class ScriptedModel(torch.nn.Module):

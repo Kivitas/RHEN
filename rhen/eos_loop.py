@@ -47,7 +47,7 @@ All components are pure-PyTorch and CPU-safe.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Optional
 
 import torch
 import torch.nn as nn
@@ -79,7 +79,7 @@ class StepStats:
     mean_utility_delta: float
     overshoot: bool
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return dict(self.__dict__)
 
 
@@ -128,7 +128,7 @@ class StepSizeController(nn.Module):
         self.overshoot_rejection = bool(overshoot_rejection)
         self.enabled = bool(enabled)
         self.utility_fn = utility_fn
-        self.history: List[StepStats] = []
+        self.history: list[StepStats] = []
         self._last_utility: Optional[float] = None
         self._budget = 1
 
@@ -153,7 +153,7 @@ class StepSizeController(nn.Module):
         h_current: torch.Tensor,
         h_proposed: torch.Tensor,
         loop_idx: int,
-    ) -> Tuple[torch.Tensor, StepStats]:
+    ) -> tuple[torch.Tensor, StepStats]:
         """Blend the proposed loop output into the running state.
 
         Returns the updated state and a :class:`StepStats` diagnostic.
@@ -215,7 +215,7 @@ class StepSizeController(nn.Module):
         self._last_utility = None
         self._budget = 1
 
-    def summary(self) -> Dict[str, Any]:
+    def summary(self) -> dict[str, Any]:
         """Aggregate loop behaviour, including how often repair was needed."""
         if not self.history:
             return {"loops": 0, "mean_alpha": 0.0, "overshoot_repairs": 0, "overshoot_rate": 0.0}
@@ -245,7 +245,7 @@ class DepthProbe:
     n_block_applications: int
     n_distinct_iterations: int
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return dict(self.__dict__)
 
 
@@ -279,7 +279,7 @@ class DepthControlProtocol:
     def __init__(self, total_loops: int = 12, distinct_iterations: int = 4) -> None:
         self.total_loops = int(total_loops)
         self.distinct_iterations = int(distinct_iterations)
-        self.probes: List[DepthProbe] = []
+        self.probes: list[DepthProbe] = []
 
     @staticmethod
     def _quality(loss: float) -> float:
@@ -308,9 +308,9 @@ class DepthControlProtocol:
         self.probes.append(probe)
         return probe
 
-    def plan(self) -> List[Dict[str, Any]]:
+    def plan(self) -> list[dict[str, Any]]:
         """Emit the measurement plan so a harness can execute it reproducibly."""
-        plan: List[Dict[str, Any]] = []
+        plan: list[dict[str, Any]] = []
         for frac in (0.25, 0.5, 0.75, 1.0):
             kept = max(1, int(round(self.total_loops * frac)))
             plan.append(
@@ -352,7 +352,7 @@ class DepthControlProtocol:
         )
         return plan
 
-    def conclude(self) -> Dict[str, Any]:
+    def conclude(self) -> dict[str, Any]:
         """State whether recurrent depth appears to be genuinely exploited.
 
         If the full-budget single-iteration control scores as well as the full
@@ -360,7 +360,7 @@ class DepthControlProtocol:
         rather than additional computation, and the "N effective layers" claim
         does not hold.
         """
-        by_cond: Dict[str, List[DepthProbe]] = {}
+        by_cond: dict[str, list[DepthProbe]] = {}
         for p in self.probes:
             by_cond.setdefault(p.condition, []).append(p)
 
@@ -446,7 +446,7 @@ class FlashLoopUpdater:
         self.enabled = bool(enabled)
         self._previous: Optional[torch.Tensor] = None
         self.frozen_mask: Optional[torch.Tensor] = None
-        self.history: List[Dict[str, Any]] = []
+        self.history: list[dict[str, Any]] = []
         # Counts *every* observation, including the very first (which only
         # establishes a baseline). Comparing a post-warmup-only counter against
         # warmup_loops would double-count warmup and never unfreeze.
@@ -499,7 +499,7 @@ class FlashLoopUpdater:
         self.history.clear()
         self._total_obs = 0
 
-    def savings(self) -> Dict[str, Any]:
+    def savings(self) -> dict[str, Any]:
         """Estimated fraction of token-updates skipped so far."""
         if not self.history:
             return {"observed_loops": 0, "mean_skipped_fraction": 0.0}
@@ -664,7 +664,7 @@ class LoopDiagnostics:
     act_avg_loops: float
     note: str = ""
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return dict(self.__dict__)
 
 

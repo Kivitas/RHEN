@@ -5,19 +5,17 @@ Split out of :mod:`rhen.rhen`, which still re-exports every name defined here.
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Optional
 
-import torch
-
-from .agent_tools import _robust_serialize_value
 from .abstention import (
     AbstentionVerdict,
     GeometricAbstentionGate,
     _restore_nonfinite_fields,
     _strict_json_dumps,
 )
+from .agent_tools import _robust_serialize_value
 
 
 class ResultBase:
@@ -47,7 +45,7 @@ class ResultBase:
         """Whether a decision may be returned to the caller."""
         return not self.should_abstain
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Convert result to serializable dictionary."""
         d = {}
         for f in fields(self):
@@ -60,7 +58,7 @@ class ResultBase:
         return _strict_json_dumps(self.to_dict(), indent=indent)
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> Any:
+    def from_dict(cls, data: dict[str, Any]) -> Any:
         """Reconstruct result from dictionary."""
         kwargs = _restore_nonfinite_fields(cls, data)
         if "schema_mutation" in kwargs and isinstance(kwargs["schema_mutation"], dict):
@@ -103,11 +101,11 @@ def _stable_seed(*parts: Any) -> int:
 class SchemaMutation:
     parent_question: str
     mutation_type: str  # one of SCHEMA_MUTATION_TYPES
-    mutation_logits: List[float]
+    mutation_logits: list[float]
     confidence: float
-    metadata: Optional[Dict[str, Any]] = None
+    metadata: Optional[dict[str, Any]] = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "parent_question": self.parent_question,
             "mutation_type": self.mutation_type,
@@ -120,7 +118,7 @@ class SchemaMutation:
         return _strict_json_dumps(self.to_dict(), indent=indent)
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "SchemaMutation":
+    def from_dict(cls, data: dict[str, Any]) -> "SchemaMutation":
         data = _restore_nonfinite_fields(cls, data)
         return cls(
             parent_question=data["parent_question"],
@@ -138,12 +136,12 @@ class SchemaMutation:
 @dataclass
 class LatentRolloutResult:
     state_summary: str
-    candidate_options: List[str]
+    candidate_options: list[str]
     horizon: int
-    prospective_values: Dict[str, float]
+    prospective_values: dict[str, float]
     best_option: str
     best_value: float
-    anticipated_trajectories: Optional[Dict[str, Any]] = None
+    anticipated_trajectories: Optional[dict[str, Any]] = None
     # How the values were produced. Only the calibrated-choice projection exists today.
     source: str = "calibrated_choice_projection"
 
@@ -161,11 +159,11 @@ class LatentSearchResult:
     value, ``V - z_{1-alpha} * sqrt(Var)`` with ``z`` the standard normal
     quantile. Despite the name it is not a conformal (distribution-free) bound.
     """
-    best_trajectory: List[Any]
-    best_action_sequence: List[Union[str, int]]
+    best_trajectory: list[Any]
+    best_action_sequence: list[str | int]
     prospective_value: float
-    step_rewards: List[float]
-    search_tree: Dict[str, Any]
+    step_rewards: list[float]
+    search_tree: dict[str, Any]
     conformal_bound: Optional[float] = None
     epistemic_variance: Optional[float] = None
     fallbacks: int = 0
@@ -190,7 +188,7 @@ class Noul:
     """Binary semantic proposition (Yes/No)."""
     proposition: str
 
-    def to_tuple(self) -> Tuple[str, List[str]]:
+    def to_tuple(self) -> tuple[str, list[str]]:
         return (self.proposition, ["Yes", "No"])
 
 
@@ -202,12 +200,12 @@ class NoulResult(ResultBase):
     decision: bool
     confidence: float
     temperature: float
-    meta_reasoning_context: Optional[Dict] = None
+    meta_reasoning_context: Optional[dict] = None
     reasoning_confidence: Optional[float] = None
-    alternative_hypotheses: List[Dict] = field(default_factory=list)
+    alternative_hypotheses: list[dict] = field(default_factory=list)
     risk_assessment: Optional[str] = None
     quality_score: Optional[float] = None
-    conformal_set: Optional[Dict[str, Any]] = None
+    conformal_set: Optional[dict[str, Any]] = None
     free_energy: Optional[float] = None
     schema_mutation: Optional[SchemaMutation] = None
     abstention_verdict: Optional["AbstentionVerdict"] = None
@@ -220,14 +218,14 @@ class NoulResult(ResultBase):
 class Choice:
     """Categorical 1-of-K selection."""
     question: str
-    options: List[str]
+    options: list[str]
 
     def __post_init__(self):
         if not self.options or len(self.options) == 0:
             raise ValueError("Choice requires at least one option")
         _require_unique_options("Choice", self.options)
 
-    def to_tuple(self) -> Tuple[str, List[str]]:
+    def to_tuple(self) -> tuple[str, list[str]]:
         return (self.question, self.options)
 
 
@@ -237,16 +235,16 @@ class ChoiceResult(ResultBase):
     question: str
     choice_index: int
     choice_label: str
-    probabilities: Dict[str, float]
-    raw_probabilities: List[float]
+    probabilities: dict[str, float]
+    raw_probabilities: list[float]
     confidence: float
     temperature: float
-    meta_reasoning_context: Optional[Dict] = None
+    meta_reasoning_context: Optional[dict] = None
     reasoning_confidence: Optional[float] = None
-    alternative_hypotheses: List[Dict] = field(default_factory=list)
+    alternative_hypotheses: list[dict] = field(default_factory=list)
     risk_assessment: Optional[str] = None
     quality_score: Optional[float] = None
-    conformal_set: Optional[Dict[str, Any]] = None
+    conformal_set: Optional[dict[str, Any]] = None
     free_energy: Optional[float] = None
     schema_mutation: Optional[SchemaMutation] = None
     abstention_verdict: Optional["AbstentionVerdict"] = None
@@ -262,8 +260,8 @@ class JointChoice:
     """
 
     question: str
-    options: List[str]
-    requirements: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    options: list[str]
+    requirements: dict[str, dict[str, str]] = field(default_factory=dict)
     min_margin: float = 0.10
     max_order_tv: float = 0.20
     min_support: float = 0.65
@@ -308,24 +306,24 @@ class JointChoiceResult(ResultBase):
     question: str
     choice_label: str
     choice_index: int
-    probabilities: Dict[str, float]
+    probabilities: dict[str, float]
     confidence: float
     margin: float
     order_tv: float
     decision_perplexity: float
-    order_probabilities: List[Dict[str, float]]
-    source_checks: Dict[str, List[Dict[str, Any]]]
+    order_probabilities: list[dict[str, float]]
+    source_checks: dict[str, list[dict[str, Any]]]
     abstention_verdict: "AbstentionVerdict"
     worst_panel_margin: Optional[float] = None
     worst_panel_probability: Optional[float] = None
-    option_orders: List[List[str]] = field(default_factory=list)
+    option_orders: list[list[str]] = field(default_factory=list)
 
 
 @dataclass
 class MultiChoice:
     """Multi-label selection above calibrated threshold."""
     question: str
-    options: List[str]
+    options: list[str]
     threshold: float = 0.5
 
     def __post_init__(self):
@@ -341,19 +339,19 @@ class MultiChoice:
 class MultiChoiceResult(ResultBase):
     """Result of a MultiChoice evaluation."""
     question: str
-    selected_indices: List[int]
-    selected_options: List[str]
-    probabilities: Dict[str, float]
-    raw_probabilities: List[float]
+    selected_indices: list[int]
+    selected_options: list[str]
+    probabilities: dict[str, float]
+    raw_probabilities: list[float]
     confidence: float
     temperature: float
     threshold: float = 0.5
-    meta_reasoning_context: Optional[Dict] = None
+    meta_reasoning_context: Optional[dict] = None
     reasoning_confidence: Optional[float] = None
-    alternative_hypotheses: List[Dict] = field(default_factory=list)
+    alternative_hypotheses: list[dict] = field(default_factory=list)
     risk_assessment: Optional[str] = None
     quality_score: Optional[float] = None
-    conformal_set: Optional[Dict[str, Any]] = None
+    conformal_set: Optional[dict[str, Any]] = None
     free_energy: Optional[float] = None
     schema_mutation: Optional[SchemaMutation] = None
     abstention_verdict: Optional["AbstentionVerdict"] = None
@@ -382,12 +380,12 @@ class RangeResult(ResultBase):
     max_val: float
     confidence: float
     temperature: float
-    meta_reasoning_context: Optional[Dict] = None
+    meta_reasoning_context: Optional[dict] = None
     reasoning_confidence: Optional[float] = None
-    alternative_hypotheses: List[Dict] = field(default_factory=list)
+    alternative_hypotheses: list[dict] = field(default_factory=list)
     risk_assessment: Optional[str] = None
     quality_score: Optional[float] = None
-    conformal_set: Optional[Dict[str, Any]] = None
+    conformal_set: Optional[dict[str, Any]] = None
     free_energy: Optional[float] = None
     schema_mutation: Optional[SchemaMutation] = None
     abstention_verdict: Optional["AbstentionVerdict"] = None
@@ -412,12 +410,12 @@ class ExtractResult(ResultBase):
     end_idx: int
     confidence: float
     temperature: float
-    meta_reasoning_context: Optional[Dict] = None
+    meta_reasoning_context: Optional[dict] = None
     reasoning_confidence: Optional[float] = None
-    alternative_hypotheses: List[Dict] = field(default_factory=list)
+    alternative_hypotheses: list[dict] = field(default_factory=list)
     risk_assessment: Optional[str] = None
     quality_score: Optional[float] = None
-    conformal_set: Optional[Dict[str, Any]] = None
+    conformal_set: Optional[dict[str, Any]] = None
     free_energy: Optional[float] = None
     schema_mutation: Optional[SchemaMutation] = None
     abstention_verdict: Optional["AbstentionVerdict"] = None
@@ -427,11 +425,11 @@ class ExtractResult(ResultBase):
 class Score:
     """Continuous expected value over an ordered discrete level spectrum."""
     question: str
-    levels: List[str] = field(default_factory=lambda: ["Level 0", "Level 1", "Level 2", "Level 3", "Level 4"])
+    levels: list[str] = field(default_factory=lambda: ["Level 0", "Level 1", "Level 2", "Level 3", "Level 4"])
     min_score: float = 0.0
     max_score: float = 10.0
 
-    def to_tuple(self) -> Tuple[str, List[str]]:
+    def to_tuple(self) -> tuple[str, list[str]]:
         return (self.question, self.levels)
 
 
@@ -442,15 +440,15 @@ class ScoreResult(ResultBase):
     score: float
     min_score: float
     max_score: float
-    level_probabilities: List[float]
+    level_probabilities: list[float]
     confidence: float
     temperature: float
-    meta_reasoning_context: Optional[Dict] = None
+    meta_reasoning_context: Optional[dict] = None
     reasoning_confidence: Optional[float] = None
-    alternative_hypotheses: List[Dict] = field(default_factory=list)
+    alternative_hypotheses: list[dict] = field(default_factory=list)
     risk_assessment: Optional[str] = None
     quality_score: Optional[float] = None
-    conformal_set: Optional[Dict[str, Any]] = None
+    conformal_set: Optional[dict[str, Any]] = None
     free_energy: Optional[float] = None
     schema_mutation: Optional[SchemaMutation] = None
     abstention_verdict: Optional["AbstentionVerdict"] = None
@@ -459,10 +457,10 @@ class ScoreResult(ResultBase):
 @dataclass
 class Cascade:
     """Chained multi-stage conditional decision graph."""
-    stages: List[Union[Noul, Choice, Score, MultiChoice, Range, Extract]]
+    stages: list[Noul | Choice | Score | MultiChoice | Range | Extract]
     id: Optional[str] = None
 
-    def to_tuple(self) -> Tuple[str, List[str]]:
+    def to_tuple(self) -> tuple[str, list[str]]:
         return (f"Cascade: {self.id or 'multi-stage'}", [f"Stage {i}" for i in range(len(self.stages))])
 
 
@@ -470,16 +468,16 @@ class Cascade:
 class CascadeResult(ResultBase):
     """Result of a multi-stage conditional decision cascade."""
     id: Optional[str]
-    stages: List[Union[NoulResult, ChoiceResult, ScoreResult, MultiChoiceResult, RangeResult, ExtractResult]]
-    decisions: Dict[str, Any]
+    stages: list[NoulResult | ChoiceResult | ScoreResult | MultiChoiceResult | RangeResult | ExtractResult]
+    decisions: dict[str, Any]
     confidence: float
     temperature: float
-    meta_reasoning_context: Optional[Dict] = None
+    meta_reasoning_context: Optional[dict] = None
     reasoning_confidence: Optional[float] = None
-    alternative_hypotheses: List[Dict] = field(default_factory=list)
+    alternative_hypotheses: list[dict] = field(default_factory=list)
     risk_assessment: Optional[str] = None
     quality_score: Optional[float] = None
-    conformal_set: Optional[Dict[str, Any]] = None
+    conformal_set: Optional[dict[str, Any]] = None
     free_energy: Optional[float] = None
     schema_mutation: Optional[SchemaMutation] = None
     abstention_verdict: Optional["AbstentionVerdict"] = None
@@ -491,7 +489,7 @@ class CascadeResult(ResultBase):
         return len(self.stages)
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "CascadeResult":
+    def from_dict(cls, data: dict[str, Any]) -> "CascadeResult":
         kwargs = _restore_nonfinite_fields(cls, data)
         if "stages" in kwargs and isinstance(kwargs["stages"], list):
             reconstructed_stages = []

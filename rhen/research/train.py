@@ -29,8 +29,9 @@ import os
 import signal
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, fields
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Optional
 
 import torch
 import torch.nn as nn
@@ -54,7 +55,7 @@ SCHEDULES = ("cosine", "wsd", "constant")
 OPTIMIZERS = ("adamw", "muon")
 
 # Smallest accepted value per integer field (None: any integer).
-_INT_FIELDS: Dict[str, Optional[int]] = {
+_INT_FIELDS: dict[str, Optional[int]] = {
     "seed": None, "keep_last": None, "seq_len": 1, "micro_batch_size": 1, "grad_accum_steps": 1,
     "decision_batch_size": 1, "decision_every": 1, "warmup_steps": 0, "max_steps": 1, "log_every": 1,
     "eval_every": 0, "eval_lm_batches": 1, "eval_decision_examples": 0, "save_every": 0,
@@ -100,7 +101,7 @@ class TrainConfig:
     compile: bool = False
     # Model
     preset: str = "tiny"
-    model_overrides: Dict[str, Any] = field(default_factory=dict)
+    model_overrides: dict[str, Any] = field(default_factory=dict)
     init_from: Optional[str] = None  # checkpoint dir whose weights initialise the model
     gradient_checkpointing: bool = False
     tokenizer_path: Optional[str] = None
@@ -236,7 +237,7 @@ class TrainConfig:
             )
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "TrainConfig":
+    def from_dict(cls, data: dict[str, Any]) -> TrainConfig:
         known = {f.name for f in fields(cls)}
         unknown = set(data) - known
         if unknown:
@@ -296,7 +297,7 @@ class TrainingModule(nn.Module):
         raise ValueError(f"unknown objective {kind!r}")
 
     @staticmethod
-    def _layout_key(packed: Any, idx: int) -> Tuple[Any, ...]:
+    def _layout_key(packed: Any, idx: int) -> tuple[Any, ...]:
         if getattr(packed, "latent_tensors", None) is not None or getattr(packed, "is_speculative_tree", False):
             return ("unique", idx)
         return (
@@ -316,8 +317,8 @@ class TrainingModule(nn.Module):
         )
 
     @staticmethod
-    def _slice_batched_rhen_results(batched_results: List[Dict[str, Any]], batch_idx: int) -> List[Dict[str, Any]]:
-        sliced: List[Dict[str, Any]] = []
+    def _slice_batched_rhen_results(batched_results: list[dict[str, Any]], batch_idx: int) -> list[dict[str, Any]]:
+        sliced: list[dict[str, Any]] = []
         tensor_keys = (
             "probs_tensor",
             "logits_tensor",
@@ -344,7 +345,7 @@ class TrainingModule(nn.Module):
                         t[batch_idx : batch_idx + 1] if (isinstance(t, torch.Tensor) and t.shape[0] > batch_idx) else t
                         for t in val
                     ]
-            if isinstance(item.get("probs_tensor", None), torch.Tensor):
+            if isinstance(item.get("probs_tensor"), torch.Tensor):
                 p0 = item["probs_tensor"][0]
                 item["probabilities"] = p0.detach().cpu().tolist()
                 if item.get("primitive") != "multichoice" and p0.numel() > 0:
@@ -352,9 +353,9 @@ class TrainingModule(nn.Module):
                     item["chosen_index"] = chosen
                     opts = item.get("options") or []
                     item["chosen_option"] = opts[chosen] if chosen < len(opts) else None
-            if isinstance(item.get("scores_tensor", None), torch.Tensor):
+            if isinstance(item.get("scores_tensor"), torch.Tensor):
                 item["scores"] = item["scores_tensor"][0].detach().cpu().tolist()
-            if isinstance(item.get("temperature_tensor", None), torch.Tensor):
+            if isinstance(item.get("temperature_tensor"), torch.Tensor):
                 item["temperature"] = float(item["temperature_tensor"][0].item())
             sliced.append(item)
         return sliced
@@ -376,12 +377,12 @@ class TrainingModule(nn.Module):
         ]
 
         # Group examples that share identical sequence length and branch layout for batched forward_rhen.
-        groups: Dict[Tuple[Any, ...], List[int]] = {}
+        groups: dict[tuple[Any, ...], list[int]] = {}
         for idx, packed in enumerate(packed_list):
             key = self._layout_key(packed, idx)
             groups.setdefault(key, []).append(idx)
 
-        results_per_example: List[Optional[List[Dict[str, Any]]]] = [None] * n_examples
+        results_per_example: list[Optional[list[dict[str, Any]]]] = [None] * n_examples
         for group_indices in groups.values():
             if len(group_indices) == 1:
                 i = group_indices[0]
@@ -392,7 +393,7 @@ class TrainingModule(nn.Module):
                 for g, i in enumerate(group_indices):
                     results_per_example[i] = self._slice_batched_rhen_results(batched_res, g)
 
-        losses: List[torch.Tensor] = []
+        losses: list[torch.Tensor] = []
         for idx, ex in enumerate(examples):
             packed = packed_list[idx]
             items = items_per_example[idx]
@@ -414,7 +415,7 @@ class TrainingModule(nn.Module):
         return total, stats
 
 
-def build_optimizers(model: nn.Module, cfg: TrainConfig) -> List[torch.optim.Optimizer]:
+def build_optimizers(model: nn.Module, cfg: TrainConfig) -> list[torch.optim.Optimizer]:
     if cfg.optimizer == "muon":
         from optimizers import build_muon_adamw
 
@@ -457,7 +458,7 @@ class MetricsLogger:
             except ImportError:
                 print("wandb is not installed; logging to metrics.jsonl only")
 
-    def log(self, step: int, values: Dict[str, Any], kind: str = "train") -> None:
+    def log(self, step: int, values: dict[str, Any], kind: str = "train") -> None:
         if not self.enabled:
             return
         record = {"kind": kind, "step": step, **values}
@@ -477,7 +478,7 @@ class MetricsLogger:
             self.wandb.finish()
 
 
-def _flatten(prefix: str, value: Any, out: Dict[str, Any]) -> None:
+def _flatten(prefix: str, value: Any, out: dict[str, Any]) -> None:
     if isinstance(value, dict):
         for k, v in value.items():
             _flatten(f"{prefix}.{k}" if prefix else str(k), v, out)
@@ -569,7 +570,7 @@ class Trainer:
         elif cfg.resume not in ("never", "", None):
             path = cfg.resume
         if path:
-            with open(os.path.join(path, "trainer_state.json"), "r", encoding="utf-8") as fh:
+            with open(os.path.join(path, "trainer_state.json"), encoding="utf-8") as fh:
                 saved = json.load(fh).get("train_config") or {}
             if saved.get("optimizer", cfg.optimizer) != cfg.optimizer:
                 raise ValueError(
@@ -590,7 +591,7 @@ class Trainer:
             write_json(os.path.join(cfg.run_dir, "manifest.json"), self._manifest())
             write_json(os.path.join(cfg.run_dir, "train_config.json"), asdict(cfg))
 
-    def _apply_hyperparameters(self, groups: List[List[Dict[str, Any]]]) -> None:
+    def _apply_hyperparameters(self, groups: list[list[dict[str, Any]]]) -> None:
         """Make the current config, not the checkpoint, decide lr, betas and weight decay."""
         factor = lr_factor(self.step, self.cfg)
         for opt, sched, fresh in zip(self.optimizers, self.schedulers, groups):
@@ -600,13 +601,13 @@ class Trainer:
             sched.base_lrs = [new["initial_lr"] for new in fresh]
             sched._last_lr = [group["lr"] for group in opt.param_groups]
 
-    def _manifest(self) -> Dict[str, Any]:
+    def _manifest(self) -> dict[str, Any]:
         return build_manifest(
             asdict(self.cfg), self.model.config.to_dict(), self.device, self.ctx.world_size,
             extra={"parameters": self.model.count_parameters(), "precision": self.policy.to_dict()},
         )
 
-    def _record_resume(self, path: str, saved: Dict[str, Any]) -> None:
+    def _record_resume(self, path: str, saved: dict[str, Any]) -> None:
         """Report settings that differ from the checkpoint's and keep the run's records current."""
         current = json.loads(json.dumps(asdict(self.cfg)))
         changed = {
@@ -620,7 +621,7 @@ class Trainer:
         if os.path.exists(manifest_path):
             if not changed:
                 return
-            with open(manifest_path, "r", encoding="utf-8") as fh:
+            with open(manifest_path, encoding="utf-8") as fh:
                 manifest = json.load(fh)
         else:
             manifest = self._manifest()
@@ -634,19 +635,19 @@ class Trainer:
         write_json(os.path.join(self.cfg.run_dir, "train_config.json"), current)
 
     # -- one optimizer step ------------------------------------------------------------------
-    def _micro_tasks(self, step: int) -> List[Tuple[str, int]]:
-        tasks: List[Tuple[str, int]] = []
+    def _micro_tasks(self, step: int) -> list[tuple[str, int]]:
+        tasks: list[tuple[str, int]] = []
         if self.lm_train is not None:
             tasks += [("lm", m) for m in range(self.cfg.grad_accum_steps)]
         if self.decision_train and step % self.cfg.decision_every == 0:
             tasks += [("decision", m) for m in range(self.cfg.grad_accum_steps)]
         return tasks
 
-    def train_step(self) -> Dict[str, float]:
+    def train_step(self) -> dict[str, float]:
         cfg, ctx, step = self.cfg, self.ctx, self.step
         self.wrapped.train()
         tasks = self._micro_tasks(step)
-        totals: Dict[str, float] = {}
+        totals: dict[str, float] = {}
         tokens = 0
         for i, (kind, micro) in enumerate(tasks):
             last = i == len(tasks) - 1
@@ -699,11 +700,11 @@ class Trainer:
         return totals
 
     # -- evaluation --------------------------------------------------------------------------
-    def evaluate(self) -> Dict[str, Any]:
+    def evaluate(self) -> dict[str, Any]:
         from rhen.research.evaluate import decision_records, evaluate_lm
         from rhen.research.metrics import summarize
 
-        results: Dict[str, Any] = {}
+        results: dict[str, Any] = {}
         if self.lm_val is not None:
             results.update(evaluate_lm(
                 self.model, self.lm_val, self.cfg.micro_batch_size, self.cfg.eval_lm_batches,
@@ -724,24 +725,24 @@ class Trainer:
         )
 
     # -- main loop ---------------------------------------------------------------------------
-    def _eval_and_log(self) -> Dict[str, Any]:
+    def _eval_and_log(self) -> dict[str, Any]:
         results = self.evaluate()
-        flat: Dict[str, Any] = {}
+        flat: dict[str, Any] = {}
         _flatten("", results, flat)
         self.logger.log(self.step, flat, kind="eval")
         return results
 
-    def _finished_metrics(self) -> Optional[Dict[str, Any]]:
+    def _finished_metrics(self) -> Optional[dict[str, Any]]:
         """``final_metrics.json`` of this run if it already describes the current step."""
         path = os.path.join(self.cfg.run_dir, "final_metrics.json")
         final = None
         if self.ctx.is_main and os.path.exists(path):
-            with open(path, "r", encoding="utf-8") as fh:
+            with open(path, encoding="utf-8") as fh:
                 final = json.load(fh)
         final = distmod.broadcast_object(final, self.ctx)
         return final if final and final.get("steps") == self.step else None
 
-    def fit(self) -> Dict[str, Any]:
+    def fit(self) -> dict[str, Any]:
         """Train to ``max_steps``.
 
         Ctrl-C (SIGINT) finishes the current step, saves a checkpoint and raises
@@ -767,18 +768,18 @@ class Trainer:
                 signal.signal(signal.SIGINT, signal.default_int_handler)
             self.logger.close()
 
-    def _interrupt_agreed(self, interrupted: List[bool]) -> bool:
+    def _interrupt_agreed(self, interrupted: list[bool]) -> bool:
         """True when any rank was interrupted, so all ranks save at the same step."""
         if not self.ctx.enabled:
             return interrupted[0]
         flag = torch.tensor(float(interrupted[0]), device=self.device)
         return float(distmod.all_reduce_mean(flag, self.ctx)) > 0
 
-    def _fit(self, interrupted: List[bool]) -> Dict[str, Any]:
+    def _fit(self, interrupted: list[bool]) -> dict[str, Any]:
         cfg = self.cfg
-        window: Dict[str, float] = {}
+        window: dict[str, float] = {}
         window_steps, window_start = 0, time.perf_counter()
-        last_eval: Dict[str, Any] = {}
+        last_eval: dict[str, Any] = {}
         run_start = time.perf_counter()
         if self.step >= cfg.max_steps:
             final = self._finished_metrics()
@@ -838,7 +839,7 @@ def _parse_value(text: str) -> Any:
         return text
 
 
-def apply_overrides(data: Dict[str, Any], overrides: Sequence[str]) -> Dict[str, Any]:
+def apply_overrides(data: dict[str, Any], overrides: Sequence[str]) -> dict[str, Any]:
     """Apply ``key=value`` strings; dotted keys reach into nested dicts."""
     data = json.loads(json.dumps(data))
     for item in overrides:
@@ -858,9 +859,9 @@ def config_from_args(argv=None) -> TrainConfig:
     parser.add_argument("--config", help="JSON file with TrainConfig fields")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override a field")
     args = parser.parse_args(argv)
-    data: Dict[str, Any] = {}
+    data: dict[str, Any] = {}
     if args.config:
-        with open(args.config, "r", encoding="utf-8") as fh:
+        with open(args.config, encoding="utf-8") as fh:
             data = json.load(fh)
     return TrainConfig.from_dict(apply_overrides(data, args.set))
 

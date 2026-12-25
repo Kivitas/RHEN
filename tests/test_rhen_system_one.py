@@ -14,9 +14,9 @@ import torch
 from config import EOSConfig
 from model import EOSModel, MultiHeadRhenPointerHead
 from optim.rhen_mask import Rhen2DBranchMask
-from rhen_packer import get_rhen_packer
-from rhen import RhenEngine, Noul, Choice, Score, NoulResult, ChoiceResult, ScoreResult
+from rhen import Choice, ChoiceResult, Noul, NoulResult, RhenEngine, Score, ScoreResult
 from rhen_loss import compute_rhen_multi_task_loss
+from rhen_packer import get_rhen_packer
 
 
 def test_2d_branch_mask():

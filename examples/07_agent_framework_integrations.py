@@ -22,14 +22,14 @@ from __future__ import annotations
 import os
 import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Optional
 
 # Ensure repository root is on sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from pydantic import BaseModel, Field
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import BaseModel, Field
 
 from rhen import (
     ActionStagingEngine,
@@ -37,14 +37,13 @@ from rhen import (
     RhenEngine,
 )
 
-
 # ============================================================================
 # PATTERN 1: LangChain / LangGraph Semantic Router
 # ============================================================================
 
 class LangGraphAgentState:
     """Simulated LangGraph shared state object."""
-    def __init__(self, query: str, context: str, history: List[str] | None = None):
+    def __init__(self, query: str, context: str, history: list[str] | None = None):
         self.query = query
         self.context = context
         self.history = history or []
@@ -101,7 +100,7 @@ class RhenLangGraphRouter:
 # ============================================================================
 
 class ToolCallProposal:
-    def __init__(self, agent_name: str, tool_name: str, arguments: Dict[str, Any], risk_tier: str = "medium"):
+    def __init__(self, agent_name: str, tool_name: str, arguments: dict[str, Any], risk_tier: str = "medium"):
         self.agent_name = agent_name
         self.tool_name = tool_name
         self.arguments = arguments
@@ -119,7 +118,7 @@ class RhenActionGuard:
         self.staging = ActionStagingEngine(secret_key=secret_key)
         self.staging.register_cosigner_agent("ComplianceAuditor", b"auditor-secret-key-3344")
 
-    def inspect_and_gate(self, proposal: ToolCallProposal) -> Dict[str, Any]:
+    def inspect_and_gate(self, proposal: ToolCallProposal) -> dict[str, Any]:
         state_repr = (
             f"Agent: {proposal.agent_name}\n"
             f"Tool: {proposal.tool_name}\n"
@@ -198,14 +197,14 @@ def get_engine() -> RhenEngine:
 class DecisionRequest(BaseModel):
     state: str = Field(..., description="Operational state payload or context string")
     question: str = Field(..., description="Routing or decision query")
-    options: List[str] = Field(..., min_length=2, description="Candidate options")
+    options: list[str] = Field(..., min_length=2, description="Candidate options")
 
 
 class DecisionResponse(BaseModel):
     selected_option: str
     selected_index: int
     confidence: float
-    probabilities: Dict[str, float]
+    probabilities: dict[str, float]
     abstained: bool
     latency_ms: float
 

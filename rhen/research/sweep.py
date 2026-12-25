@@ -22,7 +22,8 @@ import os
 import re
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from collections.abc import Sequence
+from typing import Any, Optional
 
 from rhen.research.checkpointing import has_checkpoints
 from rhen.research.manifest import canonical_hash, write_json
@@ -31,7 +32,7 @@ from rhen.research.train import _flatten, _parse_value, apply_overrides
 CONFIG_FILE = "sweep_config.json"
 
 
-def parse_grid(items: Sequence[str]) -> List[Tuple[str, List[Any]]]:
+def parse_grid(items: Sequence[str]) -> list[tuple[str, list[Any]]]:
     grid = []
     for item in items:
         key, sep, values = item.partition("=")
@@ -41,14 +42,14 @@ def parse_grid(items: Sequence[str]) -> List[Tuple[str, List[Any]]]:
     return grid
 
 
-def combo_name(combo: Sequence[Tuple[str, Any]]) -> str:
+def combo_name(combo: Sequence[tuple[str, Any]]) -> str:
     if not combo:
         return "base"
     parts = [f"{key.split('.')[-1]}={value}" for key, value in combo]
     return re.sub(r"[^A-Za-z0-9_.=-]+", "_", "__".join(parts))
 
 
-def _stats(values: List[float]) -> Dict[str, float]:
+def _stats(values: list[float]) -> dict[str, float]:
     n = len(values)
     mean = sum(values) / n
     std = math.sqrt(sum((v - mean) ** 2 for v in values) / (n - 1)) if n > 1 else 0.0
@@ -58,7 +59,7 @@ def _stats(values: List[float]) -> Dict[str, float]:
 def _config_hash(config: str, overrides: Sequence[str]) -> Optional[str]:
     """Hash of the effective run configuration, or None when the base config cannot be read."""
     try:
-        with open(config, "r", encoding="utf-8") as fh:
+        with open(config, encoding="utf-8") as fh:
             return canonical_hash(apply_overrides(json.load(fh), overrides))
     except (OSError, ValueError):
         return None
@@ -66,19 +67,19 @@ def _config_hash(config: str, overrides: Sequence[str]) -> Optional[str]:
 
 def _stored_hash(run_dir: str) -> Optional[str]:
     try:
-        with open(os.path.join(run_dir, CONFIG_FILE), "r", encoding="utf-8") as fh:
+        with open(os.path.join(run_dir, CONFIG_FILE), encoding="utf-8") as fh:
             return json.load(fh)["config_sha256"]
     except FileNotFoundError:
         return None
 
 
-def run_sweep(config: str, out: str, grid: List[Tuple[str, List[Any]]], seeds: List[int], extra: Sequence[str]) -> Dict[str, Any]:
+def run_sweep(config: str, out: str, grid: list[tuple[str, list[Any]]], seeds: list[int], extra: Sequence[str]) -> dict[str, Any]:
     keys = [k for k, _ in grid]
     combos = [list(zip(keys, values)) for values in itertools.product(*[v for _, v in grid])] or [[]]
-    summary: Dict[str, Any] = {}
+    summary: dict[str, Any] = {}
     for combo in combos:
         name = combo_name(combo)
-        per_seed: List[Dict[str, float]] = []
+        per_seed: list[dict[str, float]] = []
         failed = 0
         for seed in seeds:
             run_dir = os.path.join(out, name, f"seed{seed}")
@@ -107,8 +108,8 @@ def run_sweep(config: str, out: str, grid: List[Tuple[str, List[Any]]], seeds: L
                     continue
             elif stored is None:
                 print(f"[sweep] {name} seed={seed}: reusing results with no recorded config", flush=True)
-            with open(final_path, "r", encoding="utf-8") as fh:
-                flat: Dict[str, float] = {}
+            with open(final_path, encoding="utf-8") as fh:
+                flat: dict[str, float] = {}
                 _flatten("", json.load(fh).get("eval", {}), flat)
                 per_seed.append(flat)
         metrics = sorted(set().union(*per_seed)) if per_seed else []

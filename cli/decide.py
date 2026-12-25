@@ -18,7 +18,8 @@ import os
 import re
 import sys
 import time
-from typing import Any, Dict, List, Optional, Sequence
+from collections.abc import Sequence
+from typing import Any, Optional
 
 from cli._errors import report_user_errors
 from rhen.research.errors import UserInputError, user_input
@@ -31,6 +32,7 @@ from rhen.research.inference import (
     resolve_device,
 )
 from rhen.research.presets import preset_config
+
 try:
     from rhen.config import EOSConfig
     from rhen.model import EOSModel
@@ -56,7 +58,6 @@ from rhen import (
     ScoreResult,
 )
 
-
 #: Same five levels as ``RhenEngine.score`` uses when none are given.
 DEFAULT_SCORE_LEVELS = ["Level 0", "Level 1", "Level 2", "Level 3", "Level 4"]
 
@@ -76,7 +77,7 @@ def _parse_state_arg(state_arg: Optional[str]) -> Any:
         path = state_arg[1:]
         if not os.path.exists(path):
             raise FileNotFoundError(f"State file not found: {path}")
-        with user_input(), open(path, "r", encoding="utf-8") as fh:
+        with user_input(), open(path, encoding="utf-8") as fh:
             content = fh.read().strip()
         try:
             return json.loads(content)
@@ -84,7 +85,7 @@ def _parse_state_arg(state_arg: Optional[str]) -> Any:
             return content
 
     if os.path.isfile(state_arg):
-        with user_input(), open(state_arg, "r", encoding="utf-8") as fh:
+        with user_input(), open(state_arg, encoding="utf-8") as fh:
             content = fh.read().strip()
         try:
             return json.loads(content)
@@ -101,7 +102,7 @@ def _parse_state_arg(state_arg: Optional[str]) -> Any:
         return state_arg
 
 
-def _string_list(item: Dict[str, Any], key: str) -> List[str]:
+def _string_list(item: dict[str, Any], key: str) -> list[str]:
     values = item.get(key, [])
     if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
         raise UserInputError(f"{key!r} must be a list of strings, got {values!r}")
@@ -118,14 +119,14 @@ def _number(value: Any, name: str) -> float:
     return number
 
 
-def _bounds(low: Any, high: Any, low_name: str, high_name: str) -> Dict[str, float]:
+def _bounds(low: Any, high: Any, low_name: str, high_name: str) -> dict[str, float]:
     bounds = {low_name: _number(low, low_name), high_name: _number(high, high_name)}
     if not bounds[low_name] < bounds[high_name]:
         raise UserInputError(f"{low_name} must be below {high_name}, got {low} and {high}")
     return bounds
 
 
-def _score(question: str, levels: List[str], min_score: Any = 0.0, max_score: Any = 10.0) -> Score:
+def _score(question: str, levels: list[str], min_score: Any = 0.0, max_score: Any = 10.0) -> Score:
     if len(set(levels)) != len(levels):
         raise UserInputError(f"Score levels must be unique, got {levels}")
     return Score(
@@ -136,7 +137,7 @@ def _score(question: str, levels: List[str], min_score: Any = 0.0, max_score: An
 
 
 @user_input()
-def _dict_to_primitive(item: Dict[str, Any]) -> Any:
+def _dict_to_primitive(item: dict[str, Any]) -> Any:
     """Convert question dict to corresponding RHEN typed primitive."""
     if not isinstance(item, dict):
         raise UserInputError(f"each question must be a JSON object, got {item!r}")
@@ -178,13 +179,13 @@ def _dict_to_primitive(item: Dict[str, Any]) -> Any:
     return Extract(slot_name=question, query=item.get("query", ""))
 
 
-def _questions_from_list(items: Any, source: str) -> List[Any]:
+def _questions_from_list(items: Any, source: str) -> list[Any]:
     if not isinstance(items, list):
         raise UserInputError(f"{source} must be a JSON array of question objects")
     return [_dict_to_primitive(item) for item in items]
 
 
-def _questions_from_json(text: str, source: str) -> List[Any]:
+def _questions_from_json(text: str, source: str) -> list[Any]:
     try:
         items = json.loads(text)
     except json.JSONDecodeError as exc:
@@ -192,9 +193,9 @@ def _questions_from_json(text: str, source: str) -> List[Any]:
     return _questions_from_list(items, source)
 
 
-def _serialize_result(res: Any, engine: Optional[RhenEngine] = None, check_abstention: bool = True) -> Dict[str, Any]:
+def _serialize_result(res: Any, engine: Optional[RhenEngine] = None, check_abstention: bool = True) -> dict[str, Any]:
     """Serialize a typed primitive result into a clean dictionary."""
-    data: Dict[str, Any] = {}
+    data: dict[str, Any] = {}
     free_energy = getattr(res, "free_energy", None)
     conformal_set = getattr(res, "conformal_set", None)
 
@@ -282,7 +283,7 @@ def _serialize_result(res: Any, engine: Optional[RhenEngine] = None, check_abste
     return data
 
 
-def _decision_value(r: Dict[str, Any]) -> str:
+def _decision_value(r: dict[str, Any]) -> str:
     """The decided value of a serialized result; False, 0.0 and "" are values too."""
     if "choice_label" in r:
         return str(r["choice_label"])
@@ -297,7 +298,7 @@ def _decision_value(r: Dict[str, Any]) -> str:
     return str(r.get("extracted_value") or "-")
 
 
-def format_table(results: List[Dict[str, Any]]) -> str:
+def format_table(results: list[dict[str, Any]]) -> str:
     """Format evaluation results into a clean ASCII table."""
     lines = []
     header = f"{'PRIMITIVE':<12} | {'QUESTION / PROPOSITION':<32} | {'DECISION / VALUE':<22} | {'CONF':<6} | {'ACTION':<7}"
@@ -328,7 +329,7 @@ class _QuestionAction(argparse.Action):
         items = getattr(namespace, "ordered_questions", None)
         if items is None:
             items = []
-            setattr(namespace, "ordered_questions", items)
+            namespace.ordered_questions = items
 
         if option_string == "--noul":
             items.append(Noul(proposition=values))
@@ -487,12 +488,12 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def build_questions_from_args(args: argparse.Namespace) -> List[Any]:
+def build_questions_from_args(args: argparse.Namespace) -> list[Any]:
     """Parse typed questions from command-line arguments in order."""
-    questions: List[Any] = list(getattr(args, "ordered_questions", []) or [])
+    questions: list[Any] = list(getattr(args, "ordered_questions", []) or [])
 
     if args.questions_file:
-        with user_input(), open(args.questions_file, "r", encoding="utf-8") as fh:
+        with user_input(), open(args.questions_file, encoding="utf-8") as fh:
             questions.extend(_questions_from_json(fh.read(), args.questions_file))
 
     if args.questions_json:
@@ -591,7 +592,7 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
     ]
 
     calibration = getattr(engine, "calibration", None)
-    output_payload: Dict[str, Any] = {
+    output_payload: dict[str, Any] = {
         "results": serialized,
         "elapsed_ms": round(elapsed_ms, 2),
         "device": str(engine.device),

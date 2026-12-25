@@ -19,8 +19,8 @@ Reference: Jordan, "Muon: MomentUm Orthogonalized by Newton-Schulz" (2024);
 Moonlight/muP-style RMS scaling keeps Muon LRs comparable to AdamW's.
 """
 
+
 import torch
-from typing import List, Tuple
 
 
 @torch.no_grad()
@@ -105,7 +105,7 @@ class Muon(torch.optim.Optimizer):
         return loss
 
 
-def split_parameters(model: torch.nn.Module) -> Tuple[List[torch.nn.Parameter], List[torch.nn.Parameter], List[torch.nn.Parameter]]:
+def split_parameters(model: torch.nn.Module) -> tuple[list[torch.nn.Parameter], list[torch.nn.Parameter], list[torch.nn.Parameter]]:
     """Partitions trainable parameters into (muon_2d, adamw_decayed, adamw_no_decay).
 
     Muon gets only true Linear 2D matrices. Embedding tables (token embeddings,
@@ -127,9 +127,9 @@ def split_parameters(model: torch.nn.Module) -> Tuple[List[torch.nn.Parameter], 
     if isinstance(out_weight, torch.nn.Parameter):
         embedding_param_ids.add(id(out_weight))
 
-    muon_params: List[torch.nn.Parameter] = []
-    adamw_decay: List[torch.nn.Parameter] = []
-    adamw_no_decay: List[torch.nn.Parameter] = []
+    muon_params: list[torch.nn.Parameter] = []
+    adamw_decay: list[torch.nn.Parameter] = []
+    adamw_no_decay: list[torch.nn.Parameter] = []
 
     for name, p in model.named_parameters():
         if not p.requires_grad:
@@ -153,7 +153,7 @@ def build_muon_adamw(
     muon_weight_decay: float = 0.0,
     adamw_betas=(0.9, 0.95),
     adamw_weight_decay: float = 0.1,
-) -> Tuple[Muon, torch.optim.AdamW, dict]:
+) -> tuple[Muon, torch.optim.AdamW, dict]:
     """Builds the (Muon, AdamW) pair. Returns stats for logging."""
     muon_params, adamw_decay, adamw_no_decay = split_parameters(model)
 

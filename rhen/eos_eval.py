@@ -32,8 +32,9 @@ against any checkpoint.
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Optional
 
 __all__ = [
     "PreRegistration",
@@ -64,7 +65,7 @@ class ClaimResult:
     structural_verdict: str
     note: str = ""
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return dict(self.__dict__)
 
 
@@ -95,7 +96,7 @@ class PreRegistration:
         self.direction = direction
         self.min_examples = int(min_examples)
         self.description = description
-        self.results: List[ClaimResult] = []
+        self.results: list[ClaimResult] = []
         self.refresh_count = 0
 
     def record(
@@ -134,7 +135,7 @@ class PreRegistration:
             return "inconclusive"
         return "supported" if operational else "not_supported"
 
-    def summary(self) -> Dict[str, Any]:
+    def summary(self) -> dict[str, Any]:
         """Aggregate verdict, refusing to collapse a refusal into a failure."""
         n = len(self.results)
         if n == 0:
@@ -173,7 +174,7 @@ class PreRegistration:
             "verdict": verdict,
         }
 
-    def refresh(self, reason: str) -> Dict[str, Any]:
+    def refresh(self, reason: str) -> dict[str, Any]:
         """Invalidate the reference and re-baseline (the 'Refresh' action).
 
         Distribution-shift alarms should trigger a recomputation of the
@@ -217,9 +218,9 @@ class ReferenceRelativeThreshold:
             raise ValueError("quantile must be strictly between 0 and 1")
         self.quantile = float(quantile)
         self.min_reference = int(min_reference)
-        self.reference: Dict[str, List[float]] = {}
+        self.reference: dict[str, list[float]] = {}
 
-    def calibrate(self, regime: str, scores: Sequence[float]) -> Dict[str, Any]:
+    def calibrate(self, regime: str, scores: Sequence[float]) -> dict[str, Any]:
         """Record a labelled *null* (no-fault) stream for one regime."""
         vals = [float(s) for s in scores]
         if not vals:
@@ -240,7 +241,7 @@ class ReferenceRelativeThreshold:
         idx = min(len(ordered) - 1, int(round(self.quantile * (len(ordered) - 1))))
         return ordered[idx]
 
-    def is_anomalous(self, score: float, regime: str) -> Dict[str, Any]:
+    def is_anomalous(self, score: float, regime: str) -> dict[str, Any]:
         """Compare a score against its own regime's null.
 
         An under-referenced regime yields ``admitted=False`` rather than a
@@ -263,18 +264,18 @@ class ReferenceRelativeThreshold:
         }
 
     def cross_regime_false_alarm_rate(
-        self, scores_by_regime: Dict[str, Sequence[float]]
-    ) -> Dict[str, Any]:
+        self, scores_by_regime: dict[str, Sequence[float]]
+    ) -> dict[str, Any]:
         """Measure whether a single global threshold would have been wrong.
 
         Compares the pooled-global threshold against per-regime thresholds and
         reports each regime's false-alarm rate under both -- quantifying exactly
         the failure arXiv:2609.20538 documents.
         """
-        pooled: List[float] = []
+        pooled: list[float] = []
         for vals in scores_by_regime.values():
             pooled.extend(float(v) for v in vals)
-        out: Dict[str, Any] = {"per_regime": {}}
+        out: dict[str, Any] = {"per_regime": {}}
         if not pooled:
             return out
 
@@ -321,7 +322,7 @@ class PillarCost:
     def mean_ms(self) -> float:
         return (self.total_seconds / self.n_calls * 1000.0) if self.n_calls else 0.0
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "n_calls": self.n_calls,
@@ -357,8 +358,8 @@ class CostLedger:
     """
 
     def __init__(self) -> None:
-        self.pillars: Dict[str, PillarCost] = {}
-        self.runs: List[RunRecord] = []
+        self.pillars: dict[str, PillarCost] = {}
+        self.runs: list[RunRecord] = []
 
     def register(
         self,
@@ -374,7 +375,7 @@ class CostLedger:
             )
         return self.pillars[name]
 
-    def time(self, name: str) -> "_CostTimer":
+    def time(self, name: str) -> _CostTimer:
         """Context manager timing one invocation of a pillar."""
         return _CostTimer(self, name)
 
@@ -384,7 +385,7 @@ class CostLedger:
         pillar.total_seconds += float(seconds)
         self.runs.append(RunRecord(name=name, seconds=float(seconds), ok=ok, error=error))
 
-    def report(self) -> Dict[str, Any]:
+    def report(self) -> dict[str, Any]:
         """Full cost/benefit table, separating unmeasured from unprofitable."""
         rows = [p.to_dict() for p in self.pillars.values()]
         measured = [r for r in rows if r["measured_gain"] is not None]
@@ -400,7 +401,7 @@ class CostLedger:
             "n_errors": sum(1 for r in self.runs if not r.ok),
         }
 
-    def prune_candidates(self) -> List[str]:
+    def prune_candidates(self) -> list[str]:
         """Pillars to consider removing: unmeasured first, then unprofitable.
 
         The two are kept separate on purpose -- a pillar that was never measured
@@ -421,7 +422,7 @@ class _CostTimer:
         self.name = name
         self.start = 0.0
 
-    def __enter__(self) -> "_CostTimer":
+    def __enter__(self) -> _CostTimer:
         self.start = time.perf_counter()
         return self
 

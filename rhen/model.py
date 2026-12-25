@@ -2,12 +2,11 @@ import logging
 import math
 import numbers
 import warnings
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Optional
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
 from transformers import PreTrainedModel
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
@@ -17,13 +16,14 @@ try:
 except ImportError:
     from config import EOSConfig
     from eos_loop import FlashLoopUpdater, LoopCurriculum, StepSizeController
-from rhen.optim.grouped_gemm import GroupedGEMMWrapper
-from rhen.optim.checkpoint import CheckpointedRecurrentCore
-from rhen.optim.mup import apply_mup_init, create_mup_config
 from rhen.optim.advanced_loops import (
-    create_loop_bypass_router, create_cross_loop_attention, create_self_speculative_decoder
+    create_cross_loop_attention,
+    create_loop_bypass_router,
+    create_self_speculative_decoder,
 )
-
+from rhen.optim.checkpoint import CheckpointedRecurrentCore
+from rhen.optim.grouped_gemm import GroupedGEMMWrapper
+from rhen.optim.mup import apply_mup_init, create_mup_config
 
 logger = logging.getLogger(__name__)
 
@@ -184,7 +184,7 @@ class RotaryEmbedding(nn.Module):
         self._cache_scale = scale
 
     @torch.no_grad()
-    def forward(self, x: torch.Tensor, seq_len: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor, seq_len: int) -> tuple[torch.Tensor, torch.Tensor]:
         if self.enable_dynamic_ntk:
             scale = self.dynamic_ntk_scale(seq_len)
             needs_rebuild = (
@@ -219,7 +219,7 @@ def rotate_half(x: torch.Tensor) -> torch.Tensor:
 
 def apply_rotary_pos_emb(
     q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
-) -> Tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     cos = cos.unsqueeze(0).unsqueeze(0).to(q.dtype)
     sin = sin.unsqueeze(0).unsqueeze(0).to(q.dtype)
 
@@ -326,7 +326,7 @@ class StateSpaceMemoryHighway(nn.Module):
         self,
         hidden_states: torch.Tensor,
         step_idx: int,
-        prefix_state: Optional[Dict[str, Any]] = None,
+        prefix_state: Optional[dict[str, Any]] = None,
         pooling_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Inject the loop memory into ``hidden_states``.
@@ -613,10 +613,10 @@ class MultiLatentAttention(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
-        kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        kv_cache: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         kv_modulation: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
+    ) -> tuple[torch.Tensor, Optional[tuple[torch.Tensor, torch.Tensor]]]:
         batch_size, seq_len, _ = hidden_states.shape
 
         # DIFF V2 per-token per-head dynamic lambda
@@ -768,7 +768,7 @@ class SparseMoESwiGLUFFN(nn.Module):
             SwiGLUFFN(config, _expert_intermediate_size(config)) for _ in range(self.num_experts)
         ])
 
-    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         batch_size, seq_len, hidden_size = x.shape
         x_flat = x.view(-1, hidden_size)
 
@@ -908,7 +908,7 @@ class SharedExpertFineGrainedMoE(nn.Module):
         """Zeroes out self.congestion_bias."""
         self.congestion_bias.zero_()
 
-    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         batch_size, seq_len, hidden_size = x.shape
         x_flat = x.view(-1, hidden_size)
         num_tokens = x_flat.shape[0]
@@ -1055,7 +1055,7 @@ class AdaptiveLoopRouter(nn.Module):
         self,
         logits_or_probs: torch.Tensor,
         tau: Optional[float] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Monitors online token predictive entropy H_l = -sum p_l log p_l
         and Helmholtz free energy F_l = -tau log sum e^(s_i / tau).
@@ -1105,7 +1105,7 @@ class AdaptiveLoopRouter(nn.Module):
         hidden_states: torch.Tensor,
         next_states: torch.Tensor,
         loop_idx: int,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         p = self.halting_probs(next_states)
         ponder_exit = self.eval_ponder_exit(next_states, loop_idx)
 
@@ -1133,7 +1133,7 @@ class AdaptiveLoopRouter(nn.Module):
         self.total_loops += active.numel()
         return updated, active
 
-    def savings(self) -> Dict[str, Any]:
+    def savings(self) -> dict[str, Any]:
         """Halting-mask statistics for the last forward pass.
 
         Returns the fraction of (token, loop) update slots that the mask excluded
@@ -1220,7 +1220,7 @@ class CLAMBridge(nn.Module):
         # exact 0.0 would be a permanently dead parameter).
         closed_logit = math.log(float(init_gate) / (1.0 - float(init_gate))) if 0.0 < float(init_gate) < 1.0 else self._CLOSED_LOGIT
         self.gate_logit = nn.Parameter(torch.tensor(float(closed_logit)))
-        self._memory: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        self._memory: Optional[tuple[torch.Tensor, torch.Tensor]] = None
         self.last_gate: float = 0.0
 
     @property
@@ -1239,7 +1239,7 @@ class CLAMBridge(nn.Module):
             self.compress_v(hidden_states),
         )
 
-    def forward(self, hidden_states: torch.Tensor) -> Tuple[torch.Tensor, Dict[str, float]]:
+    def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
         """Attend to the stored previous-loop memory and add the gated result.
 
         Returns ``(hidden_states, stats)``. When no memory is stored the input is
@@ -1314,10 +1314,10 @@ class TransformerLayer(nn.Module):
         sin: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
         residual_scale: float = 1.0,
-        kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        kv_cache: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         kv_modulation: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]], torch.Tensor]:
+    ) -> tuple[torch.Tensor, Optional[tuple[torch.Tensor, torch.Tensor]], torch.Tensor]:
         normed_input = self.input_layernorm(hidden_states)
         attn_out, new_kv_cache = self.self_attn(
             normed_input, cos, sin, attention_mask=attention_mask, kv_cache=kv_cache,
@@ -1344,8 +1344,8 @@ class TransformerLayer(nn.Module):
             sin = kwargs.get("sin", args[2] if len(args) > 2 else None)
             attention_mask = kwargs.get("attention_mask", args[3] if len(args) > 3 else None)
             residual_scale = kwargs.get("residual_scale", args[4] if len(args) > 4 else 1.0)
-            kv_modulation = kwargs.get("kv_modulation", None)
-            position_ids = kwargs.get("position_ids", None)
+            kv_modulation = kwargs.get("kv_modulation")
+            position_ids = kwargs.get("position_ids")
 
             def ckpt_fn(hs):
                 out, _, aux = self._forward(
@@ -1458,7 +1458,7 @@ class ModernHopfieldEpisodicBank(nn.Module):
         self.memory_bank.index_copy_(0, idx, flat[offset:])
         self.memory_count.add_(n)
 
-    def retrieve(self, query: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def retrieve(self, query: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         # query: [B, D] or [B, 1, D]
         q = query.squeeze(1) if query.ndim == 3 else query
         N = min(int(self.memory_count.item()), self.max_memories)
@@ -1573,7 +1573,7 @@ class MultiHeadRhenPointerHead(nn.Module):
         # Pillar 5: Dynamic DAG Schema Mutation Head
         self.schema_mutation_head = SchemaMutationHead(hidden_size, num_schema_types=8)
 
-    def fuse_layers(self, multi_layer_reprs: Union[torch.Tensor, List[torch.Tensor]]) -> torch.Tensor:
+    def fuse_layers(self, multi_layer_reprs: torch.Tensor | list[torch.Tensor]) -> torch.Tensor:
         """
         Fuses multi-layer representations (shallow, middle, deep) via learned attention weights.
         """
@@ -1591,12 +1591,12 @@ class MultiHeadRhenPointerHead(nn.Module):
 
     def forward(
         self,
-        q_repr: Union[torch.Tensor, List[torch.Tensor]],
-        option_reprs: Union[torch.Tensor, List[torch.Tensor]],
+        q_repr: torch.Tensor | list[torch.Tensor],
+        option_reprs: torch.Tensor | list[torch.Tensor],
         kv_latent: Optional[torch.Tensor] = None,
         return_details: bool = False,
         kv_mask: Optional[torch.Tensor] = None,
-    ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
+    ) -> torch.Tensor | dict[str, torch.Tensor]:
         """
         Args:
             q_repr: [B, 1, H] question query representation at <|decide|> or list of multi-layer tensors.
@@ -1685,7 +1685,7 @@ class MultiHeadRhenPointerHead(nn.Module):
         tau: torch.Tensor,
         q_repr: torch.Tensor,
         threshold_override: Optional[float] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Computes independent calibrated sigmoid probabilities per option for MultiChoice / Subset Selection.
         """
@@ -1703,7 +1703,7 @@ class MultiHeadRhenPointerHead(nn.Module):
         q_repr: torch.Tensor,
         min_val: float = 0.0,
         max_val: float = 100.0,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Bounded continuous interval regression: predicts Beta(alpha, beta) parameters
         over normalized [0, 1] interval and scales to [min_val, max_val].
@@ -1737,7 +1737,7 @@ class MultiHeadRhenPointerHead(nn.Module):
         self,
         q_repr: torch.Tensor,
         state_reprs: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Extractive slot-filling over state token representations.
         Computes non-autoregressive start and end token position logits.
@@ -1783,10 +1783,10 @@ def _option_span_reprs(hidden: torch.Tensor, branch: Any) -> torch.Tensor:
 
 def create_rhen_branch_mask(
     state_len: int,
-    branch_lens: List[int],
-    device: torch.device = torch.device("cpu"),
+    branch_lens: list[int],
+    device: torch.device = torch.device("cpu"),  # noqa: B008 (immutable default; signature kept)
     dtype: torch.dtype = torch.float32,
-    branch_option_spans: Optional[List[List[Tuple[int, int]]]] = None,
+    branch_option_spans: Optional[list[list[tuple[int, int]]]] = None,
     isolate_options: bool = False,
 ) -> torch.Tensor:
     """
@@ -1835,7 +1835,7 @@ class RhenLatentDecisionEngine(nn.Module):
         
         # Store active slots for recurrent trajectory memory
         self._active_slots: Optional[torch.Tensor] = None
-        self.trajectory_buffer: List[torch.Tensor] = []
+        self.trajectory_buffer: list[torch.Tensor] = []
         self.hopfield_beta = nn.Parameter(torch.tensor(1.0 / math.sqrt(self.rhen_hidden_dim)))
         self.hopfield_gate = nn.Parameter(torch.tensor(0.15))
 
@@ -1940,7 +1940,7 @@ class RhenLatentDecisionEngine(nn.Module):
         h_loop: torch.Tensor,
         step_idx: Optional[int] = None,
         context_mask: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
         """
         Bidirectional communication between Recurrent Core and Rhen across 5 channels.
 
@@ -2033,7 +2033,7 @@ class RhenLatentDecisionEngine(nn.Module):
         self,
         context_vector: torch.Tensor,
         option_embeddings: torch.Tensor,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Evaluates query representation against option embeddings using multi-head pointer head.
         """
@@ -2124,12 +2124,12 @@ class RecurrentCoreBlock(nn.Module):
         attention_mask: Optional[torch.Tensor] = None,
         residual_scale: float = 1.0,
         use_rhen: bool = False,
-        layer_caches: Optional[List[Any]] = None,
-        ssm_prefix: Optional[Dict[str, Any]] = None,
+        layer_caches: Optional[list[Any]] = None,
+        ssm_prefix: Optional[dict[str, Any]] = None,
         position_ids: Optional[torch.Tensor] = None,
         isolate_options: bool = False,
         rhen_context_mask: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """One recurrent step.
 
         ``rhen_context_mask`` (``[B, S]`` bool) is forwarded to the Rhen engine as the set of
@@ -2273,7 +2273,7 @@ class MultiTokenPredictionHead(nn.Module):
         sin: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
         next_token_emb_2: Optional[torch.Tensor] = None,
-    ) -> Union[torch.Tensor, Tuple[torch.Tensor, ...]]:
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         h_mtp1 = self.stages[0](trunk_hidden, next_token_emb, cos, sin, attention_mask=attention_mask)
         if next_token_emb_2 is None or len(self.stages) < 2:
             return h_mtp1
@@ -2316,7 +2316,7 @@ class DynamicThinkingBudgetController(nn.Module):
         self,
         logits_or_probs: torch.Tensor,
         tau: Optional[float] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         tau_val = tau if tau is not None else self.tau
         if logits_or_probs.ndim == 3:
             scaled = logits_or_probs / max(tau_val, 1e-6)
@@ -2424,11 +2424,11 @@ class EOSKVCache:
     """
 
     def __init__(self, num_pre_layers: int, num_post_layers: int, num_core_layers: int):
-        self.pre: List[Any] = [(None, None)] * num_pre_layers
-        self.post: List[Any] = [(None, None)] * num_post_layers
+        self.pre: list[Any] = [(None, None)] * num_pre_layers
+        self.post: list[Any] = [(None, None)] * num_post_layers
         self.num_core_layers = num_core_layers
-        self.core: List[List[Any]] = []
-        self.ssm: List[Dict[str, Any]] = []
+        self.core: list[list[Any]] = []
+        self.ssm: list[dict[str, Any]] = []
         self.num_loops: Optional[int] = None
         self.seq_len = 0
 
@@ -2444,7 +2444,7 @@ class EOSKVCache:
         return self.seq_len
 
 
-def _per_item_list(packed: Any, attr: str, default: Any, batch_size: int) -> List[Any]:
+def _per_item_list(packed: Any, attr: str, default: Any, batch_size: int) -> list[Any]:
     """A collated pack's per-item list ``attr`` (validated against the batch size)."""
     values = getattr(packed, attr, None)
     if values is None:
@@ -2455,7 +2455,7 @@ def _per_item_list(packed: Any, attr: str, default: Any, batch_size: int) -> Lis
     return values
 
 
-def _branch_layout(branch: Any) -> Tuple[Any, ...]:
+def _branch_layout(branch: Any) -> tuple[Any, ...]:
     return (
         int(branch.decide_idx),
         tuple(int(x) for x in (getattr(branch, "option_start_indices", None) or ())),
@@ -2481,7 +2481,7 @@ def _metadata_key(value: Any) -> Any:
         return ("repr", repr(value))
 
 
-def _collated_layouts_differ(packed: Any, state_lengths: List[int], branch_lengths: List[List[int]]) -> bool:
+def _collated_layouts_differ(packed: Any, state_lengths: list[int], branch_lengths: list[list[int]]) -> bool:
     """True if the items of a collated pack do not all share item 0's token layout."""
     if any(int(s) != int(state_lengths[0]) for s in state_lengths):
         return True
@@ -2499,7 +2499,7 @@ def _collated_layouts_differ(packed: Any, state_lengths: List[int], branch_lengt
     return False
 
 
-def _check_same_branch_structure(batch_branches: List[List[Any]]) -> None:
+def _check_same_branch_structure(batch_branches: list[list[Any]]) -> None:
     def structure(branches):
         return [
             (str(getattr(br, "primitive_type", "choice")), len(br.option_end_indices))
@@ -2519,9 +2519,9 @@ def _check_same_branch_structure(batch_branches: List[List[Any]]) -> None:
 def _uncollate_packed_item(
     packed: Any,
     b: int,
-    batch_state_lengths: List[int],
-    batch_branch_lengths: List[List[int]],
-    batch_branches: List[List[Any]],
+    batch_state_lengths: list[int],
+    batch_branch_lengths: list[list[int]],
+    batch_branches: list[list[Any]],
 ) -> Any:
     """Cut item ``b`` back out of a padded collated pack."""
     try:
@@ -2575,9 +2575,9 @@ def _uncollate_packed_item(
 _STATE_LENGTH_KEYS = {"start_logits": "min", "end_logits": "min", "kv_state_latent": 0.0}
 
 
-def _stack_item_results(per_item: List[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+def _stack_item_results(per_item: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
     """Stack per-item ``forward_rhen`` results along the batch dimension."""
-    merged: List[Dict[str, Any]] = []
+    merged: list[dict[str, Any]] = []
     for j, first in enumerate(per_item[0]):
         out = dict(first)
         rows = [results[j] for results in per_item]
@@ -2827,9 +2827,9 @@ class EOSModel(PreTrainedModel):
             )
         return int(num_loops)
 
-    def loop_diagnostics(self) -> Dict[str, Any]:
+    def loop_diagnostics(self) -> dict[str, Any]:
         """Report the Rhen-1.0 loop controls for the most recent forward pass."""
-        out: Dict[str, Any] = {
+        out: dict[str, Any] = {
             "step_size_control": bool(self.loop_step_controller is not None),
             "flash_loop_sparsity": bool(self.loop_flash_updater is not None),
             "adaptive_loop_router": bool(self.adaptive_loop_router is not None),
@@ -2887,7 +2887,7 @@ class EOSModel(PreTrainedModel):
             return self.lm_head
         return self.embed_tokens
 
-    def count_parameters(self) -> Dict[str, int]:
+    def count_parameters(self) -> dict[str, int]:
         total_params = sum(p.numel() for p in self.parameters() if p.requires_grad)
         embed_params = sum(p.numel() for p in self.embed_tokens.parameters() if p.requires_grad)
         layer_core = total_params - embed_params
@@ -2936,13 +2936,13 @@ class EOSModel(PreTrainedModel):
         attention_mask: Optional[torch.Tensor] = None,
         depth_ids: Optional[torch.Tensor] = None,
         labels: Optional[torch.Tensor] = None,
-    ) -> List[str]:
+    ) -> list[str]:
         """Reasons why cached decoding would not match a full forward pass (empty if it would).
 
         Cached decoding supports the default architecture. Components that mix positions in
         ways the cache does not track are listed here and make ``use_cache`` raise.
         """
-        reasons: List[str] = []
+        reasons: list[str] = []
         if self.training:
             reasons.append("the model is in training mode")
         if attention_mask is not None:
@@ -2976,7 +2976,7 @@ class EOSModel(PreTrainedModel):
     # ------------------------------------------------------------------
     # MoE balance updates (see SharedExpertFineGrainedMoE)
     # ------------------------------------------------------------------
-    def moe_balance_modules(self) -> List["SharedExpertFineGrainedMoE"]:
+    def moe_balance_modules(self) -> list["SharedExpertFineGrainedMoE"]:
         return [m for m in self.modules() if isinstance(m, SharedExpertFineGrainedMoE)]
 
     def set_moe_balance_update_mode(self, mode: str) -> None:
@@ -3020,12 +3020,12 @@ class EOSModel(PreTrainedModel):
         labels: Optional[torch.Tensor] = None,
         num_loops: Optional[int] = None,
         output_loop_stats: bool = False,
-        past_key_values: Optional[List[Optional[Tuple[torch.Tensor, torch.Tensor]]]] = None,
+        past_key_values: Optional[list[Optional[tuple[torch.Tensor, torch.Tensor]]]] = None,
         use_cache: Optional[bool] = None,
         return_dict: Optional[bool] = None,
         depth_ids: Optional[torch.Tensor] = None,
         decision_latent: Optional[torch.Tensor] = None,
-    ) -> Union[Tuple, CausalLMOutputWithPast]:
+    ) -> tuple | CausalLMOutputWithPast:
         if num_loops is not None:
             num_loops = self._validate_num_loops(num_loops)
         if self.training and getattr(self, "auto_apply_moe_balance", True) and not _in_autograd_backward():
@@ -3455,10 +3455,10 @@ class EOSModel(PreTrainedModel):
     def forward_rhen(
         self,
         packed_or_state: Any,
-        questions_and_options: Optional[List[Tuple[str, List[str]]]] = None,
+        questions_and_options: Optional[list[tuple[str, list[str]]]] = None,
         tokenizer = None,
         num_loops: Optional[int] = None,
-    ) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
+    ) -> list[dict[str, Any]] | dict[str, Any]:
         """
         Differentiable forward pass for Rhen System One decisions.
         Extracts multi-layer representations (shallow, middle, deep) and passes them to
@@ -3875,7 +3875,7 @@ class EOSModel(PreTrainedModel):
 
         if getattr(packed, "is_speculative_tree", False):
             root_result = results[0] if len(results) > 0 else {}
-            speculative_results: Dict[Any, List[Dict[str, Any]]] = {}
+            speculative_results: dict[Any, list[dict[str, Any]]] = {}
             for b_idx in range(1, len(results)):
                 branch_meta = packed.branches[b_idx]
                 cond_idx = branch_meta.condition_option_idx
@@ -3895,11 +3895,11 @@ class EOSModel(PreTrainedModel):
     def _forward_rhen_per_item(
         self,
         packed: Any,
-        batch_state_lengths: List[int],
-        batch_branch_lengths: List[List[int]],
+        batch_state_lengths: list[int],
+        batch_branch_lengths: list[list[int]],
         tokenizer,
         num_loops: Optional[int],
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """``forward_rhen`` over a collated batch whose items differ in layout, item by item.
 
         Each item is cut back out of the padded batch and run alone, so its result equals
@@ -3932,10 +3932,10 @@ class EOSModel(PreTrainedModel):
     def evaluate_rhen(
         self,
         packed_or_state: Any,
-        questions_and_options: Optional[List[Tuple[str, List[str]]]] = None,
+        questions_and_options: Optional[list[tuple[str, list[str]]]] = None,
         tokenizer = None,
         num_loops: Optional[int] = None,
-    ) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
+    ) -> list[dict[str, Any]] | dict[str, Any]:
         """
         Evaluates multiple typed questions (Noul, Choice, Score) in a single forward pass
         over shared state using 2D block-causal branch masking and multi-head pointer heads.
@@ -3966,7 +3966,7 @@ class EOSModel(PreTrainedModel):
         state_repr: torch.Tensor,
         option_reprs: torch.Tensor,
         horizon: int = 2,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Pillar 2: Latent World-Model Simulation (Simulate Latent Rollout).
         For each candidate option in option_reprs, rolls forward through
@@ -4007,9 +4007,9 @@ class EOSModel(PreTrainedModel):
 
         num_options = opts.shape[1]
 
-        all_trajectories: List[torch.Tensor] = []
-        all_step_values: List[torch.Tensor] = []
-        final_values: List[torch.Tensor] = []
+        all_trajectories: list[torch.Tensor] = []
+        all_step_values: list[torch.Tensor] = []
+        final_values: list[torch.Tensor] = []
 
         for i in range(num_options):
             opt_repr = opts[:, i, :]  # [B, hidden_size]
@@ -4051,7 +4051,7 @@ class EOSModel(PreTrainedModel):
         input_ids: torch.Tensor,
         option_embeddings: Optional[torch.Tensor] = None,
         num_choices: Optional[int] = None,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Executes a pure non-autoregressive System One parallel decision pass (Rhen architecture).
         Returns normalized probabilities summing to 1.0 and calibrated confidence without generating tokens.
@@ -4106,7 +4106,7 @@ class EOSModel(PreTrainedModel):
             self.train(was_training)
 
     @torch.no_grad()
-    def decide_noul(self, state: Any, proposition: str, tokenizer = None, num_loops: Optional[int] = None) -> Dict[str, Any]:
+    def decide_noul(self, state: Any, proposition: str, tokenizer = None, num_loops: Optional[int] = None) -> dict[str, Any]:
         """
         Noul Primitive: Evaluates a binary semantic truth proposition (Yes/No).
         Returns probability of truth P in [0, 1].
@@ -4129,7 +4129,7 @@ class EOSModel(PreTrainedModel):
         }
 
     @torch.no_grad()
-    def decide_choice(self, state: Any, question: str, options: List[str], tokenizer = None, num_loops: Optional[int] = None) -> Dict[str, Any]:
+    def decide_choice(self, state: Any, question: str, options: list[str], tokenizer = None, num_loops: Optional[int] = None) -> dict[str, Any]:
         """
         Choice Primitive: Evaluates categorical option selection (1 of K).
         Returns winning option, probability distribution summing to 1.0, and confidence.
@@ -4159,12 +4159,12 @@ class EOSModel(PreTrainedModel):
         self,
         state: Any,
         question: str,
-        levels: Optional[List[str]] = None,
+        levels: Optional[list[str]] = None,
         min_score: float = 0.0,
         max_score: float = 10.0,
         tokenizer = None,
         num_loops: Optional[int] = None,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Score Primitive: Evaluates an ordered discrete spectrum of levels.
         Returns expected continuous score, level probability distribution, and confidence.
@@ -4207,11 +4207,11 @@ class EOSModel(PreTrainedModel):
         self,
         state: Any,
         question: str,
-        options: List[str],
+        options: list[str],
         threshold: float = 0.5,
         tokenizer = None,
         num_loops: Optional[int] = None,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         MultiChoice Primitive: Evaluates independent multi-label selection above calibrated threshold.
         """
@@ -4244,7 +4244,7 @@ class EOSModel(PreTrainedModel):
         max_val: float = 100.0,
         tokenizer = None,
         num_loops: Optional[int] = None,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Range Primitive: Evaluates bounded continuous interval regression [min_val, max_val].
         """
@@ -4275,7 +4275,7 @@ class EOSModel(PreTrainedModel):
         query: str = "",
         tokenizer = None,
         num_loops: Optional[int] = None,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Extract Primitive: Non-autoregressively extracts structured token span for slot_name from state.
         """
@@ -4301,10 +4301,10 @@ class EOSModel(PreTrainedModel):
     def decide_parallel(
         self,
         state: Any,
-        questions_and_options: List[Tuple[str, List[str]]],
+        questions_and_options: list[tuple[str, list[str]]],
         tokenizer = None,
         num_loops: Optional[int] = None,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """
         Evaluates multiple typed questions concurrently over a single state
         in one forward pass using 2D block-causal branch masking.
@@ -4329,7 +4329,7 @@ class EOSModel(PreTrainedModel):
         num_loops: Optional[int] = None,
         use_kv_cache: Optional[bool] = None,
         decision_latent: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, List[Dict]]:
+    ) -> tuple[torch.Tensor, list[dict]]:
         """Autoregressive sampling.
 
         ``use_kv_cache``: ``None`` (default) uses the cache whenever the configuration supports
@@ -4442,10 +4442,10 @@ class EOSModel(PreTrainedModel):
         eos_token_id: Optional[int] = None,
         num_loops: Optional[int] = None,
         decision_latent: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, List[Dict]]:
+    ) -> tuple[torch.Tensor, list[dict]]:
         """KV-cached decoding: one prefill pass, then one position per step."""
         generated = input_ids.clone()
-        gen_stats: List[Dict] = []
+        gen_stats: list[dict] = []
         max_pos = int(self.config.max_position_embeddings)
         cache: Optional[EOSKVCache] = None
         next_input = generated[:, -max_pos:]
@@ -4495,9 +4495,9 @@ class EOSModel(PreTrainedModel):
         eos_token_id: Optional[int] = None,
         num_loops: Optional[int] = None,
         decision_latent: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, List[Dict]]:
+    ) -> tuple[torch.Tensor, list[dict]]:
         generated = input_ids.clone()
-        gen_stats: List[Dict] = []
+        gen_stats: list[dict] = []
 
         for _ in range(max_new_tokens):
             curr_input = generated[:, -self.config.max_position_embeddings:]

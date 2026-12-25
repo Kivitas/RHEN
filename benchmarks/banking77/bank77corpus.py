@@ -34,8 +34,9 @@ import importlib.util
 import json
 import sys
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Optional
 
 import numpy as np
 
@@ -68,10 +69,10 @@ load_banking77 = _run_eval.load_banking77
 
 DEFAULT_OUT_DIR = Path("data/banking77")
 _EXTENDED_OUT_DIR = Path("data/banking77_extended")
-MODES: Tuple[str, ...] = ("full77", "hard_negatives", "mixed")
+MODES: tuple[str, ...] = ("full77", "hard_negatives", "mixed")
 
 # Canonical 77 intent labels of PolyAI/banking77 in exact label-index order (0..76).
-INTENT_LABELS: Tuple[str, ...] = (
+INTENT_LABELS: tuple[str, ...] = (
     "activate_my_card",
     "age_limit",
     "apple_pay_or_google_pay",
@@ -151,7 +152,7 @@ INTENT_LABELS: Tuple[str, ...] = (
     "wrong_exchange_rate_for_cash_withdrawal",
 )
 
-EXTENDED_INTENT_LABELS: Tuple[str, ...] = INTENT_LABELS + (
+EXTENDED_INTENT_LABELS: tuple[str, ...] = INTENT_LABELS + (
     "download_account_statement",
     "get_account_details",
     "close_currency_balance",
@@ -175,7 +176,7 @@ EXTENDED_INTENT_LABELS: Tuple[str, ...] = INTENT_LABELS + (
 )
 
 # Out-of-domain financial & general customer queries used when --holdout-ood-intents=0.
-OOD_QUERIES: Tuple[Tuple[str, str], ...] = (
+OOD_QUERIES: tuple[tuple[str, str], ...] = (
     ("mortgage", "What is the current 30-year fixed mortgage refinancing rate for a duplex?"),
     ("mortgage", "Can I remove private mortgage insurance once my home equity hits twenty percent?"),
     ("tax", "How do I report capital gains from selling employer stock options on Form 8949?"),
@@ -239,13 +240,13 @@ _SYNTHETIC_PREFIXES = (
 )
 
 
-def _read_synthetic_examples() -> Tuple[Dict[str, Tuple[List[str], List[str]]], str]:
+def _read_synthetic_examples() -> tuple[dict[str, tuple[list[str], list[str]]], str]:
     source = _SYNTHETIC_EXAMPLES_PATH.read_text(encoding="utf-8")
     reader = csv.DictReader(source.splitlines(), delimiter="\t", quoting=csv.QUOTE_NONE)
     if reader.fieldnames != ["intent", *_DEVELOPMENT_COLUMNS, *_TEST_COLUMNS]:
         raise ValueError("Unexpected synthetic Banking77 example columns")
 
-    examples: Dict[str, Tuple[List[str], List[str]]] = {}
+    examples: dict[str, tuple[list[str], list[str]]] = {}
     seen: set[str] = set()
     for row in reader:
         intent = row["intent"]
@@ -275,7 +276,7 @@ def generate_synthetic_banking77(
     train_per_class: int = 10,
     test_per_class: int = 4,
     label_names: Sequence[str] = INTENT_LABELS,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Generate offline examples using separate development and test scenarios.
 
     Canonical intents use the curated source. Custom labels retain a generic
@@ -291,10 +292,10 @@ def generate_synthetic_banking77(
     labels_list = list(label_names)
     examples, source_sha256 = _read_synthetic_examples()
 
-    def _make_split(per_class: int, test: bool) -> Dict[str, Any]:
-        texts: List[str] = []
-        labels: List[int] = []
-        scenario_groups: List[int] = []
+    def _make_split(per_class: int, test: bool) -> dict[str, Any]:
+        texts: list[str] = []
+        labels: list[int] = []
+        scenario_groups: list[int] = []
         for idx, name in enumerate(labels_list):
             if name in examples:
                 scenarios = examples[name][int(test)]
@@ -355,23 +356,23 @@ def stratified_train_val_split(
     seed: int = 0,
     *,
     scenario_groups: Optional[Sequence[int]] = None,
-) -> Tuple[List[str], np.ndarray, List[str], np.ndarray]:
+) -> tuple[list[str], np.ndarray, list[str], np.ndarray]:
     """Split by label, keeping variants of each scenario in the same split when supplied."""
     if not 0.0 < val_fraction < 1.0:
         raise ValueError(f"val_fraction must be in (0, 1), got {val_fraction}")
     rng = np.random.default_rng(int(seed))
-    by_label: Dict[int, List[int]] = defaultdict(list)
+    by_label: dict[int, list[int]] = defaultdict(list)
     for i, y in enumerate(labels.tolist()):
         by_label[int(y)].append(i)
 
-    train_idx: List[int] = []
-    val_idx: List[int] = []
+    train_idx: list[int] = []
+    val_idx: list[int] = []
     for label in sorted(by_label):
         idxs = np.asarray(by_label[label], dtype=np.int64)
         if scenario_groups is None:
             units = [[int(idx)] for idx in idxs]
         else:
-            grouped: Dict[int, List[int]] = defaultdict(list)
+            grouped: dict[int, list[int]] = defaultdict(list)
             for idx in idxs.tolist():
                 grouped[scenario_groups[idx]].append(idx)
             units = list(grouped.values())
@@ -455,7 +456,7 @@ class HardNegativeMiner:
         labels: np.ndarray,
         num_negatives: int,
         allowed_negatives: Optional[Sequence[int]] = None,
-    ) -> List[List[int]]:
+    ) -> list[list[int]]:
         """Return the top ``num_negatives`` hardest negative class indices for each example."""
         if num_negatives < 1:
             return [[] for _ in texts]
@@ -468,7 +469,7 @@ class HardNegativeMiner:
             for idx in allowed_negatives:
                 pool_mask[int(idx)] = True
 
-        hard_negs: List[List[int]] = []
+        hard_negs: list[list[int]] = []
         for i, y in enumerate(labels.tolist()):
             y_int = int(y)
             # Combine per-query centroid cosine, inter-class centroid cosine, and lexical similarity
@@ -490,19 +491,19 @@ class HardNegativeMiner:
 
 
 def _make_choice_question(
-    options: List[str],
+    options: list[str],
     true_label_name: str,
     rng: np.random.Generator,
     permute_options: bool,
     question: str = RHEN_QUESTION,
-    metadata: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    metadata: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
     opts = list(options)
     if permute_options:
         perm = rng.permutation(len(opts))
         opts = [opts[int(i)] for i in perm]
     label_idx = opts.index(true_label_name)
-    q: Dict[str, Any] = {
+    q: dict[str, Any] = {
         "question": question,
         "options": opts,
         "primitive": "choice",
@@ -513,7 +514,7 @@ def _make_choice_question(
     return q
 
 
-def _make_noul_question(label_name: str, is_positive: bool) -> Dict[str, Any]:
+def _make_noul_question(label_name: str, is_positive: bool) -> dict[str, Any]:
     return {
         "question": f"Is the customer's banking intent '{label_name}'?",
         "options": ["Yes", "No"],
@@ -523,7 +524,7 @@ def _make_noul_question(label_name: str, is_positive: bool) -> Dict[str, Any]:
     }
 
 
-def _write_jsonl_with_sha256(records: Sequence[Dict[str, Any]], path: Path) -> Tuple[str, int, Dict[str, int], Dict[str, int]]:
+def _write_jsonl_with_sha256(records: Sequence[dict[str, Any]], path: Path) -> tuple[str, int, dict[str, int], dict[str, int]]:
     path.parent.mkdir(parents=True, exist_ok=True)
     hasher = hashlib.sha256()
     num_questions = 0
@@ -565,7 +566,7 @@ def build_corpus(
     synthetic_test_per_class: int = 4,
     prefer_datasets_library: bool = True,
     extended_intents: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Build Banking77 RHEN decision JSONL splits and ``corpus_manifest.json``."""
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
@@ -591,7 +592,7 @@ def build_corpus(
     else:
         data = load_banking77(Path(cache_dir), prefer_datasets_library=prefer_datasets_library)
 
-    label_names: List[str] = list(data["label_names"])
+    label_names: list[str] = list(data["label_names"])
     n_classes = len(label_names)
     if holdout_ood_intents < 0 or holdout_ood_intents >= n_classes:
         raise ValueError(
@@ -601,9 +602,9 @@ def build_corpus(
         if num_options < 2 or num_options > n_classes:
             raise ValueError(f"num_options must be in [2, {n_classes}], got {num_options}")
 
-    raw_train_texts: List[str] = list(data["splits"]["train"]["texts"])
+    raw_train_texts: list[str] = list(data["splits"]["train"]["texts"])
     raw_train_labels: np.ndarray = np.asarray(data["splits"]["train"]["labels"], dtype=np.int64)
-    raw_test_texts: List[str] = list(data["splits"]["test"]["texts"])
+    raw_test_texts: list[str] = list(data["splits"]["test"]["texts"])
     raw_test_labels: np.ndarray = np.asarray(data["splits"]["test"]["labels"], dtype=np.int64)
 
     rng = np.random.default_rng(int(seed))
@@ -649,8 +650,8 @@ def build_corpus(
         miner = HardNegativeMiner(train_texts, train_labels, label_names)
 
     # ---- Build train.jsonl ----
-    train_records: List[Dict[str, Any]] = []
-    train_hard_negs: Optional[List[List[int]]] = None
+    train_records: list[dict[str, Any]] = []
+    train_hard_negs: Optional[list[list[int]]] = None
     if miner is not None:
         # Mine hardest negatives from all labels (at least num_options - 1, or 1 for noul)
         k_mine = max(num_options - 1, 1)
@@ -735,12 +736,12 @@ def build_corpus(
         labels_arr: np.ndarray,
         split_name: str,
         is_ood_split: bool = False,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         use_k = mode == "hard_negatives" and eval_match_k and miner is not None
         hard_negs_eval = (
             miner.mine_batch(texts_seq, labels_arr, num_negatives=num_options - 1) if use_k else None
         )
-        recs: List[Dict[str, Any]] = []
+        recs: list[dict[str, Any]] = []
         for idx_i, (txt, y_val) in enumerate(zip(texts_seq, labels_arr.tolist())):
             yi = int(y_val)
             tname = label_names[yi]
@@ -748,7 +749,7 @@ def build_corpus(
                 opts = sorted([tname] + [label_names[c] for c in hard_negs_eval[idx_i][: num_options - 1]])
             else:
                 opts = list(label_names)
-            meta: Dict[str, Any] = {"intent_id": yi, "is_ood": is_ood_split}
+            meta: dict[str, Any] = {"intent_id": yi, "is_ood": is_ood_split}
             if is_ood_split:
                 meta["ood_type"] = "held_out_intent"
             q = _make_choice_question(
@@ -811,7 +812,7 @@ def build_corpus(
         "test": test_records,
         "test_ood": ood_records,
     }
-    split_manifest: Dict[str, Any] = {}
+    split_manifest: dict[str, Any] = {}
     for split_name, recs in split_payloads.items():
         file_name = f"{split_name}.jsonl"
         file_path = out_path / file_name
@@ -840,7 +841,7 @@ def build_corpus(
         f"--decision-dir {out_posix} --device cuda --precision bf16"
     )
 
-    manifest: Dict[str, Any] = {
+    manifest: dict[str, Any] = {
         "dataset": data["hf_dataset"],
         "hf_revision": data.get("hf_revision"),
         "loader": data["loader"],

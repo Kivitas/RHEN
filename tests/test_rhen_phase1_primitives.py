@@ -14,24 +14,24 @@ import torch
 
 from config import EOSConfig
 from model import EOSModel, MultiHeadRhenPointerHead
-from rhen_packer import get_rhen_packer
 from rhen import (
-    RhenEngine,
     AdvancedRhenEngine,
-    MultiChoice,
-    Range,
-    Extract,
     Choice,
-    Noul,
-    Score,
-    NoulResult,
     ChoiceResult,
-    ScoreResult,
-    MultiChoiceResult,
-    RangeResult,
+    Extract,
     ExtractResult,
+    MultiChoice,
+    MultiChoiceResult,
+    Noul,
+    NoulResult,
+    Range,
+    RangeResult,
+    RhenEngine,
+    Score,
+    ScoreResult,
 )
 from rhen_loss import compute_rhen_multi_task_loss
+from rhen_packer import get_rhen_packer
 
 
 def test_dlhp_and_pointer_head():
@@ -255,7 +255,7 @@ def test_unified_parallel_execution_all_six():
     assert isinstance(results[4], RangeResult)
     assert isinstance(results[5], ExtractResult)
 
-    for i, r in enumerate(results):
+    for _i, r in enumerate(results):
         assert r.confidence is not None
         assert r.temperature is not None
 

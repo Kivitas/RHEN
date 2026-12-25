@@ -11,7 +11,8 @@ import numpy as np
 import pytest
 import torch
 
-from cli import decide, eval as rhen_eval, tasks
+from cli import decide, tasks
+from cli import eval as rhen_eval
 from rhen.config import EOSConfig
 from rhen.model import EOSModel
 from rhen.research import evaluate as research_evaluate

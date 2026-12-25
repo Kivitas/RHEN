@@ -23,7 +23,6 @@ import math
 import os
 import tempfile
 import time
-from typing import Dict, List
 
 import torch
 
@@ -48,13 +47,13 @@ from rhen import (
     Score,
     ScoreResult,
 )
-from rhen_packer import get_rhen_packer
 from rhen_loss import (
     build_rhen_curriculum_provider,
     compute_ddpo_loss,
     compute_permutation_invariance_loss,
     compute_rhen_multi_task_loss,
 )
+from rhen_packer import get_rhen_packer
 from unified_orchestrator import UnifiedAIOrchestrator
 
 # Finite-sample Monte-Carlo slack for the marginal conformal guarantee. The certified
@@ -163,7 +162,7 @@ def _synthetic_decision_stream(seed: int, n_cal: int, n_test: int, num_options: 
 def _measure_coverage(alpha: float, n_cal: int = 1000, n_test: int = 1000, splits: int = 12):
     """Split-conformal Monte-Carlo coverage: ``splits`` independent calibration/test draws."""
     engine = ConformalPredictionEngine(alpha=alpha)
-    per_split: List[float] = []
+    per_split: list[float] = []
     for seed in range(splits):
         cal_p, cal_y, tst_p, tst_y = _synthetic_decision_stream(7000 + seed, n_cal, n_test)
         engine.calibrate([1.0 - float(cal_p[i, cal_y[i]]) for i in range(n_cal)], alpha=alpha)
@@ -179,7 +178,7 @@ def _measure_coverage(alpha: float, n_cal: int = 1000, n_test: int = 1000, split
 
 def test_gate2_conformal_coverage():
     print("\n--- GATE 2: Finite-Sample Conformal Prediction Set Coverage ---")
-    results: Dict[float, float] = {}
+    results: dict[float, float] = {}
 
     for alpha in (0.02, 0.05, 0.10):
         mean_cov, lo, hi = _measure_coverage(alpha)
@@ -203,7 +202,7 @@ def test_gate2_conformal_coverage():
 
     # Set semantics: singleton vs ambiguous vs empty C(S). Each operating point needs its
     # own calibrated engine because the conformal quantile sets the inclusion threshold.
-    def _certified(engine_alpha: float, calibration_scores: List[float]):
+    def _certified(engine_alpha: float, calibration_scores: list[float]):
         certifier = ConformalPredictionEngine(alpha=engine_alpha)
         certifier.calibrate(calibration_scores, alpha=engine_alpha)
         return certifier
@@ -228,7 +227,7 @@ def test_gate2_conformal_coverage():
 # GATE 3: Energy-based OOD detection (AUC-ROC)
 # ----------------------------------------------------------------------------------
 
-def _auc_roc(scores: List[float], positive: List[bool]) -> float:
+def _auc_roc(scores: list[float], positive: list[bool]) -> float:
     """Rank-based (Mann-Whitney U) AUC-ROC with average ranks for ties."""
     paired = sorted(zip(scores, positive), key=lambda t: t[0])
     n_pos = sum(1 for _, p in paired if p)
@@ -258,8 +257,8 @@ def test_gate3_energy_ood_auc():
     num_samples = 500
     g = torch.Generator().manual_seed(11)
 
-    energies: List[float] = []
-    labels: List[bool] = []
+    energies: list[float] = []
+    labels: list[bool] = []
 
     # In-distribution: the pointer head concentrates mass on one decisive candidate.
     for _ in range(num_samples):

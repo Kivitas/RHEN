@@ -552,7 +552,7 @@ def test_optim_submodules_are_reachable_as_attributes():
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)
     assert proc.returncode == 0, proc.stderr
     with pytest.raises(AttributeError):
-        importlib.import_module("rhen.optim").no_such_name
+        importlib.import_module("rhen.optim").no_such_name  # noqa: B018
 
 
 def test_grouped_gemm_renormalises_given_router_weights():

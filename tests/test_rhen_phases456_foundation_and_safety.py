@@ -7,21 +7,21 @@ Pillar 5: Agentic Safety (HMAC-SHA256 Cryptographic Action Digests, Dual-Custody
 
 import torch
 
+from agent_tools import ActionStagingEngine
 from config import EOSConfig
 from model import (
     EOSModel,
+    MultiHeadRhenPointerHead,
     MultiLatentAttention,
     SharedExpertFineGrainedMoE,
     StateSpaceMemoryHighway,
-    MultiHeadRhenPointerHead,
 )
-from rhen_packer import get_rhen_packer
 from rhen_loss import (
     compute_ddpo_loss,
     compute_permutation_invariance_loss,
     compute_rhen_multi_task_loss,
 )
-from agent_tools import ActionStagingEngine
+from rhen_packer import get_rhen_packer
 
 
 def test_diff_mla_attention():

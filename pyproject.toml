@@ -43,7 +43,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
-    "pyflakes>=3.0",
+    "ruff>=0.4",
 ]
 tracking = [
     "tensorboard>=2.12",
@@ -87,3 +87,46 @@ py-modules = [
 [tool.setuptools.package-data]
 rhen = ["py.typed", "tokenizer_assets/*"]
 "*" = ["configs/*.json"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+extend-exclude = ["build", "dist", ".eggs", "*.egg-info", ".superpowers", ".git", "__pycache__"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "SIM", "I"]
+# E501: line length is advisory here; ruff format is not used.
+# B905: zip(strict=True) would raise on length mismatch, a runtime change; strict=False is a no-op. Not rewritten.
+# UP045: `Optional[X]` -> `X | None` has only an unsafe fix; --unsafe-fixes is not used.
+# W291/W293: the only fixes are unsafe, and some trailing whitespace sits inside string literals whose content would change.
+ignore = [
+    "E501",
+    # B905: zip(strict=True) would raise on length mismatch, a runtime change; strict=False is a no-op. Not rewritten.
+    "B905",
+    # UP045: `Optional[X]` -> `X | None` has only an unsafe fix; --unsafe-fixes is not used.
+    "UP045",
+    # W291/W293: the only fixes are unsafe, and some trailing whitespace sits inside string literals.
+    "W291", "W293",
+    # SIM1xx: nested-if, try/except/pass, ternary and with-merge rewrites are stylistic. Several sit on
+    # safety paths (abstention, action execution, audit), where restructuring adds review risk for no gain.
+    "SIM101", "SIM102", "SIM103", "SIM105", "SIM108", "SIM115", "SIM117",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Re-export modules: names are imported on purpose so that rhen.rhen and rhen/__init__ keep their public surface.
+"rhen/rhen.py" = ["F401"]
+"rhen/__init__.py" = ["F401", "E402"]
+"optim/*.py" = ["F401", "E402"]
+"eos_research/*.py" = ["F401", "E402"]
+# Imports follow module-level constants or docstring-adjacent setup here; moving them would reorder that setup.
+"rhen/optim/checkpoint.py" = ["E402"]
+"tests/*.py" = ["E402"]
+# Warnings keep their default stacklevel: adding one would move the reported source location.
+"rhen/optim/quantized_kv.py" = ["B028"]
+"rhen/optim/ring_mla.py" = ["B028"]
+"rhen/research/device.py" = ["B028"]
+# These closures are called (or their threads joined) within the iteration that defines them.
+"tests/test_config_legacy_keys.py" = ["B023"]
+"tests/test_overhaul_agent_tools.py" = ["B023"]
+# Percent-format strings in these assertions are kept as written.
+"tests/test_overhaul_library_utils.py" = ["UP031"]

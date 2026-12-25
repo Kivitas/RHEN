@@ -10,35 +10,36 @@ import hashlib
 import json
 import logging
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Union, Tuple
+from typing import Any, Optional
+
 import torch
 
 try:
     from rhen.tokenizer import (
-        STATE_TOKEN,
-        STATE_DIFF_TOKEN,
-        QUESTION_TOKEN,
-        OPTION_START_TOKEN,
-        OPTION_END_TOKEN,
         DECIDE_TOKEN,
-        MULTICHOICE_TOKEN,
-        RANGE_TOKEN,
         EXTRACT_TOKEN,
         LATENT_SLOT_TOKEN,
+        MULTICHOICE_TOKEN,
+        OPTION_END_TOKEN,
+        OPTION_START_TOKEN,
+        QUESTION_TOKEN,
+        RANGE_TOKEN,
+        STATE_DIFF_TOKEN,
+        STATE_TOKEN,
         get_tokenizer,
     )
 except ImportError:
     from tokenizer import (
-        STATE_TOKEN,
-        STATE_DIFF_TOKEN,
-        QUESTION_TOKEN,
-        OPTION_START_TOKEN,
-        OPTION_END_TOKEN,
         DECIDE_TOKEN,
-        MULTICHOICE_TOKEN,
-        RANGE_TOKEN,
         EXTRACT_TOKEN,
         LATENT_SLOT_TOKEN,
+        MULTICHOICE_TOKEN,
+        OPTION_END_TOKEN,
+        OPTION_START_TOKEN,
+        QUESTION_TOKEN,
+        RANGE_TOKEN,
+        STATE_DIFF_TOKEN,
+        STATE_TOKEN,
         get_tokenizer,
     )
 
@@ -99,7 +100,7 @@ def sanitize_delimiter_text(text: str, allow_latent_slots: bool = False) -> str:
     return LATENT_SLOT_TOKEN.join(neutralized)
 
 
-def compute_structural_depth_ids(text: str) -> List[int]:
+def compute_structural_depth_ids(text: str) -> list[int]:
     """
     Assigns an integer depth level (0 to 15) to each line/token based on
     JSON/YAML indentation (e.g. 2 spaces = 1 depth level, clamped to 15).
@@ -124,18 +125,18 @@ def compute_structural_depth_ids(text: str) -> List[int]:
 class PackedBranchMeta:
     """Metadata for a single decision branch packed within a Rhen sequence."""
     question_text: str
-    options: List[str]
+    options: list[str]
     branch_token_len: int
     decide_idx: int  # Absolute sequence index of <|decide|> (query representation h_q)
-    option_end_indices: List[int]  # Absolute sequence indices of each <|/opt|> (option representations h_o)
+    option_end_indices: list[int]  # Absolute sequence indices of each <|/opt|> (option representations h_o)
     num_options: int
     primitive_type: str = "choice"  # 'noul', 'choice', 'score', 'multichoice', 'range', 'extract'
-    metadata: Optional[Dict[str, Any]] = None
+    metadata: Optional[dict[str, Any]] = None
     parent_branch_idx: Optional[int] = None  # For 2D speculative tree branches
     condition_option_idx: Optional[int] = None  # Which option of parent activates this branch
     # Absolute index of each option's <|opt|> token. With option_end_indices it delimits the
     # option's span, which the decision head pools over (None for hand-built metadata).
-    option_start_indices: Optional[List[int]] = None
+    option_start_indices: Optional[list[int]] = None
 
 
 @dataclass
@@ -144,13 +145,13 @@ class PackedRhenSequence:
     input_ids: torch.Tensor  # Shape: (1, seq_len)
     attention_mask: torch.Tensor  # 4D 2D-causal mask: (1, 1, seq_len, seq_len)
     state_length: int
-    branch_lengths: List[int]
-    branches: List[PackedBranchMeta]
-    depth_ids: Optional[List[int]] = None
+    branch_lengths: list[int]
+    branches: list[PackedBranchMeta]
+    depth_ids: Optional[list[int]] = None
     branch_depth_ids: Optional[torch.Tensor] = None
     is_delta: bool = False
-    latent_tensors: Optional[Dict[str, torch.Tensor]] = None
-    latent_slot_indices: Optional[List[int]] = None
+    latent_tensors: Optional[dict[str, torch.Tensor]] = None
+    latent_slot_indices: Optional[list[int]] = None
     is_speculative_tree: bool = False
     position_ids: Optional[torch.Tensor] = None
     # Whether attention_mask / position_ids already isolate options within each branch.
@@ -159,8 +160,8 @@ class PackedRhenSequence:
 
 
 def extract_branch_option_spans(
-    branches: List[PackedBranchMeta],
-) -> List[List[Tuple[int, int]]]:
+    branches: list[PackedBranchMeta],
+) -> list[list[tuple[int, int]]]:
     """Build inclusive per-branch option token spans ``(s_k, span_end_k)``.
 
     Each option span starts at its ``<|opt|>`` token (``option_start_indices[k]``) and
@@ -168,14 +169,14 @@ def extract_branch_option_spans(
     next option's start (``starts[k + 1] - 1``) or the token immediately preceding
     ``<|decide|>`` for the last option.
     """
-    all_spans: List[List[Tuple[int, int]]] = []
+    all_spans: list[list[tuple[int, int]]] = []
     for meta in branches:
         starts = getattr(meta, "option_start_indices", None)
         ends = getattr(meta, "option_end_indices", None)
         if not starts or not ends or len(starts) != len(ends):
             all_spans.append([])
             continue
-        spans: List[Tuple[int, int]] = []
+        spans: list[tuple[int, int]] = []
         num_opts = len(starts)
         for k in range(num_opts):
             s = int(starts[k])
@@ -192,8 +193,8 @@ def extract_branch_option_spans(
 
 def build_isolated_position_ids(
     state_length: int,
-    branch_lengths: List[int],
-    branch_option_spans: List[List[Tuple[int, int]]],
+    branch_lengths: list[int],
+    branch_option_spans: list[list[tuple[int, int]]],
     total_len: int,
     device: Optional[torch.device] = None,
 ) -> torch.Tensor:
@@ -245,7 +246,7 @@ def build_isolated_position_ids(
     return torch.tensor([pos], dtype=torch.long, device=device)
 
 
-def _parse_question_item(item: Any) -> Tuple[str, List[str], str, Optional[Dict[str, Any]]]:
+def _parse_question_item(item: Any) -> tuple[str, list[str], str, Optional[dict[str, Any]]]:
     """Extracts (question_text, options, primitive_type, meta_dict) from diverse question item representations."""
     question_text = ""
     options = []
@@ -335,11 +336,11 @@ class RhenPacker:
         self.tokenizer = tokenizer if tokenizer is not None else get_tokenizer()
         self.max_depth = max_depth
         self.isolate_branch_options = bool(isolate_branch_options)
-        self._opt_token_cache: Dict[str, List[int]] = {}
+        self._opt_token_cache: dict[str, list[int]] = {}
 
     def serialize_state(
         self,
-        state: Union[str, Dict[str, Any], List[Any]],
+        state: str | dict[str, Any] | list[Any],
         allow_latent_slots: bool = False,
     ) -> str:
         """
@@ -363,12 +364,12 @@ class RhenPacker:
     def _encode_branch(
         self,
         item: Any,
-        all_ids: List[int],
-        depth_list: List[int],
+        all_ids: list[int],
+        depth_list: list[int],
         allow_latent_slots: bool = False,
         parent_branch_idx: Optional[int] = None,
         condition_option_idx: Optional[int] = None,
-    ) -> Tuple[PackedBranchMeta, int]:
+    ) -> tuple[PackedBranchMeta, int]:
         question_text, options, primitive_type, meta_dict = _parse_question_item(item)
 
         branch_start_pos = len(all_ids)
@@ -441,9 +442,9 @@ class RhenPacker:
     def _pack_sequence(
         self,
         state_prompt: str,
-        questions_and_options: List[Any],
+        questions_and_options: list[Any],
         is_delta: bool = False,
-        latent_tensors: Optional[Dict[str, torch.Tensor]] = None,
+        latent_tensors: Optional[dict[str, torch.Tensor]] = None,
         device: Optional[torch.device] = None,
         allow_latent_slots: bool = False,
         isolate_branch_options: Optional[bool] = None,
@@ -456,7 +457,7 @@ class RhenPacker:
         state_len = len(state_ids)
 
         # Compute depth_ids for the tokenized state prefix using compute_structural_depth_ids (or zeros)
-        state_depths: List[int] = []
+        state_depths: list[int] = []
         try:
             line_depths = compute_structural_depth_ids(state_prompt)
             lines = state_prompt.splitlines(keepends=True)
@@ -545,7 +546,7 @@ class RhenPacker:
                 )
                 latent_slot_id = None
 
-        latent_slot_indices: Optional[List[int]] = None
+        latent_slot_indices: Optional[list[int]] = None
         if latent_slot_id is not None:
             found_indices = [idx for idx, tid in enumerate(all_ids) if tid == latent_slot_id]
             if found_indices:
@@ -583,11 +584,11 @@ class RhenPacker:
 
     def pack(
         self,
-        state: Union[str, Dict[str, Any], List[Any]],
-        questions_and_options: Optional[List[Any]] = None,
-        latent_tensors: Optional[Dict[str, torch.Tensor]] = None,
+        state: str | dict[str, Any] | list[Any],
+        questions_and_options: Optional[list[Any]] = None,
+        latent_tensors: Optional[dict[str, torch.Tensor]] = None,
         device: Optional[torch.device] = None,
-        questions: Optional[List[Any]] = None,
+        questions: Optional[list[Any]] = None,
         allow_latent_slots: Optional[bool] = None,
         isolate_branch_options: Optional[bool] = None,
         **kwargs: Any,
@@ -681,8 +682,8 @@ class RhenPacker:
         self,
         base_state: Any,
         delta_state: Any,
-        questions: List[Any],
-        latent_tensors: Optional[Dict[str, torch.Tensor]] = None,
+        questions: list[Any],
+        latent_tensors: Optional[dict[str, torch.Tensor]] = None,
         device: Optional[torch.device] = None,
         isolate_branch_options: Optional[bool] = None,
     ) -> PackedRhenSequence:
@@ -739,10 +740,10 @@ class RhenPacker:
 
     def build_speculative_tree_pack(
         self,
-        state: Union[str, Dict[str, Any], List[Any]],
+        state: str | dict[str, Any] | list[Any],
         root_question: Any,
-        speculative_branches: Dict[int, List[Any]],
-        latent_tensors: Optional[Dict[str, torch.Tensor]] = None,
+        speculative_branches: dict[int, list[Any]],
+        latent_tensors: Optional[dict[str, torch.Tensor]] = None,
         device: Optional[torch.device] = None,
     ) -> PackedRhenSequence:
         """
@@ -773,7 +774,7 @@ class RhenPacker:
         state_str = self.serialize_state(state, allow_latent_slots=allow_latent_slots)
         state_prompt = f"{STATE_TOKEN} {state_str}\n"
 
-        if latent_tensors is not None and LATENT_SLOT_TOKEN not in state_str and not (LATENT_SLOT_TOKEN in str(root_question)):
+        if latent_tensors is not None and LATENT_SLOT_TOKEN not in state_str and LATENT_SLOT_TOKEN not in str(root_question):
             num_slots = 0
             for v in latent_tensors.values():
                 if isinstance(v, torch.Tensor):
@@ -792,7 +793,7 @@ class RhenPacker:
         state_ids = self.tokenizer.encode(state_prompt)
         state_len = len(state_ids)
 
-        state_depths: List[int] = []
+        state_depths: list[int] = []
         try:
             line_depths = compute_structural_depth_ids(state_prompt)
             lines = state_prompt.splitlines(keepends=True)
@@ -814,8 +815,8 @@ class RhenPacker:
         all_ids = list(state_ids)
         depth_list = list(state_depths)
 
-        branch_lengths: List[int] = []
-        branch_metas: List[PackedBranchMeta] = []
+        branch_lengths: list[int] = []
+        branch_metas: list[PackedBranchMeta] = []
 
         # 1. Encode Root Question (Branch 0)
         root_meta, root_len = self._encode_branch(
@@ -868,7 +869,7 @@ class RhenPacker:
         if state_len > 0:
             mask[:state_len, :state_len] = 0.0
 
-        branch_spans: List[Tuple[int, int]] = []
+        branch_spans: list[tuple[int, int]] = []
         curr = state_len
         for b_len in branch_lengths:
             branch_spans.append((curr, curr + b_len))
@@ -931,7 +932,7 @@ class RhenPacker:
                 )
                 latent_slot_id = None
 
-        latent_slot_indices: Optional[List[int]] = None
+        latent_slot_indices: Optional[list[int]] = None
         if latent_slot_id is not None:
             found_indices = [idx for idx, tid in enumerate(all_ids) if tid == latent_slot_id]
             if found_indices:

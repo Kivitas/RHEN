@@ -48,8 +48,9 @@ external model weights. They are standalone utilities: nothing here is wired int
 from __future__ import annotations
 
 from collections import Counter, OrderedDict
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Optional
 
 import torch
 import torch.nn.functional as F
@@ -91,7 +92,7 @@ class RLCDReward:
     calibration: float
     margin: float
 
-    def to_dict(self) -> Dict[str, float]:
+    def to_dict(self) -> dict[str, float]:
         return {
             "total": self.total,
             "correctness": self.correctness,
@@ -141,7 +142,7 @@ class RLCDOptimizer:
         if seed is not None:
             self.generator.manual_seed(int(seed))
         self.step_count = 0
-        self.reward_history: List[float] = []
+        self.reward_history: list[float] = []
 
     def compute_reward(
         self,
@@ -192,7 +193,7 @@ class RLCDOptimizer:
         old_logits: Optional[torch.Tensor] = None,
         num_epochs: int = 1,
         logits_fn: Optional[Callable[[], torch.Tensor]] = None,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Perform one or more GRPO / PPO updates on a single decision distribution.
 
@@ -262,7 +263,7 @@ class RLCDOptimizer:
         ).to(logits.device)
 
         # Score the group against the reference / rollout distribution.
-        rewards: List[RLCDReward] = []
+        rewards: list[RLCDReward] = []
         ref_probs_list = ref_probs.tolist()
         for g in group.tolist():
             rewards.append(self.compute_reward(ref_probs_list, g, label_index))
@@ -398,7 +399,7 @@ class DurationThresholdingHead(torch.nn.Module):
         self,
         hidden: torch.Tensor,
         min_loops: int = 1,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Compute a halting plan for a batch of branches.
 
@@ -447,7 +448,7 @@ def _jaccard(a: frozenset, b: frozenset) -> float:
 
 def _balanced_clusters(
     options: Sequence[Any], num_groups: int, max_iterations: int = 10
-) -> Tuple[List[List[int]], List[int]]:
+) -> tuple[list[list[int]], list[int]]:
     """
     Deterministic, balanced k-medoids over character-trigram similarity.
 
@@ -479,8 +480,8 @@ def _balanced_clusters(
         seeds.append(nxt)
         nearest = [max(nearest[i], _jaccard(feats[i], feats[nxt])) for i in range(k)]
 
-    def assign(medoids: List[int]) -> List[List[int]]:
-        clusters: List[List[int]] = [[m] for m in medoids]
+    def assign(medoids: list[int]) -> list[list[int]]:
+        clusters: list[list[int]] = [[m] for m in medoids]
         owner = [-1] * k
         for j, m in enumerate(medoids):
             owner[m] = j
@@ -495,7 +496,7 @@ def _balanced_clusters(
                 owner[i] = j
         return [sorted(c) for c in clusters]
 
-    def medoid_of(cluster: List[int]) -> int:
+    def medoid_of(cluster: list[int]) -> int:
         return max(
             cluster,
             key=lambda m: (sum(_jaccard(feats[m], feats[n]) for n in cluster), -m),
@@ -566,11 +567,11 @@ class HierarchicalChoiceRouter:
         self.num_groups = max(2, int(num_groups))
         self.flat_threshold = int(flat_threshold)
         self.seed = seed
-        self._partition_cache: "OrderedDict[Tuple[int, Tuple[str, ...]], Tuple[List[List[int]], List[int]]]" = (
+        self._partition_cache: OrderedDict[tuple[int, tuple[str, ...]], tuple[list[list[int]], list[int]]] = (
             OrderedDict()
         )
 
-    def _partition(self, options: Sequence[str]) -> Tuple[List[List[int]], List[int]]:
+    def _partition(self, options: Sequence[str]) -> tuple[list[list[int]], list[int]]:
         """
         Return ``(clusters, medoids)`` for ``options``, computing them at most once per option list.
 
@@ -588,7 +589,7 @@ class HierarchicalChoiceRouter:
                 cache.popitem(last=False)
         return [list(c) for c in clusters], list(medoids)
 
-    def build_clusters(self, options: Sequence[str]) -> List[List[int]]:
+    def build_clusters(self, options: Sequence[str]) -> list[list[int]]:
         """
         Deterministically partition option indices into ``num_groups`` clusters.
 
@@ -611,7 +612,7 @@ class HierarchicalChoiceRouter:
         self,
         options: Sequence[str],
         score_fn: Optional[Any] = None,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Select an option via coarse-to-fine scoring.
 
@@ -694,7 +695,7 @@ class HierarchicalChoiceRouter:
         }
 
     @staticmethod
-    def _lexical_score(options: Sequence[str]) -> List[float]:
+    def _lexical_score(options: Sequence[str]) -> list[float]:
         """
         Deterministic fallback scorer (no model required).
 
@@ -705,7 +706,7 @@ class HierarchicalChoiceRouter:
         if not options:
             return []
         corpus_tokens = set(" ".join(options).lower().split())
-        scores: List[float] = []
+        scores: list[float] = []
         for opt in options:
             tokens = set(str(opt).lower().split())
             if not tokens:
@@ -745,8 +746,8 @@ class OODRegressionGuard:
         self.tolerance = float(tolerance)
         self.min_examples = int(min_examples)
         self.seed = int(seed)
-        self.baseline: Optional[Dict[str, Any]] = None
-        self.history: List[Dict[str, Any]] = []
+        self.baseline: Optional[dict[str, Any]] = None
+        self.history: list[dict[str, Any]] = []
 
     @staticmethod
     def optimal_action_accuracy(
@@ -764,7 +765,7 @@ class OODRegressionGuard:
         predictions: Sequence[Any],
         labels: Sequence[Any],
         name: str = "baseline",
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Record the reference scoreboard future candidates must not degrade."""
         accuracy = self.optimal_action_accuracy(predictions, labels)
         self.baseline = {
@@ -779,7 +780,7 @@ class OODRegressionGuard:
         predictions: Sequence[Any],
         labels: Sequence[Any],
         name: str = "candidate",
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Score a candidate and decide whether it is admissible.
 
@@ -841,7 +842,7 @@ class EvidenceRecord:
     detail: str
     seed: int
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "scenario": self.scenario,
             "role": self.role,
@@ -871,7 +872,7 @@ class EvidenceVerificationLattice:
 
     def __init__(self, seed: int = 0) -> None:
         self.seed = int(seed)
-        self.records: List[EvidenceRecord] = []
+        self.records: list[EvidenceRecord] = []
 
     def observe(
         self,
@@ -955,10 +956,10 @@ class EvidenceVerificationLattice:
         self.records.append(record)
         return record
 
-    def report(self) -> Dict[str, Any]:
+    def report(self) -> dict[str, Any]:
         """Aggregate the lattice into a reproducibility report."""
-        by_role: Dict[str, int] = {role: 0 for role in self.ROLES}
-        passed_by_role: Dict[str, int] = {role: 0 for role in self.ROLES}
+        by_role: dict[str, int] = {role: 0 for role in self.ROLES}
+        passed_by_role: dict[str, int] = {role: 0 for role in self.ROLES}
         for r in self.records:
             by_role[r.role] = by_role.get(r.role, 0) + 1
             if r.passed:
@@ -997,7 +998,7 @@ class MultilingualDecisionRouter:
     """
 
     # Compact script ranges; deliberately coarse (script family, not language).
-    SCRIPT_RANGES: List[Tuple[int, int, str]] = [
+    SCRIPT_RANGES: list[tuple[int, int, str]] = [
         (0x0250, 0x02AF, "latin"),
         (0x0370, 0x03FF, "greek"),
         (0x0400, 0x052F, "cyrillic"),
@@ -1045,20 +1046,20 @@ class MultilingualDecisionRouter:
 
     # Latin-script stopword signatures, in tie-break order. The language with the
     # most matching tokens wins; English wins any tie it is part of.
-    STOPWORDS: List[Tuple[str, frozenset]] = [
-        ("de", frozenset("der die das und nicht einen ist sind ein eine mit für".split())),
-        ("fr", frozenset("le les une est des pour avec".split())),
-        ("es", frozenset("el los las del que por para con esta como servidor".split())),
-        ("pt", frozenset("o uma nao não isso faço dos em como pelo manutencao manutenção esta servidor".split())),
-        ("it", frozenset("il che per non sono della gli errore favore aiuto".split())),
-        ("nl", frozenset("het een niet van zijn voor".split())),
-        ("en", frozenset("the and if of are this that with when not be has per".split())),
+    STOPWORDS: list[tuple[str, frozenset]] = [
+        ("de", frozenset(["der", "die", "das", "und", "nicht", "einen", "ist", "sind", "ein", "eine", "mit", "für"])),
+        ("fr", frozenset(["le", "les", "une", "est", "des", "pour", "avec"])),
+        ("es", frozenset(["el", "los", "las", "del", "que", "por", "para", "con", "esta", "como", "servidor"])),
+        ("pt", frozenset(["o", "uma", "nao", "não", "isso", "faço", "dos", "em", "como", "pelo", "manutencao", "manutenção", "esta", "servidor"])),
+        ("it", frozenset(["il", "che", "per", "non", "sono", "della", "gli", "errore", "favore", "aiuto"])),
+        ("nl", frozenset(["het", "een", "niet", "van", "zijn", "voor"])),
+        ("en", frozenset(["the", "and", "if", "of", "are", "this", "that", "with", "when", "not", "be", "has", "per"])),
     ]
 
     def __init__(self) -> None:
-        self.detection_history: List[Dict[str, Any]] = []
+        self.detection_history: list[dict[str, Any]] = []
 
-    def detect_script(self, text: str) -> Dict[str, Any]:
+    def detect_script(self, text: str) -> dict[str, Any]:
         """
         Classify the dominant writing system of ``text``.
 
@@ -1127,8 +1128,8 @@ class MultilingualDecisionRouter:
     def route(
         self,
         text: str,
-        calibration_profiles: Optional[Dict[str, Dict[str, float]]] = None,
-    ) -> Dict[str, Any]:
+        calibration_profiles: Optional[dict[str, dict[str, float]]] = None,
+    ) -> dict[str, Any]:
         """
         Route a decision by detected language and return its calibration profile.
 
@@ -1149,7 +1150,7 @@ class MultilingualDecisionRouter:
         # language's calibration; fall back to the neutral profile instead.
         profile_key = language if confidence >= 0.5 else "default"
 
-        profile: Dict[str, float] = {"temperature": 1.0, "alpha": 0.05}
+        profile: dict[str, float] = {"temperature": 1.0, "alpha": 0.05}
         profiles = calibration_profiles or {}
         custom = profile_key in profiles
         if custom:

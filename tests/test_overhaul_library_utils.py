@@ -11,7 +11,6 @@ from rhen.forecasting import NaiveQuantileForecaster
 from rhen.rhen_chunker import SemanticBoundaryChunker, find_fenced_blocks
 from rhen.rhen_credit import TrajectoryGraph, fit_boptr
 
-
 # -- P5: chunker budget and overlap ------------------------------------------------
 
 def _assert_budget(text, budget, overlap):

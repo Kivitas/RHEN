@@ -12,19 +12,25 @@ Validates the core architectural pillars:
 
 import torch
 
+from agent_tools import ActionCard, ActionStagingEngine
 from config import EOSConfig
+from context_builder import ContextBuilder
+from meta_cognitive_monitor import MetaCognitiveMonitor
 from model import EOSModel, MultiHeadRhenPointerHead
 from optim.rhen_mask import Rhen2DBranchMask
-from rhen_packer import get_rhen_packer
 from rhen import (
-    RhenEngine, AdvancedRhenEngine,
-    Noul, Choice, Score,
-    NoulResult, ChoiceResult, ScoreResult, CascadeResult,
+    AdvancedRhenEngine,
+    CascadeResult,
+    Choice,
+    ChoiceResult,
+    Noul,
+    NoulResult,
+    RhenEngine,
+    Score,
+    ScoreResult,
 )
 from rhen_loss import compute_rhen_multi_task_loss
-from meta_cognitive_monitor import MetaCognitiveMonitor
-from agent_tools import ActionCard, ActionStagingEngine
-from context_builder import ContextBuilder
+from rhen_packer import get_rhen_packer
 from unified_orchestrator import UnifiedAIOrchestrator
 
 

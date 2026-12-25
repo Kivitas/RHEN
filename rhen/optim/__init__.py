@@ -1,11 +1,12 @@
 import logging
+from typing import Any
 
 import torch
-from typing import Any
-from rhen.optim.grouped_gemm import GroupedGEMMWrapper, create_grouped_gemm_moe
+
 from rhen.optim.checkpoint import CheckpointedRecurrentCore
-from rhen.optim.mup import RecurrentMuP, create_mup_config, apply_mup_init
 from rhen.optim.fused_swiglu import FusedSwiGLUModule, create_fused_swiglu
+from rhen.optim.grouped_gemm import GroupedGEMMWrapper, create_grouped_gemm_moe
+from rhen.optim.mup import RecurrentMuP, apply_mup_init, create_mup_config
 
 logger = logging.getLogger(__name__)
 

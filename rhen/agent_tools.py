@@ -37,8 +37,9 @@ import os
 import threading
 import time
 import uuid
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, fields
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Optional
 
 
 def _robust_serialize_value(val: Any) -> Any:
@@ -76,18 +77,18 @@ def _robust_serialize_value(val: Any) -> Any:
         return [_robust_serialize_value(v) for v in val]
     return str(val)
 
-RISK_TIERS: Tuple[str, ...] = ("low", "medium", "high", "critical")
-ACTION_TYPES: Tuple[str, ...] = ("execute", "query", "notify", "escalate", "stage")
+RISK_TIERS: tuple[str, ...] = ("low", "medium", "high", "critical")
+ACTION_TYPES: tuple[str, ...] = ("execute", "query", "notify", "escalate", "stage")
 
 # Permissions every card of a tier must hold. Caller-supplied requirements are unioned
 # on top of these and can never remove them.
-_TIER_DEFAULT_PERMISSIONS: Dict[str, Tuple[str, ...]] = {
+_TIER_DEFAULT_PERMISSIONS: dict[str, tuple[str, ...]] = {
     "low": ("query", "read"),
     "medium": ("execute", "write"),
     "high": ("execute_privileged", "write"),
     "critical": ("execute_privileged", "write"),
 }
-_DEFAULT_GRANTED_PERMISSIONS: Tuple[str, ...] = (
+_DEFAULT_GRANTED_PERMISSIONS: tuple[str, ...] = (
     "read", "write", "execute", "query", "stage", "notify", "execute_privileged",
 )
 
@@ -103,8 +104,8 @@ _CONFIDENCE_SCALE = 1_000_000  # confidence is committed at 6 decimal places
 _LEAF_DOMAIN = b"\x00"
 _NODE_DOMAIN = b"\x01"
 _ROOT_DOMAIN = b"\x02"
-_LEDGER_EVENTS: Tuple[str, ...] = ("stage", "approve", "execute", "reject")
-_STATUS_TO_LEDGER_EVENT: Dict[str, str] = {
+_LEDGER_EVENTS: tuple[str, ...] = ("stage", "approve", "execute", "reject")
+_STATUS_TO_LEDGER_EVENT: dict[str, str] = {
     "staged": "stage",
     "approved": "approve",
     "executed": "execute",
@@ -117,7 +118,7 @@ _STATUS_TO_LEDGER_EVENT: Dict[str, str] = {
 _CANONICAL_JSON_KWARGS = {"sort_keys": True, "separators": (",", ":"), "ensure_ascii": False, "allow_nan": False}
 
 
-def _require_canonical_json(value: Any, path: str = "payload", _stack: Optional[Set[int]] = None) -> None:
+def _require_canonical_json(value: Any, path: str = "payload", _stack: Optional[set[int]] = None) -> None:
     """Raise TypeError unless ``value`` is plain JSON data (no sets, bytes, objects, cycles, NaN)."""
     if value is None or isinstance(value, (bool, int, str)):
         return
@@ -221,9 +222,9 @@ def _check_tier_and_type(risk_tier: Any, action_type: Any) -> None:
         raise ValueError(f"action_type must be one of {ACTION_TYPES} (case-sensitive), got {action_type!r}")
 
 
-def _effective_permissions(risk_tier: str, requested: Any) -> List[str]:
+def _effective_permissions(risk_tier: str, requested: Any) -> list[str]:
     """Tier defaults UNION caller-supplied requirements. A caller can only add to them."""
-    extra: Set[str] = set()
+    extra: set[str] = set()
     if requested is not None:
         if not isinstance(requested, (list, tuple, set, frozenset)):
             raise ValueError("required_permissions must be a list of permission names")
@@ -234,7 +235,7 @@ def _effective_permissions(risk_tier: str, requested: Any) -> List[str]:
     return sorted(set(_TIER_DEFAULT_PERMISSIONS[risk_tier]) | extra)
 
 
-def _permission_set(granted: Any, name: str = "granted_permissions") -> Set[str]:
+def _permission_set(granted: Any, name: str = "granted_permissions") -> set[str]:
     """Validate a list of permission names. A bare string is refused, not split into chars."""
     if isinstance(granted, (str, bytes)) or not isinstance(granted, (list, tuple, set, frozenset)):
         raise TypeError(f"{name} must be a list of permission names, got {type(granted).__name__}")
@@ -272,7 +273,7 @@ class InMemoryExecutedIdStore(ExecutedIdStore):
     """
 
     def __init__(self) -> None:
-        self._ids: Set[str] = set()
+        self._ids: set[str] = set()
         self._lock = threading.Lock()
 
     def seen(self, card_id: str) -> bool:
@@ -367,10 +368,10 @@ def _finite_or_none(value: Any) -> Optional[float]:
     return None
 
 
-def _derive_decision_certificate(decision_result: Any, metadata: Dict[str, Any]) -> Dict[str, Any]:
+def _derive_decision_certificate(decision_result: Any, metadata: dict[str, Any]) -> dict[str, Any]:
     """Build a certificate from a decision result and staging metadata. Fails closed."""
     abstained = False
-    reasons: List[str] = []
+    reasons: list[str] = []
     verdict_name: Optional[str] = None
     free_energy = None
 
@@ -422,7 +423,7 @@ def _derive_decision_certificate(decision_result: Any, metadata: Dict[str, Any])
     }
 
 
-def _check_explicit_certificate(certificate: Any) -> Dict[str, Any]:
+def _check_explicit_certificate(certificate: Any) -> dict[str, Any]:
     if not isinstance(certificate, dict):
         raise TypeError(f"decision_certificate must be a dict, got {type(certificate).__name__}")
     _require_canonical_json(certificate, "decision_certificate")
@@ -444,9 +445,9 @@ def _check_explicit_certificate(certificate: Any) -> Dict[str, Any]:
 
 def build_decision_certificate(
     decision_result: Any = None,
-    metadata: Optional[Dict[str, Any]] = None,
-    explicit: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    metadata: Optional[dict[str, Any]] = None,
+    explicit: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
     """Return the decision certificate ``stage_action`` would sign (see the shape above)."""
     certificate = _derive_decision_certificate(decision_result, metadata or {})
     if explicit is not None:
@@ -470,22 +471,22 @@ class ActionCard:
     persona: str = "DefaultAgent"
     risk_tier: str = "medium"  # "low", "medium", "high", "critical"
     action_type: str = "execute"  # "execute", "query", "notify", "escalate", "stage"
-    payload: Dict[str, Any] = field(default_factory=dict)
+    payload: dict[str, Any] = field(default_factory=dict)
     status: str = "staged"  # "staged", "approved", "rejected", "executed", "failed"
     confidence: float = 0.5
-    required_permissions: List[str] = field(default_factory=list)
-    verification_checks: List[Dict[str, Any]] = field(default_factory=list)
-    execution_result: Optional[Dict[str, Any]] = None
+    required_permissions: list[str] = field(default_factory=list)
+    verification_checks: list[dict[str, Any]] = field(default_factory=list)
+    execution_result: Optional[dict[str, Any]] = None
     timestamp: float = field(default_factory=time.time)
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
     signature: Optional[str] = None  # HMAC-SHA256 signature
     cosigner_agent_id: Optional[str] = None  # Dual-custody co-signer
     cosigner_signature: Optional[str] = None  # Co-signer HMAC-SHA256 signature
     # Signed (eos-action-v3) record of the decision's abstention verdict and conformal set.
     # None marks a legacy eos-action-v2 card, which can never pass the critical tier.
-    decision_certificate: Optional[Dict[str, Any]] = None
+    decision_certificate: Optional[dict[str, Any]] = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Convert action card to dictionary format."""
         return {
             "id": self.id,
@@ -512,7 +513,7 @@ class ActionCard:
         return json.dumps(self.to_dict(), indent=indent)
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "ActionCard":
+    def from_dict(cls, data: dict[str, Any]) -> "ActionCard":
         """Instantiate ActionCard from dictionary."""
         kwargs = dict(data)
         valid_fields = {f.name for f in fields(cls)}
@@ -587,7 +588,7 @@ class MerkleInclusionPath(list):
 
     def __init__(
         self,
-        steps: Sequence[Dict[str, str]] = (),
+        steps: Sequence[dict[str, str]] = (),
         leaf_count: Optional[int] = None,
         leaf_index: Optional[int] = None,
     ) -> None:
@@ -596,7 +597,7 @@ class MerkleInclusionPath(list):
         self.leaf_index = leaf_index
 
 
-def _merkle_level_sizes(leaf_count: int) -> List[int]:
+def _merkle_level_sizes(leaf_count: int) -> list[int]:
     """Node count of every level, leaves first, for a tree that promotes odd nodes."""
     sizes = [leaf_count]
     while sizes[-1] > 1:
@@ -634,7 +635,7 @@ def _merkle_index_from_directions(directions: Sequence[str], leaf_count: int) ->
     return index
 
 
-def _agreed_int(values: Sequence[Any], minimum: int) -> Tuple[bool, Optional[int]]:
+def _agreed_int(values: Sequence[Any], minimum: int) -> tuple[bool, Optional[int]]:
     """``(ok, value)`` for the non-None entries: all must be the same int >= ``minimum``."""
     present = [v for v in values if v is not None]
     for value in present:
@@ -666,18 +667,18 @@ class MerkleActionLedger:
     """
 
     def __init__(self):
-        self.leaves: List[str] = []  # hex leaf hashes, in append order
-        self.events: List[str] = []  # lifecycle event recorded by each leaf
-        self.cards: List[ActionCard] = []
-        self.tree_levels: List[List[str]] = []
+        self.leaves: list[str] = []  # hex leaf hashes, in append order
+        self.events: list[str] = []  # lifecycle event recorded by each leaf
+        self.cards: list[ActionCard] = []
+        self.tree_levels: list[list[str]] = []
         self._lock = threading.RLock()
 
-    def __getstate__(self) -> Dict[str, Any]:
+    def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
         state.pop("_lock", None)
         return state
 
-    def __setstate__(self, state: Dict[str, Any]) -> None:
+    def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
         self._lock = threading.RLock()
 
@@ -788,7 +789,7 @@ class MerkleActionLedger:
                 parent.append(value)
             i += 1
 
-    def record_event(self, card: ActionCard, event: str) -> Dict[str, Any]:
+    def record_event(self, card: ActionCard, event: str) -> dict[str, Any]:
         """Append one lifecycle event for ``card`` and return its leaf and the new root.
 
         Args:
@@ -810,7 +811,7 @@ class MerkleActionLedger:
                 "merkle_root": self.get_merkle_root(),
             }
 
-    def append_action(self, card: ActionCard) -> Dict[str, Any]:
+    def append_action(self, card: ActionCard) -> dict[str, Any]:
         """Record the card's current state. The ledger event is derived from its status."""
         event = _STATUS_TO_LEDGER_EVENT.get(card.status)
         if event is None:
@@ -824,7 +825,7 @@ class MerkleActionLedger:
                 return hashlib.sha256(_ROOT_DOMAIN + b"0").hexdigest()
             return self._root_hash(self.tree_levels[-1][0], len(self.leaves))
 
-    def generate_inclusion_proof(self, leaf_index: int) -> Dict[str, Any]:
+    def generate_inclusion_proof(self, leaf_index: int) -> dict[str, Any]:
         """Sibling path from a leaf to the root, plus the leaf count the root commits to."""
         if isinstance(leaf_index, bool) or not isinstance(leaf_index, int):
             raise TypeError("leaf_index must be an int")
@@ -857,7 +858,7 @@ class MerkleActionLedger:
     def verify_inclusion_proof(
         self,
         leaf_hash: str,
-        proof: Union[List[Dict[str, str]], Dict[str, Any]],
+        proof: list[dict[str, str]] | dict[str, Any],
         expected_root: str,
         leaf_count: Optional[int] = None,
         leaf_index: Optional[int] = None,
@@ -922,7 +923,7 @@ class MerkleActionLedger:
         self,
         card: ActionCard,
         event: str,
-        proof: Union[List[Dict[str, str]], Dict[str, Any]],
+        proof: list[dict[str, str]] | dict[str, Any],
         expected_root: str,
         leaf_count: Optional[int] = None,
         leaf_index: Optional[int] = None,
@@ -950,18 +951,18 @@ class BFTConsensusEngine:
 
     def __init__(
         self,
-        registered_agents: Optional[Dict[str, Union[bytes, str]]] = None,
+        registered_agents: Optional[dict[str, bytes | str]] = None,
         required_quorum_ratio: float = 0.67,
     ):
         ratio = float(required_quorum_ratio)
         if not math.isfinite(ratio) or not 0.0 < ratio <= 1.0:
             raise ValueError("required_quorum_ratio must be in (0, 1]")
-        self.registered_agents: Dict[str, bytes] = {}
+        self.registered_agents: dict[str, bytes] = {}
         for agent_id, key in (registered_agents or {}).items():
             self.register_agent(agent_id, key)
         self.required_quorum_ratio = ratio
 
-    def register_agent(self, agent_id: str, secret_key: Union[bytes, str]) -> None:
+    def register_agent(self, agent_id: str, secret_key: bytes | str) -> None:
         """Register or update an agent's secret key for BFT quorum consensus."""
         if not isinstance(agent_id, str) or not agent_id:
             raise ValueError("BFT agent id must be a non-empty string")
@@ -972,7 +973,7 @@ class BFTConsensusEngine:
         card: ActionCard,
         voter_agent_id: str,
         vote: bool,
-        secret_key: Union[bytes, str],
+        secret_key: bytes | str,
     ) -> str:
         """HMAC digest binding one voter's decision to one signed card revision."""
         material = json.dumps(
@@ -994,8 +995,8 @@ class BFTConsensusEngine:
         card: ActionCard,
         voter_agent_id: str,
         vote: bool,
-        secret_key: Union[bytes, str],
-    ) -> Dict[str, Any]:
+        secret_key: bytes | str,
+    ) -> dict[str, Any]:
         """Sign one voter's decision for this card revision. ``vote`` must be a bool."""
         if not isinstance(vote, bool):
             raise TypeError("vote must be a bool")
@@ -1008,7 +1009,7 @@ class BFTConsensusEngine:
             "timestamp": time.time(),
         }
 
-    def _verified_ballot(self, card: ActionCard, ballot: Any) -> Optional[Tuple[str, bool]]:
+    def _verified_ballot(self, card: ActionCard, ballot: Any) -> Optional[tuple[str, bool]]:
         """Return ``(voter, vote)`` for a well-formed ballot signed by its registered key, else None."""
         if not isinstance(ballot, dict):
             return None
@@ -1031,7 +1032,7 @@ class BFTConsensusEngine:
         self,
         card: ActionCard,
         ballots: Any,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Counts distinct registered voters whose ballots verify and vote yes.
 
@@ -1042,8 +1043,8 @@ class BFTConsensusEngine:
         """
         n_total = len(self.registered_agents)
         quorum_threshold = max(1, math.ceil(self.required_quorum_ratio * n_total - 1e-6))
-        affirmative_voters: List[str] = []
-        seen_voters: Set[str] = set()
+        affirmative_voters: list[str] = []
+        seen_voters: set[str] = set()
 
         for ballot in (ballots if isinstance(ballots, (list, tuple)) else []):
             parsed = self._verified_ballot(card, ballot)
@@ -1097,9 +1098,9 @@ class ActionStagingEngine:
 
     def __init__(
         self,
-        default_granted_permissions: Optional[List[str]] = None,
+        default_granted_permissions: Optional[list[str]] = None,
         secret_key: Optional[bytes] = None,
-        registered_bft_agents: Optional[Dict[str, bytes]] = None,
+        registered_bft_agents: Optional[dict[str, bytes]] = None,
         ephemeral_key: bool = False,
         max_card_age_s: Optional[float] = DEFAULT_MAX_CARD_AGE_S,
         executed_id_store: Optional[Any] = None,
@@ -1132,16 +1133,16 @@ class ActionStagingEngine:
         self.executed_id_store = _check_executed_id_store(executed_id_store)
         # One re-entrant lock guards every state transition. Executors run outside it.
         self._lock = threading.RLock()
-        self.staged_cards: Dict[str, ActionCard] = {}
-        self.history: List[ActionCard] = []
+        self.staged_cards: dict[str, ActionCard] = {}
+        self.history: list[ActionCard] = []
         # Dual-custody registry: a co-signer must be registered here before it can sign.
         # Nothing is provisioned on first use.
-        self.trusted_cosigners: Dict[str, bytes] = {}
-        self._seen_ids: Set[str] = set()  # every id ever staged; ids are never reused
+        self.trusted_cosigners: dict[str, bytes] = {}
+        self._seen_ids: set[str] = set()  # every id ever staged; ids are never reused
         # card id -> signature at its last passing preflight. Approval requires a match.
-        self._preflight_passed: Dict[str, str] = {}
+        self._preflight_passed: dict[str, str] = {}
         # card id -> narrowed grant from preflight/execute calls. It only ever shrinks.
-        self._card_grants: Dict[str, Set[str]] = {}
+        self._card_grants: dict[str, set[str]] = {}
 
         # Cryptographic Merkle Action Ledger & Multi-Agent BFT Consensus
         self.merkle_ledger = MerkleActionLedger()
@@ -1164,7 +1165,7 @@ class ActionStagingEngine:
             raise ValueError(f"{_ENV_SIGNING_KEY} must be at least {_MIN_KEY_BYTES} bytes")
         return key
 
-    def register_cosigner_agent(self, agent_id: str, cosigner_key: Union[bytes, str]) -> None:
+    def register_cosigner_agent(self, agent_id: str, cosigner_key: bytes | str) -> None:
         """Pre-register a secondary agent's key for dual-custody co-signing (out of band)."""
         if not isinstance(agent_id, str) or not agent_id:
             raise ValueError("co-signer id must be a non-empty string")
@@ -1244,7 +1245,7 @@ class ActionStagingEngine:
         self,
         card: ActionCard,
         cosigner_agent_id: str,
-        cosigner_key: Union[bytes, str],
+        cosigner_key: bytes | str,
     ) -> str:
         """Bind a secondary agent's co-signature to one card revision.
 
@@ -1318,13 +1319,13 @@ class ActionStagingEngine:
         self,
         decision_result: Any,
         action_type: str = "execute",
-        payload: Optional[Dict[str, Any]] = None,
+        payload: Optional[dict[str, Any]] = None,
         title: Optional[str] = None,
         persona: str = "DefaultAgent",
         risk_tier: Optional[str] = None,
-        required_permissions: Optional[List[str]] = None,
-        metadata: Optional[Dict[str, Any]] = None,
-        decision_certificate: Optional[Dict[str, Any]] = None,
+        required_permissions: Optional[list[str]] = None,
+        metadata: Optional[dict[str, Any]] = None,
+        decision_certificate: Optional[dict[str, Any]] = None,
     ) -> ActionCard:
         """Stage a new Action Card derived from a decision result and record it in the Merkle ledger.
 
@@ -1355,13 +1356,13 @@ class ActionStagingEngine:
         self,
         decision_result: Any,
         action_type: str,
-        payload: Optional[Dict[str, Any]],
+        payload: Optional[dict[str, Any]],
         title: Optional[str],
         persona: str,
         risk_tier: Optional[str],
-        required_permissions: Optional[List[str]],
-        metadata: Optional[Dict[str, Any]],
-        decision_certificate: Optional[Dict[str, Any]],
+        required_permissions: Optional[list[str]],
+        metadata: Optional[dict[str, Any]],
+        decision_certificate: Optional[dict[str, Any]],
     ) -> ActionCard:
         if action_type not in ACTION_TYPES:
             raise ValueError(f"action_type must be one of {ACTION_TYPES} (case-sensitive), got {action_type!r}")
@@ -1490,8 +1491,8 @@ class ActionStagingEngine:
     def verify_action(
         self,
         card: ActionCard,
-        granted_permissions: Optional[List[str]] = None,
-    ) -> Tuple[bool, List[str]]:
+        granted_permissions: Optional[list[str]] = None,
+    ) -> tuple[bool, list[str]]:
         """Run preflight checks against an Action Card and store them in ``card.verification_checks``.
 
         Permissions are the card's requirements plus its tier defaults, checked against the
@@ -1515,10 +1516,10 @@ class ActionStagingEngine:
     def _verify_locked(
         self,
         card: ActionCard,
-        granted_permissions: Optional[List[str]],
-    ) -> Tuple[bool, List[str]]:
-        checks: List[Dict[str, Any]] = []
-        error_messages: List[str] = []
+        granted_permissions: Optional[list[str]],
+    ) -> tuple[bool, list[str]]:
+        checks: list[dict[str, Any]] = []
+        error_messages: list[str] = []
 
         def record(name: str, passed: bool, message: str, **extra: Any) -> None:
             checks.append({"name": name, "passed": bool(passed), "message": message, **extra})
@@ -1684,7 +1685,7 @@ class ActionStagingEngine:
         card.verification_checks = checks
         return (not error_messages), error_messages
 
-    def _freshness(self, card: ActionCard) -> Tuple[bool, str]:
+    def _freshness(self, card: ActionCard) -> tuple[bool, str]:
         stamp = card.timestamp
         if not _is_number(stamp) or not math.isfinite(stamp):
             return False, "Card timestamp is not a finite number"
@@ -1699,7 +1700,7 @@ class ActionStagingEngine:
         return True, f"Card age {max(age, 0.0):.0f}s is within the {self.max_card_age_s:.0f}s maximum"
 
     @staticmethod
-    def _abstention_gate(card: ActionCard) -> Tuple[bool, str]:
+    def _abstention_gate(card: ActionCard) -> tuple[bool, str]:
         certificate = card.decision_certificate
         if certificate is None:
             return True, "Legacy eos-action-v2 card: no decision certificate, no abstention recorded"
@@ -1715,7 +1716,7 @@ class ActionStagingEngine:
         return False, "Decision certificate has no valid abstention marker"
 
     @staticmethod
-    def _conformal_gate(card: ActionCard) -> Tuple[bool, str]:
+    def _conformal_gate(card: ActionCard) -> tuple[bool, str]:
         certificate = card.decision_certificate
         if certificate is None:
             return False, "Critical actions require a signed decision certificate (eos-action-v3); legacy card has none"
@@ -1736,9 +1737,9 @@ class ActionStagingEngine:
     def preflight_verification(
         self,
         card_id: str,
-        granted_permissions: Optional[List[str]] = None,
-        ballots: Optional[List[Dict[str, Any]]] = None,
-    ) -> Dict[str, Any]:
+        granted_permissions: Optional[list[str]] = None,
+        ballots: Optional[list[dict[str, Any]]] = None,
+    ) -> dict[str, Any]:
         """Run preflight verification on a staged Action Card by card ID.
 
         A pass sets the card to approved and binds that approval to the card's current
@@ -1757,9 +1758,9 @@ class ActionStagingEngine:
     def _preflight_locked(
         self,
         card_id: str,
-        granted_permissions: Optional[List[str]],
-        ballots: Optional[List[Dict[str, Any]]],
-    ) -> Dict[str, Any]:
+        granted_permissions: Optional[list[str]],
+        ballots: Optional[list[dict[str, Any]]],
+    ) -> dict[str, Any]:
         card = self.staged_cards.get(card_id)
         if card is None:
             raise KeyError(f"ActionCard with id '{card_id}' not found in staged pool.")
@@ -1802,8 +1803,8 @@ class ActionStagingEngine:
         card_id: str,
         voter_agent_id: str,
         vote: bool,
-        secret_key: Union[bytes, str],
-    ) -> Dict[str, Any]:
+        secret_key: bytes | str,
+    ) -> dict[str, Any]:
         """Collect and register a BFT ballot for a staged card.
 
         The voter must be registered with the BFT engine and must present the registered key.
@@ -1816,8 +1817,8 @@ class ActionStagingEngine:
         card_id: str,
         voter_agent_id: str,
         vote: bool,
-        secret_key: Union[bytes, str],
-    ) -> Dict[str, Any]:
+        secret_key: bytes | str,
+    ) -> dict[str, Any]:
         card = self.staged_cards.get(card_id)
         if card is None:
             raise KeyError(f"ActionCard with id '{card_id}' not found in staged pool.")
@@ -1882,9 +1883,9 @@ class ActionStagingEngine:
     def execute_action(
         self,
         card_id: str,
-        executor_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+        executor_fn: Optional[Callable[[dict[str, Any]], dict[str, Any]]] = None,
         bypass_verification: bool = False,
-        granted_permissions: Optional[List[str]] = None,
+        granted_permissions: Optional[list[str]] = None,
         require_approval: bool = False,
     ) -> ActionCard:
         """Execute a staged Action Card.
@@ -1937,9 +1938,9 @@ class ActionStagingEngine:
         self,
         card_id: str,
         bypass_verification: bool,
-        granted_permissions: Optional[List[str]],
+        granted_permissions: Optional[list[str]],
         require_approval: bool,
-    ) -> Tuple[ActionCard, bool]:
+    ) -> tuple[ActionCard, bool]:
         """Under the lock: verify and claim the card (``(card, True)``), or retire it as failed
         (``(card, False)``). Raises on a replayed or unknown id, or missing approval."""
         store = self.executed_id_store
@@ -2006,12 +2007,12 @@ class ActionStagingEngine:
         card.metadata["merkle_execution_leaf_hash"] = entry["leaf_hash"]
         card.metadata["merkle_execution_root"] = entry["merkle_root"]
 
-    def get_staged_cards(self) -> List[ActionCard]:
+    def get_staged_cards(self) -> list[ActionCard]:
         """Return all currently staged cards."""
         with self._lock:
             return list(self.staged_cards.values())
 
-    def get_history(self) -> List[ActionCard]:
+    def get_history(self) -> list[ActionCard]:
         """Return history of all processed cards."""
         with self._lock:
             return list(self.history)

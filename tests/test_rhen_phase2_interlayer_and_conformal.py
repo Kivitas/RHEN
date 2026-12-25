@@ -15,11 +15,11 @@ import torch
 import torch.nn as nn
 
 from config import EOSConfig
-from model import EOSModel, MultiHeadRhenPointerHead
-from tokenizer import get_tokenizer, RHEN_SPECIAL_TOKENS
-from rhen_packer import get_rhen_packer, compute_structural_depth_ids, sanitize_delimiter_text
 from meta_cognitive_monitor import ConformalPredictionEngine, EnergyOODDetector
+from model import EOSModel, MultiHeadRhenPointerHead
 from rhen import AdvancedRhenEngine, Choice, ChoiceResult
+from rhen_packer import compute_structural_depth_ids, get_rhen_packer, sanitize_delimiter_text
+from tokenizer import RHEN_SPECIAL_TOKENS, get_tokenizer
 
 
 def test_delta_and_depth_packaging():

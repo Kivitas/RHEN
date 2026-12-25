@@ -20,7 +20,7 @@ Fixes #(issue number)
 ## Checklist
 
 - [ ] My code follows the style guidelines of this project.
-- [ ] I have run `python -m pyflakes .` and it passed with zero errors.
+- [ ] I have run `ruff check .` and it passed with zero errors.
 - [ ] I have added tests that prove my fix is effective or that my feature works.
 - [ ] All new and existing tests pass (`pytest tests/`).
 - [ ] I have updated the documentation / examples accordingly.

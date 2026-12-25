@@ -1,6 +1,6 @@
 import logging
 import math
-from typing import Optional, Tuple, List, Dict
+from typing import Optional
 
 import torch
 import torch.nn as nn
@@ -64,7 +64,7 @@ class LoopBypassRouter(nn.Module):
         hidden_states: torch.Tensor,
         step_idx: int,
         is_training: bool = True,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Predict loop routing for current step.
         
@@ -197,7 +197,7 @@ class CrossLoopAttention(nn.Module):
         # Compressed states of the earlier loops of the current forward pass, keyed by loop
         # index. A plain dict (not a buffer): it holds graph tensors, never enters the
         # state_dict, and is cleared at loop 1 of every forward pass.
-        self._memory: Dict[int, torch.Tensor] = {}
+        self._memory: dict[int, torch.Tensor] = {}
 
     def reset_memory(self) -> None:
         """Forget the stored loop states (called at the first loop of each forward pass)."""
@@ -348,7 +348,7 @@ class SelfSpeculativeDecoder(nn.Module):
     def model(self) -> nn.Module:
         return self.__dict__["_model"]
 
-    def _loop_counts(self, num_loops: Optional[int]) -> Tuple[int, int]:
+    def _loop_counts(self, num_loops: Optional[int]) -> tuple[int, int]:
         model = self.model
         max_loops = int(model.config.max_recurrent_loops)
         if num_loops is not None:
@@ -388,7 +388,7 @@ class SelfSpeculativeDecoder(nn.Module):
         eos_token_id: Optional[int] = None,
         num_loops: Optional[int] = None,
         decision_latent: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, List[Dict]]:
+    ) -> tuple[torch.Tensor, list[dict]]:
         """Generate up to ``max_new_tokens`` tokens; returns ``(sequences, per-round stats)``."""
         model = self.model
         plain_kwargs = dict(
@@ -409,7 +409,7 @@ class SelfSpeculativeDecoder(nn.Module):
             return model._process_next_token_logits(logits.clone(), context, **sampling)
 
         generated = input_ids.clone()
-        stats: List[Dict] = []
+        stats: list[dict] = []
         produced = 0
         finished = False
         while produced < max_new_tokens and not finished:
@@ -426,7 +426,7 @@ class SelfSpeculativeDecoder(nn.Module):
 
             # Draft k tokens with the truncated loop count.
             draft = generated
-            draft_dists: List[torch.Tensor] = []
+            draft_dists: list[torch.Tensor] = []
             for _ in range(k):
                 proc = process(self._logits(draft, draft_loops, decision_latent)[:, -1, :], draft)
                 if greedy:
@@ -440,7 +440,7 @@ class SelfSpeculativeDecoder(nn.Module):
             # Score every draft position (and one bonus position) with the full loop count.
             target_logits = self._logits(draft, verify_loops, decision_latent)[:, -(k + 1):, :]
 
-            new_tokens: List[torch.Tensor] = []
+            new_tokens: list[torch.Tensor] = []
             for j in range(k + 1):
                 proc = process(target_logits[:, j, :], draft[:, :prefix_len + j])
                 if j == k:  # every draft token was kept: take the full model's next token

@@ -9,7 +9,8 @@ takes effect here.
 """
 
 import math
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from collections.abc import Callable, Sequence
+from typing import Any, Optional
 
 import torch
 
@@ -24,7 +25,7 @@ class LatentOpsMixin:
     # ---------------------------------------------------------------------------------
 
     @staticmethod
-    def choice_entropy(probabilities: Union[Dict[str, float], List[float]]) -> float:
+    def choice_entropy(probabilities: dict[str, float] | list[float]) -> float:
         """Shannon entropy ``H(p)`` in nats."""
         if isinstance(probabilities, dict):
             probs = [float(p) for p in probabilities.values()]
@@ -37,9 +38,9 @@ class LatentOpsMixin:
 
     def should_morph(
         self,
-        probabilities: Union[Dict[str, float], List[float]],
+        probabilities: dict[str, float] | list[float],
         entropy_ratio_threshold: float = 0.85,
-    ) -> Tuple[bool, float, float]:
+    ) -> tuple[bool, float, float]:
         """Whether a categorical ``Choice`` has become too diffuse to commit to.
 
         When the ``Choice`` distribution is nearly uniform, the categorical
@@ -73,12 +74,12 @@ class LatentOpsMixin:
     def morph_primitive(
         self,
         question: str,
-        options: List[str],
-        probabilities: Union[Dict[str, float], List[float]],
+        options: list[str],
+        probabilities: dict[str, float] | list[float],
         entropy_ratio_threshold: float = 0.85,
         min_score: float = 0.0,
         max_score: float = 10.0,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Morph a diffuse ``Choice`` into an ordered ``Score`` or bounded ``Range``.
 
         A near-uniform categorical distribution is re-interpreted as a
@@ -166,12 +167,12 @@ class LatentOpsMixin:
         self,
         state: Any,
         question: str,
-        options: List[str],
+        options: list[str],
         beam_width: int = 4,
         horizon: int = 2,
         length_norm: float = 0.0,
         max_expansions: int = 64,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Expand candidate action sequences directly in continuous latent space.
 
         Autoregressive search over actions is expensive: each expansion needs a
@@ -239,7 +240,7 @@ class LatentOpsMixin:
         # Beam expansion. Each hypothesis accumulates a per-step log-probability;
         # a wider beam is a strictly larger search, never a different one.
         width = max(1, int(beam_width))
-        beam: List[Dict[str, Any]] = sorted(
+        beam: list[dict[str, Any]] = sorted(
             ({"option": o, "logp": s, "sequence": [o], "steps": 0} for o, s in base.items()),
             key=lambda h: h["logp"],
             reverse=True,
@@ -256,7 +257,7 @@ class LatentOpsMixin:
         for _step in range(1, depth):
             if expansions >= max_expansions:
                 break
-            candidates: List[Dict[str, Any]] = []
+            candidates: list[dict[str, Any]] = []
             for hyp in beam:
                 # In latent space the transition is deterministic given the option,
                 # so a hypothesis' score accumulates the next option's contribution.
@@ -319,9 +320,9 @@ class LatentOpsMixin:
         self,
         state: Any,
         question: str,
-        options: List[str],
+        options: list[str],
         horizon: int,
-    ) -> Optional[Dict[str, float]]:
+    ) -> Optional[dict[str, float]]:
         """Prospective value per option via the model's latent operator.
 
         Returns ``None`` when the model does not expose the required entry point,
@@ -366,9 +367,9 @@ class LatentOpsMixin:
             core = getattr(self.model, "recurrent_core", None)
         return getattr(core, "rhen", None) if core is not None else None
 
-    def _fused_option_latents(self, details: Dict[str, Any]) -> Optional[torch.Tensor]:
+    def _fused_option_latents(self, details: dict[str, Any]) -> Optional[torch.Tensor]:
         """Fuse a branch's per-layer option latents into ``[B, K, D]`` (None if unavailable)."""
-        opt_layers = details.get("opt_layers", None)
+        opt_layers = details.get("opt_layers")
         if not opt_layers:
             return None
         rhen_mod = self._rhen_module()
@@ -378,8 +379,8 @@ class LatentOpsMixin:
         return pointer_head.fuse_layers([o if o.ndim == 3 else o.unsqueeze(0) for o in opt_layers])
 
     def _latent_state_details(
-        self, state: Any, root_question: Any, candidate_branches: Sequence[Union[str, int]]
-    ) -> Tuple[Optional[torch.Tensor], Optional[Dict[str, Any]]]:
+        self, state: Any, root_question: Any, candidate_branches: Sequence[str | int]
+    ) -> tuple[Optional[torch.Tensor], Optional[dict[str, Any]]]:
         """One locked, gradient-free forward: ``(pooled state latent, branch details)``."""
         if not hasattr(self.model, "forward_rhen"):
             return None, None
@@ -399,7 +400,7 @@ class LatentOpsMixin:
         self,
         state: Any,
         question: str,
-        options: List[str],
+        options: list[str],
         horizon: int = 2,
     ) -> LatentRolloutResult:
         """
@@ -413,8 +414,8 @@ class LatentOpsMixin:
         probs = choice_res.probabilities
         conf = choice_res.confidence
 
-        prospective_values: Dict[str, float] = {}
-        anticipated_trajectories: Dict[str, Any] = {}
+        prospective_values: dict[str, float] = {}
+        anticipated_trajectories: dict[str, Any] = {}
 
         gamma = 0.95
         for opt in options:
@@ -459,7 +460,7 @@ class LatentOpsMixin:
         self,
         state: Any,
         root_question: Any,
-        candidate_branches: Sequence[Union[str, int]],
+        candidate_branches: Sequence[str | int],
         beam_width: int = 3,
         max_depth: int = 3,
         transition_operator: Optional[Callable] = None,
@@ -491,7 +492,7 @@ class LatentOpsMixin:
         self,
         state: Any,
         root_question: Any,
-        candidate_branches: Sequence[Union[str, int]],
+        candidate_branches: Sequence[str | int],
         state_repr: Optional[torch.Tensor],
         beam_width: int = 3,
         max_depth: int = 3,

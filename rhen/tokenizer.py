@@ -1,6 +1,7 @@
 import logging
 import os
-from typing import List, Optional, Dict, Any
+from typing import Any, Optional
+
 from transformers import AutoTokenizer
 
 logger = logging.getLogger("tokenizer")
@@ -130,13 +131,13 @@ class EOSTokenizer:
     def eos_token_id(self) -> int:
         return self.tokenizer.eos_token_id
 
-    def encode(self, text: str, add_special_tokens: bool = True) -> List[int]:
+    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
         return self.tokenizer.encode(text, add_special_tokens=add_special_tokens)
 
-    def decode(self, token_ids: List[int], skip_special_tokens: bool = True) -> str:
+    def decode(self, token_ids: list[int], skip_special_tokens: bool = True) -> str:
         return self.tokenizer.decode(token_ids, skip_special_tokens=skip_special_tokens)
 
-    def build_rhen_decision_prompt(self, state: str, questions: List[Dict[str, Any]]) -> str:
+    def build_rhen_decision_prompt(self, state: str, questions: list[dict[str, Any]]) -> str:
         """
         Builds a structured prompt formatted with Rhen delimiter tokens:
         <|state|> {state} <|q|> {question_1} <|opt|> {opt_1} <|/opt|> ... <|decide|> ...
@@ -174,7 +175,7 @@ EOS100kTokenizer = EOSTokenizer
 # The default-path tokenizer (kept under its historical name) and one cached instance per
 # resolved tokenizer path.
 _GLOBAL_TOKENIZER: Optional[EOSTokenizer] = None
-_TOKENIZER_CACHE: Dict[str, EOSTokenizer] = {}
+_TOKENIZER_CACHE: dict[str, EOSTokenizer] = {}
 
 
 def _tokenizer_cache_key(path: str) -> str:
@@ -199,7 +200,7 @@ def get_tokenizer(pretrained_model_name_or_path: str = DEFAULT_TOKENIZER_DIR) ->
 
 
 def build_custom_bpe_tokenizer(
-    text_corpus_files: List[str],
+    text_corpus_files: list[str],
     vocab_size: int = 50257,
     save_path: Optional[str] = None,
 ) -> EOSTokenizer:

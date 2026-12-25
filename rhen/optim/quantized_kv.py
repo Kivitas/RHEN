@@ -1,11 +1,13 @@
+import warnings
+from typing import Optional
+
 import torch
 import torch.nn as nn
-from typing import Optional, Tuple
-import warnings
 
 # Imported at module level: rhen.model imports this module lazily (in TransformerLayer), and
 # rhen.optim exports QuantizedMultiLatentAttention lazily, so there is no import cycle.
 from rhen.model import MultiLatentAttention
+
 
 class QuantizedKVCache(nn.Module):
     """
@@ -60,7 +62,7 @@ class QuantizedKVCache(nn.Module):
             )
             self.quant_dtype = "fp16"
     
-    def quantize(self, x: torch.Tensor, scale: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def quantize(self, x: torch.Tensor, scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Quantize a tensor to the target dtype with per-tensor scaling.
         
@@ -111,9 +113,7 @@ class QuantizedKVCache(nn.Module):
         Returns:
             Dequantized tensor in target_dtype
         """
-        if self.quant_dtype == "fp8" and self.fp8_supported:
-            return (quantized.to(target_dtype) * scale).to(target_dtype)
-        elif self.quant_dtype == "int8" and self.int8_supported:
+        if self.quant_dtype == "fp8" and self.fp8_supported or self.quant_dtype == "int8" and self.int8_supported:
             return (quantized.to(target_dtype) * scale).to(target_dtype)
         else:
             return quantized.to(target_dtype)
@@ -122,7 +122,7 @@ class QuantizedKVCache(nn.Module):
         self, 
         k: torch.Tensor, 
         v: torch.Tensor
-    ) -> Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]:
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
         """
         Quantize key and value cache tensors.
         
@@ -160,10 +160,10 @@ class QuantizedKVCache(nn.Module):
     
     def dequantize_kv_cache(
         self,
-        quantized_cache: Tuple[torch.Tensor, torch.Tensor],
-        scales: Tuple[torch.Tensor, torch.Tensor],
+        quantized_cache: tuple[torch.Tensor, torch.Tensor],
+        scales: tuple[torch.Tensor, torch.Tensor],
         target_dtype: torch.dtype = torch.bfloat16,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Dequantize key and value cache tensors.
         
@@ -178,10 +178,7 @@ class QuantizedKVCache(nn.Module):
         quantized_k, quantized_v = quantized_cache
         k_scale, v_scale = scales
         
-        if self.quant_dtype == "fp8" and self.fp8_supported:
-            k = (quantized_k.to(target_dtype) * k_scale).to(target_dtype)
-            v = (quantized_v.to(target_dtype) * v_scale).to(target_dtype)
-        elif self.quant_dtype == "int8" and self.int8_supported:
+        if self.quant_dtype == "fp8" and self.fp8_supported or self.quant_dtype == "int8" and self.int8_supported:
             k = (quantized_k.to(target_dtype) * k_scale).to(target_dtype)
             v = (quantized_v.to(target_dtype) * v_scale).to(target_dtype)
         else:
@@ -200,7 +197,7 @@ def _storage_dtype(quant_dtype: str) -> torch.dtype:
     return torch.int8
 
 
-def quantize_per_token(x: torch.Tensor, quant_dtype: str) -> Tuple[torch.Tensor, torch.Tensor]:
+def quantize_per_token(x: torch.Tensor, quant_dtype: str) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize ``x`` [..., D] with one scale per row (per cached position).
 
     Returns ``(values, scale)`` with ``values`` in int8 / float8_e4m3fn and ``scale``
@@ -291,7 +288,7 @@ def apply_rotary_pos_emb(
     k: torch.Tensor, 
     cos: torch.Tensor, 
     sin: torch.Tensor
-) -> Tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply rotary position embeddings."""
     if cos.ndim == 2:
         cos = cos.unsqueeze(0).unsqueeze(0)

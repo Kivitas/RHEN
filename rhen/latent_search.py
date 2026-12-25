@@ -6,7 +6,8 @@ Split out of :mod:`rhen.rhen`, which still re-exports :class:`LatentSearchEngine
 import logging
 import math
 import statistics
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from collections.abc import Callable, Sequence
+from typing import Any, Optional
 
 import torch
 
@@ -31,7 +32,7 @@ class LatentSearchEngine(torch.nn.Module):
     def __init__(
         self,
         state_repr: Optional[Any] = None,
-        candidate_options: Optional[Sequence[Union[str, int]]] = None,
+        candidate_options: Optional[Sequence[str | int]] = None,
         transition_operator: Optional[Callable] = None,
         prospective_value_head: Optional[Callable] = None,
         beam_width: int = 3,
@@ -47,14 +48,14 @@ class LatentSearchEngine(torch.nn.Module):
         self.prm_scorer = prm_scorer
         self.conformal_alpha = float(conformal_alpha)
 
-        self._action_embeds: Dict[str, torch.Tensor] = {}
+        self._action_embeds: dict[str, torch.Tensor] = {}
         self._stored_state_repr = state_repr
         self._stored_candidate_options = candidate_options
         # Callback bookkeeping for the current search (reset by search()).
         self._callback_ok = 0
         self._callback_fallbacks = 0
 
-    def _get_action_tensor(self, action: Union[str, int], d_model: int, device: torch.device) -> torch.Tensor:
+    def _get_action_tensor(self, action: str | int, d_model: int, device: torch.device) -> torch.Tensor:
         act_key = str(action)
         if act_key not in self._action_embeds or self._action_embeds[act_key].shape[-1] != d_model:
             g = torch.Generator(device="cpu").manual_seed(_stable_seed("action", act_key))
@@ -63,7 +64,7 @@ class LatentSearchEngine(torch.nn.Module):
             self._action_embeds[act_key] = vec
         return self._action_embeds[act_key]
 
-    def _default_transition(self, z: torch.Tensor, action: Union[str, int]) -> torch.Tensor:
+    def _default_transition(self, z: torch.Tensor, action: str | int) -> torch.Tensor:
         """Fallback latent transition z_{d+1} = T(z_d, a)."""
         d_model = z.shape[-1]
         act_vec = self._get_action_tensor(action, d_model, z.device)
@@ -85,7 +86,7 @@ class LatentSearchEngine(torch.nn.Module):
     def _step_transition(
         self,
         z: torch.Tensor,
-        action: Union[str, int],
+        action: str | int,
         transition_op: Optional[Callable],
     ) -> torch.Tensor:
         if transition_op is None:
@@ -108,7 +109,7 @@ class LatentSearchEngine(torch.nn.Module):
         self,
         z: torch.Tensor,
         value_head: Optional[Callable],
-    ) -> Tuple[float, float]:
+    ) -> tuple[float, float]:
         """Evaluates prospective value V(z_{d+1}) and epistemic variance U(z_{d+1})."""
         if value_head is not None:
             try:
@@ -137,7 +138,7 @@ class LatentSearchEngine(torch.nn.Module):
     def _evaluate_prm_reward(
         self,
         z_curr: torch.Tensor,
-        action: Union[str, int],
+        action: str | int,
         z_next: torch.Tensor,
         val_next: float,
         prm_scorer: Optional[Callable],
@@ -164,7 +165,7 @@ class LatentSearchEngine(torch.nn.Module):
     def search(
         self,
         state_repr: Any = None,
-        candidate_options: Optional[Sequence[Union[str, int]]] = None,
+        candidate_options: Optional[Sequence[str | int]] = None,
         transition_operator: Optional[Callable] = None,
         prospective_value_head: Optional[Callable] = None,
         beam_width: Optional[int] = None,
@@ -211,7 +212,7 @@ class LatentSearchEngine(torch.nn.Module):
         init_val, init_var = self._evaluate_value_and_variance(z_init, val_head)
         init_conf_bound = init_val - q_conformal * math.sqrt(init_var)
 
-        beam: List[Dict[str, Any]] = [
+        beam: list[dict[str, Any]] = [
             {
                 "state": z_init,
                 "trajectory": [z_init.detach().cpu().numpy().tolist() if isinstance(z_init, torch.Tensor) else list(z_init)],
@@ -225,11 +226,11 @@ class LatentSearchEngine(torch.nn.Module):
             }
         ]
 
-        nodes_tree: List[Dict[str, Any]] = []
+        nodes_tree: list[dict[str, Any]] = []
         gamma = 0.95
 
         for depth in range(1, m_depth + 1):
-            candidates: List[Dict[str, Any]] = []
+            candidates: list[dict[str, Any]] = []
             for hyp in beam:
                 z_curr = hyp["state"]
                 if not isinstance(z_curr, torch.Tensor):
@@ -318,7 +319,7 @@ class LatentSearchEngine(torch.nn.Module):
     def forward(
         self,
         state_repr: Any = None,
-        candidate_options: Optional[Sequence[Union[str, int]]] = None,
+        candidate_options: Optional[Sequence[str | int]] = None,
         transition_operator: Optional[Callable] = None,
         prospective_value_head: Optional[Callable] = None,
         beam_width: Optional[int] = None,

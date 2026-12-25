@@ -409,11 +409,10 @@ class TokenizerLoadTests(unittest.TestCase):
 
     def test_bpe_build_failure_is_logged_and_reraised(self):
         corpus = os.path.join(self.workdir, "missing_corpus.txt")
-        with self.assertLogs("tokenizer", level="ERROR"):
-            with self.assertRaises(Exception):
-                build_custom_bpe_tokenizer(
-                    [corpus], vocab_size=300, save_path=os.path.join(self.workdir, "out"),
-                )
+        with self.assertLogs("tokenizer", level="ERROR"), self.assertRaises(Exception):  # noqa: B017
+            build_custom_bpe_tokenizer(
+                [corpus], vocab_size=300, save_path=os.path.join(self.workdir, "out"),
+            )
 
 
 # --------------------------------------------------------------------------------------
@@ -536,9 +535,8 @@ class AuditSocketBindTests(unittest.TestCase):
 
         store = os.path.join(tempfile.mkdtemp(), "audit.jsonl")
         for address in ("0.0.0.0:9", "192.0.2.10:9", "receiver.example:9"):
-            with self.subTest(address=address):
-                with self.assertRaises(ValueError):
-                    serve_audit_socket(address, store, key=self.KEY)
+            with self.subTest(address=address), self.assertRaises(ValueError):
+                serve_audit_socket(address, store, key=self.KEY)
 
     def test_allow_remote_is_an_explicit_opt_in(self):
         from rhen.rhen_verify import _tcp_bind_host

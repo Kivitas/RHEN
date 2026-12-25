@@ -13,29 +13,30 @@ Validates all 7 architectural, empirical, and cognitive pillars:
 """
 
 import time
+
 import torch
 import torch.nn.functional as F
 
+from agent_tools import ActionStagingEngine, BFTConsensusEngine
 from config import EOSConfig
-from tokenizer import get_tokenizer, LATENT_SLOT_TOKEN
-from rhen_packer import get_rhen_packer, PackedRhenSequence
+from meta_cognitive_monitor import AdaptiveConformalEngine
 from model import (
-    EOSModel,
     ContinuousLatentAdapter,
+    EOSModel,
     LatentTransitionOperator,
-    ProspectiveValueHead,
     ModernHopfieldEpisodicBank,
+    ProspectiveValueHead,
     SchemaMutationHead,
 )
-from meta_cognitive_monitor import AdaptiveConformalEngine
-from agent_tools import ActionStagingEngine, BFTConsensusEngine
 from rhen import (
     AdvancedRhenEngine,
-    Noul,
     Choice,
-    Score,
+    Noul,
     SchemaMutation,
+    Score,
 )
+from rhen_packer import PackedRhenSequence, get_rhen_packer
+from tokenizer import LATENT_SLOT_TOKEN, get_tokenizer
 from unified_orchestrator import UnifiedAIOrchestrator
 
 
@@ -192,7 +193,7 @@ def run_pillar_4_online_adaptive_conformal_risk():
     assert ace.quantile_threshold == 0.95
 
     # Simulate non-stationary shift (10 consecutive miscoverage events)
-    for t in range(5):
+    for _ in range(5):
         # Successful coverage
         probs = {"A": 0.85, "B": 0.15}
         pred_set = ace.predict_set(probs)
@@ -202,7 +203,7 @@ def run_pillar_4_online_adaptive_conformal_risk():
     print("  [PASS] 4.1 AdaptiveConformalEngine operates stably under normal stationary distribution.")
 
     # Induce adversarial covariate shift (misses)
-    for t in range(4):
+    for _ in range(4):
         pred_set = ace.predict_set({"A": 0.90, "B": 0.10})
         ace.update(y_true="C", prediction_set=pred_set["prediction_set"])
 

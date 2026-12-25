@@ -9,19 +9,21 @@ Demonstrates advanced cognitive mechanisms:
 5. EvidenceVerificationLattice: Order-invariance and controlled verification protocol.
 """
 
-import sys
 import os
+import sys
+
 import torch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from rhen import (
-    HierarchicalChoiceRouter,
-    RLCDOptimizer,
     DurationThresholdingHead,
-    OODRegressionGuard,
     EvidenceVerificationLattice,
+    HierarchicalChoiceRouter,
+    OODRegressionGuard,
+    RLCDOptimizer,
 )
+
 
 def main():
     print("=" * 70)

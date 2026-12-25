@@ -10,7 +10,8 @@ import argparse
 import json
 import os
 import sys
-from typing import Any, Dict, Optional, Sequence
+from collections.abc import Sequence
+from typing import Any, Optional
 
 from rhen.research import distributed as distmod
 from rhen.research.train import (
@@ -180,11 +181,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def build_config(args: argparse.Namespace) -> TrainConfig:
     """Build and validate TrainConfig from CLI arguments and optional JSON config."""
-    data: Dict[str, Any] = {}
+    data: dict[str, Any] = {}
     if args.config:
         if not os.path.exists(args.config):
             raise FileNotFoundError(f"Config file not found: {args.config}")
-        with open(args.config, "r", encoding="utf-8") as fh:
+        with open(args.config, encoding="utf-8") as fh:
             data = json.load(fh)
 
     # Direct CLI flag mappings (CLI flags override JSON config file)

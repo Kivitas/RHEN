@@ -43,8 +43,9 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Optional
 
 import torch
 
@@ -73,14 +74,14 @@ class TrajectoryNode:
     node_id: str
     outcome_reward: float = 0.0
     value: float = 0.0
-    children: List[str] = field(default_factory=list)
-    parents: List[str] = field(default_factory=list)
+    children: list[str] = field(default_factory=list)
+    parents: list[str] = field(default_factory=list)
     visits: int = 0
     terminal: bool = False
     terminal_reward_sum: float = 0.0
     terminal_count: int = 0
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return dict(self.__dict__)
 
 
@@ -102,8 +103,8 @@ class TrajectoryGraph:
         self.gamma = float(gamma)
         self.iterations = int(iterations)
         self.tol = float(tol)
-        self.nodes: Dict[str, TrajectoryNode] = {}
-        self.edges: List[Tuple[str, str, float]] = []  # (tail, head, step_reward)
+        self.nodes: dict[str, TrajectoryNode] = {}
+        self.edges: list[tuple[str, str, float]] = []  # (tail, head, step_reward)
 
     def add_rollout(
         self,
@@ -130,7 +131,7 @@ class TrajectoryGraph:
         node.terminal_count += 1
         node.outcome_reward = node.terminal_reward_sum / node.terminal_count
 
-    def solve(self) -> Dict[str, float]:
+    def solve(self) -> dict[str, float]:
         """Value iteration over the graph; returns the node value map.
 
         Uses the standard expected-return Bellman operator -- each node takes
@@ -143,20 +144,20 @@ class TrajectoryGraph:
             node.value = values[nid]
         return values
 
-    def _values(self, gamma: float, iterations: int, tol: float) -> Dict[str, float]:
+    def _values(self, gamma: float, iterations: int, tol: float) -> dict[str, float]:
         """Node values under discount ``gamma``, without storing them on the nodes."""
         if not self.nodes:
             return {}
-        outgoing: Dict[str, List[Tuple[str, float]]] = defaultdict(list)
+        outgoing: dict[str, list[tuple[str, float]]] = defaultdict(list)
         for tail, head, reward in self.edges:
             outgoing[tail].append((head, float(reward)))
 
-        values: Dict[str, float] = {
+        values: dict[str, float] = {
             nid: (n.outcome_reward if n.terminal else 0.0)
             for nid, n in self.nodes.items()
         }
         for _ in range(iterations):
-            nxt: Dict[str, float] = {}
+            nxt: dict[str, float] = {}
             for nid, node in self.nodes.items():
                 edges = outgoing.get(nid, [])
                 if not edges:
@@ -173,10 +174,10 @@ class TrajectoryGraph:
                 break
         return values
 
-    def edge_credit(self) -> List[Dict[str, Any]]:
+    def edge_credit(self) -> list[dict[str, Any]]:
         """Assign credit to every step as the difference of endpoint values."""
         values = self.solve()
-        out: List[Dict[str, Any]] = []
+        out: list[dict[str, Any]] = []
         for tail, head, reward in self.edges:
             out.append(
                 {
@@ -191,7 +192,7 @@ class TrajectoryGraph:
 
     def step_level_advantage(
         self, discount: Optional[float] = None
-    ) -> Dict[Tuple[str, str], float]:
+    ) -> dict[tuple[str, str], float]:
         """Temporal-difference advantage of every step, keyed by ``(tail, head)``.
 
         ``reward + gamma * V(head) - V(tail)``, where ``gamma`` is ``discount``
@@ -204,7 +205,7 @@ class TrajectoryGraph:
         gamma = self.gamma if discount is None else float(discount)
         # A value moves one step per iteration, so allow for the longest path.
         values = self._values(gamma, max(self.iterations, len(self.nodes) + 1), 1e-12)
-        buckets: Dict[Tuple[str, str], List[float]] = defaultdict(list)
+        buckets: dict[tuple[str, str], list[float]] = defaultdict(list)
         for tail, head, reward in self.edges:
             buckets[(tail, head)].append(reward + gamma * values[head] - values[tail])
         return {edge: sum(vals) / len(vals) for edge, vals in buckets.items()}
@@ -234,7 +235,7 @@ class SegmentAdvantage:
 
     def segment_returns(
         self, rewards: Sequence[float], terminal_bonus: float = 0.0
-    ) -> List[float]:
+    ) -> list[float]:
         """Discounted return *from* each segment onwards."""
         n = len(rewards)
         out = [0.0] * n
@@ -244,12 +245,12 @@ class SegmentAdvantage:
             out[i] = running
         return out
 
-    def baseline(self, segment_rewards: Sequence[Sequence[float]]) -> Dict[int, float]:
+    def baseline(self, segment_rewards: Sequence[Sequence[float]]) -> dict[int, float]:
         """Per-segment-index baseline averaged across rollouts (GSPO-style)."""
         if not segment_rewards:
             return {}
         width = max(len(r) for r in segment_rewards)
-        out: Dict[int, float] = {}
+        out: dict[int, float] = {}
         for i in range(width):
             vals = [r[i] for r in segment_rewards if i < len(r)]
             if vals:
@@ -258,7 +259,7 @@ class SegmentAdvantage:
 
     def advantage(
         self, rewards: Sequence[float], terminal_bonus: float = 0.0
-    ) -> List[float]:
+    ) -> list[float]:
         """Subtract this rollout's own mean (a self-consistent baseline)."""
         returns = self.segment_returns(rewards, terminal_bonus)
         if not self.normalize or len(returns) < 2:
@@ -296,14 +297,14 @@ class SchemaContrastiveAdvantage:
     def __init__(self, clip: float = 5.0, min_schema_count: int = 2) -> None:
         self.clip = float(clip)
         self.min_schema_count = int(min_schema_count)
-        self.fallback_history: List[int] = []
+        self.fallback_history: list[int] = []
 
     def _clip(self, value: float) -> float:
         return max(-self.clip, min(self.clip, value))
 
     def advantage(
         self, rewards: Sequence[float], schemas: Sequence[str]
-    ) -> List[float]:
+    ) -> list[float]:
         """Per-sample advantage, baselined within its own schema when possible."""
         n = len(rewards)
         if n != len(schemas):
@@ -311,13 +312,13 @@ class SchemaContrastiveAdvantage:
         if n == 0:
             return []
 
-        by_schema: Dict[str, List[int]] = defaultdict(list)
+        by_schema: dict[str, list[int]] = defaultdict(list)
         for i, s in enumerate(schemas):
             by_schema[str(s)].append(i)
 
         batch_mean = sum(float(r) for r in rewards) / n
-        out: List[float] = [0.0] * n
-        for schema, idxs in by_schema.items():
+        out: list[float] = [0.0] * n
+        for _schema, idxs in by_schema.items():
             vals = [float(rewards[i]) for i in idxs]
             # A schema seen too rarely has no usable local baseline; fall back
             # to the batch mean and record that we did so.
@@ -333,7 +334,7 @@ class SchemaContrastiveAdvantage:
                 out[i] = self._clip((v - mean) / std) if std > 1e-8 else 0.0
         return out
 
-    def diagnose(self, rewards: Sequence[float], schemas: Sequence[str]) -> Dict[str, Any]:
+    def diagnose(self, rewards: Sequence[float], schemas: Sequence[str]) -> dict[str, Any]:
         """Report whether a batch would have collapsed under a global baseline.
 
         ``collapsed`` is True when a naive single-baseline scheme yields no
@@ -381,7 +382,7 @@ class SearchVsRLReport:
     boptr_beta: Optional[float]
     interpretation: str
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return dict(self.__dict__)
 
 
@@ -408,16 +409,16 @@ class CascadeSearch:
 
     def best_of_n(
         self,
-        sample_fn: Callable[[int], Tuple[Any, float]],
+        sample_fn: Callable[[int], tuple[Any, float]],
         n: int,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Evaluate ``n`` candidates, returning the best and the whole trace."""
         if n <= 0:
             raise ValueError("n must be positive")
         best_item: Any = None
         best_score = -math.inf
-        scores: List[float] = []
-        items: List[Any] = []
+        scores: list[float] = []
+        items: list[Any] = []
         for i in range(n):
             item, score = sample_fn(i)
             self.evaluations += 1
@@ -436,16 +437,16 @@ class CascadeSearch:
 
     def beam(
         self,
-        expand_fn: Callable[[Any], List[Tuple[Any, float]]],
+        expand_fn: Callable[[Any], list[tuple[Any, float]]],
         root: Any,
         width: int = 3,
         depth: int = 2,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Beam search over cascade stages, keeping the ``width`` best partials."""
-        beam: List[Tuple[Any, float, List[Any]]] = [(root, 0.0, [root])]
-        best: Optional[Tuple[Any, float, List[Any]]] = None
+        beam: list[tuple[Any, float, list[Any]]] = [(root, 0.0, [root])]
+        best: Optional[tuple[Any, float, list[Any]]] = None
         for _ in range(max(0, depth)):
-            candidates: List[Tuple[Any, float, List[Any]]] = []
+            candidates: list[tuple[Any, float, list[Any]]] = []
             for node, score, path in beam:
                 for child, child_score in expand_fn(node):
                     # Cumulative scoring; child_score is the incremental value
@@ -484,16 +485,16 @@ class HillSampler:
     def __init__(self, seed: int = 0) -> None:
         self.generator = torch.Generator()
         self.generator.manual_seed(int(seed))
-        self.history: List[Dict[str, Any]] = []
+        self.history: list[dict[str, Any]] = []
 
     def run(
         self,
-        propose_fn: Callable[[Any], List[Tuple[Any, float]]],
+        propose_fn: Callable[[Any], list[tuple[Any, float]]],
         verify_fn: Callable[[Any], bool],
         initial: Any,
         rounds: int = 4,
         keep_alternatives: int = 0,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Iterate propose-verify-accept, always conditioning on the champion.
 
         Args:
@@ -512,7 +513,7 @@ class HillSampler:
             raise ValueError("rounds must be positive")
         champion = initial
         champion_score = -math.inf
-        alternatives: List[Tuple[Any, float]] = []
+        alternatives: list[tuple[Any, float]] = []
         rejected = 0
 
         for r in range(rounds):
@@ -554,7 +555,7 @@ class HillSampler:
 def fit_boptr(
     base_scores: Sequence[float],
     rl_scores: Sequence[float],
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Fit the base curve ``score ~ alpha * n ** beta`` in log space.
 
     ``base_scores[i]`` is the best score reachable by the base policy with

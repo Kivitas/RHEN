@@ -27,6 +27,7 @@ from unittest import mock
 
 import torch
 import torch.nn as nn
+from test_config_roundtrip import _historical_flat_defaults
 
 import optim
 import optim.checkpoint as optim_checkpoint
@@ -47,7 +48,6 @@ from optim import (
 )
 from optim.checkpoint import CheckpointedRecurrentCore
 from optimizers import Muon, muon_update_scale, zeropower_via_newtonschulz5
-from test_config_roundtrip import _historical_flat_defaults
 
 ROOT = (
     os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

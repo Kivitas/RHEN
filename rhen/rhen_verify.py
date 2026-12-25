@@ -56,8 +56,9 @@ import stat
 import struct
 import threading
 import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Optional
 
 import torch
 
@@ -105,13 +106,13 @@ class AuditEntry:
     sequence: int
     timestamp: float
     kind: str
-    payload: Dict[str, Any]
+    payload: dict[str, Any]
     prev_hash: str
     entry_hash: str
     mac: Optional[str] = None
 
-    def to_dict(self) -> Dict[str, Any]:
-        data: Dict[str, Any] = {
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
             "sequence": self.sequence,
             "timestamp": self.timestamp,
             "kind": self.kind,
@@ -125,7 +126,7 @@ class AuditEntry:
 
 
 def _entry_hash(
-    sequence: int, timestamp: float, kind: str, payload: Dict[str, Any], prev_hash: str
+    sequence: int, timestamp: float, kind: str, payload: dict[str, Any], prev_hash: str
 ) -> str:
     """SHA-256 over the canonical JSON body of one record (the MAC is computed over this)."""
     body = json.dumps(
@@ -156,7 +157,7 @@ def _const_eq(expected: Any, actual: Any) -> bool:
         return False
 
 
-def _json_copy(payload: Any) -> Dict[str, Any]:
+def _json_copy(payload: Any) -> dict[str, Any]:
     """Detach a payload from the caller by a JSON round trip. Non-JSON data is refused."""
     if not isinstance(payload, dict):
         raise TypeError("audit payload must be a dict")
@@ -166,7 +167,7 @@ def _json_copy(payload: Any) -> Dict[str, Any]:
         raise TypeError(f"audit payload must be JSON-serialisable: {exc}") from exc
 
 
-def _parse_sealed_record(record: Any) -> Tuple[int, float, str, Dict[str, Any], str, Optional[str]]:
+def _parse_sealed_record(record: Any) -> tuple[int, float, str, dict[str, Any], str, Optional[str]]:
     """Type-check the content fields of one record. Raises ValueError when malformed."""
     if not isinstance(record, dict):
         raise ValueError("audit record must be a JSON object")
@@ -202,7 +203,7 @@ def _parse_sealed_record(record: Any) -> Tuple[int, float, str, Dict[str, Any], 
     )
 
 
-def _seal_received(record: Any, key: bytes) -> Optional[Dict[str, Any]]:
+def _seal_received(record: Any, key: bytes) -> Optional[dict[str, Any]]:
     """Receiver-side sealing. Recomputes the entry hash, rejects mismatches, and adds a MAC.
 
     Returns the record to store, or None when it is malformed or its declared entry hash
@@ -226,7 +227,7 @@ def _seal_received(record: Any, key: bytes) -> Optional[Dict[str, Any]]:
     }
 
 
-def _seal_frame(frame: bytes, key: bytes) -> Optional[Dict[str, Any]]:
+def _seal_frame(frame: bytes, key: bytes) -> Optional[dict[str, Any]]:
     """Decode one received frame as JSON and seal it. Undecodable frames return None."""
     try:
         return _seal_received(json.loads(frame.decode("utf-8")), key)
@@ -237,7 +238,7 @@ def _seal_frame(frame: bytes, key: bytes) -> Optional[Dict[str, Any]]:
 class _BaseAuditSink:
     """Common interface for audit sinks."""
 
-    def emit(self, record: Dict[str, Any]) -> None:  # pragma: no cover - interface
+    def emit(self, record: dict[str, Any]) -> None:  # pragma: no cover - interface
         raise NotImplementedError
 
     def close(self) -> None:
@@ -255,9 +256,9 @@ class InProcessAuditSink(_BaseAuditSink):
     """
 
     def __init__(self) -> None:
-        self.records: List[Dict[str, Any]] = []
+        self.records: list[dict[str, Any]] = []
 
-    def emit(self, record: Dict[str, Any]) -> None:
+    def emit(self, record: dict[str, Any]) -> None:
         self.records.append(record)
 
 
@@ -274,7 +275,7 @@ class FileAuditSink(_BaseAuditSink):
         # Unbuffered: a failed write must not linger and be flushed by a later call.
         self._fh = open(path, "ab", buffering=0)
 
-    def emit(self, record: Dict[str, Any]) -> None:
+    def emit(self, record: dict[str, Any]) -> None:
         data = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
         with self._lock:
             try:
@@ -384,7 +385,7 @@ class SocketAuditSink(_BaseAuditSink):
             f"could not connect to audit sink at {self.address!r}: {last}"
         )
 
-    def emit(self, record: Dict[str, Any]) -> None:
+    def emit(self, record: dict[str, Any]) -> None:
         line = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8")
         if len(line) > _MAX_AUDIT_FRAME_BYTES:
             self.dropped_records += 1
@@ -540,7 +541,7 @@ def serve_audit_socket(
 
     lock = threading.Lock()  # guards the store, the record count and ``failures``
     done = threading.Event()  # internal shutdown; the caller's event is theirs
-    failures: List[OSError] = []
+    failures: list[OSError] = []
     count = 0
 
     def stopping() -> bool:
@@ -549,7 +550,7 @@ def serve_audit_socket(
     def full() -> bool:
         return max_iterations is not None and count >= max_iterations
 
-    def persist(store: Any, sealed: Dict[str, Any]) -> None:
+    def persist(store: Any, sealed: dict[str, Any]) -> None:
         nonlocal count
         with lock:
             if full() or failures:
@@ -576,7 +577,7 @@ def serve_audit_socket(
             while not stopping():
                 try:
                     chunk = conn.recv(65536)
-                except socket.timeout:
+                except TimeoutError:
                     continue  # idle is normal; closing here would lose the next record
                 except OSError:  # reset by peer: drop this connection only
                     return
@@ -612,7 +613,7 @@ def serve_audit_socket(
                 on_ready(f"{shown}:{server.getsockname()[1]}")
 
         with open(store_path, "a", encoding="utf-8", newline="\n") as store:
-            workers: List[threading.Thread] = []
+            workers: list[threading.Thread] = []
             try:
                 while not stopping() and not full():
                     workers = [w for w in workers if w.is_alive()]
@@ -621,7 +622,7 @@ def serve_audit_socket(
                         continue
                     try:
                         conn, _ = server.accept()
-                    except socket.timeout:
+                    except TimeoutError:
                         continue
                     except OSError:  # pragma: no cover - shutdown race
                         break
@@ -708,7 +709,7 @@ class OutOfBandAuditLedger:
         self._prev_hash = self.GENESIS
         self._sequence = 0
         self.fail_closed = bool(fail_closed)
-        self.entries: List[AuditEntry] = []
+        self.entries: list[AuditEntry] = []
         self.audit_failures = 0
         self._lock = threading.Lock()  # sequence, chain tip and emit order move together
 
@@ -718,7 +719,7 @@ class OutOfBandAuditLedger:
         return _mac_for(self.__sealing_key, entry_hash)
 
     def _compute(
-        self, seq: int, ts: float, kind: str, payload: Dict[str, Any], prev: str
+        self, seq: int, ts: float, kind: str, payload: dict[str, Any], prev: str
     ) -> AuditEntry:
         entry_hash = _entry_hash(seq, ts, kind, payload, prev)
         return AuditEntry(
@@ -726,7 +727,7 @@ class OutOfBandAuditLedger:
             prev_hash=prev, entry_hash=entry_hash, mac=self._mac(entry_hash),
         )
 
-    def record(self, kind: str, payload: Dict[str, Any]) -> AuditEntry:
+    def record(self, kind: str, payload: dict[str, Any]) -> AuditEntry:
         """Seal and emit one audit entry.
 
         The payload is copied through JSON first, so the sealed content is exactly what is
@@ -765,7 +766,7 @@ class OutOfBandAuditLedger:
         **extra: Any,
     ) -> AuditEntry:
         """Record a Rhen decision together with its calibration certificate."""
-        payload: Dict[str, Any] = {
+        payload: dict[str, Any] = {
             "question": question,
             "chosen": chosen,
             "confidence": float(confidence),
@@ -775,7 +776,7 @@ class OutOfBandAuditLedger:
         payload.update(extra)
         return self.record("decision", payload)
 
-    def verify(self, entry: Any) -> Dict[str, Any]:
+    def verify(self, entry: Any) -> dict[str, Any]:
         """Check one entry's content hash, chain link and, when this ledger holds the key, its MAC.
 
         In remote-sealing mode the agent cannot check MACs, so ``mac_valid`` is None and
@@ -812,7 +813,7 @@ class OutOfBandAuditLedger:
             "sequence": seq,
         }
 
-    def verify_chain(self) -> Dict[str, Any]:
+    def verify_chain(self) -> dict[str, Any]:
         """Verify every entry held by this ledger; report the first sequence number that fails."""
         results = [self.verify(e) for e in self.entries]
         first_bad = next((r["sequence"] for r in results if not r["valid"]), None)
@@ -824,7 +825,7 @@ class OutOfBandAuditLedger:
             "remote_sealing": self.remote_sealing,
         }
 
-    def detect_gaps(self, external: Sequence[Dict[str, Any]]) -> List[int]:
+    def detect_gaps(self, external: Sequence[dict[str, Any]]) -> list[int]:
         """Sequence numbers present externally but absent from this ledger.
 
         A gap is the observable signature of an agent that stopped emitting. It is
@@ -840,7 +841,7 @@ class OutOfBandAuditLedger:
         self._sink.close()
 
 
-def verify_sealed_records(records: Sequence[Dict[str, Any]], key: bytes) -> Dict[str, Any]:
+def verify_sealed_records(records: Sequence[dict[str, Any]], key: bytes) -> dict[str, Any]:
     """Authenticate records stored by :func:`serve_audit_socket` (or a local ledger).
 
     For each record it checks that the entry hash matches the content and that the MAC
@@ -874,13 +875,13 @@ def verify_sealed_records(records: Sequence[Dict[str, Any]], key: bytes) -> Dict
     sealing_key = bytes(key)
     records = list(records)
     first_invalid: Optional[int] = None
-    gaps: List[int] = []
-    gap_ranges: List[Tuple[int, int]] = []
+    gaps: list[int] = []
+    gap_ranges: list[tuple[int, int]] = []
     missing = 0
-    segments: List[Dict[str, int]] = []
+    segments: list[dict[str, int]] = []
     segments_valid = True
     seen: set = set()  # entry hashes of every authenticated record so far
-    previous: Optional[Tuple[int, str]] = None  # (sequence, entry_hash) of the last record
+    previous: Optional[tuple[int, str]] = None  # (sequence, entry_hash) of the last record
 
     for index, record in enumerate(records):
         sound = False  # authentic, unique and consistent with its own segment
@@ -948,7 +949,7 @@ class SelectivityReport:
     feasible: bool
     reason: str
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return dict(self.__dict__)
 
 
@@ -982,11 +983,11 @@ class GeometrySelectiveClassifier:
     def __init__(self, max_radius: float = 1.0, min_accepted: int = 3) -> None:
         self.max_radius = float(max_radius)
         self.min_accepted = int(min_accepted)
-        self.centroids: Dict[Any, torch.Tensor] = {}
-        self.radii: Dict[Any, float] = {}
+        self.centroids: dict[Any, torch.Tensor] = {}
+        self.radii: dict[Any, float] = {}
         self.fitted = False
 
-    def fit(self, embeddings: torch.Tensor, labels: Sequence[Any]) -> "GeometrySelectiveClassifier":
+    def fit(self, embeddings: torch.Tensor, labels: Sequence[Any]) -> GeometrySelectiveClassifier:
         """Learn per-class centroids and intra-class radii."""
         if embeddings.dim() == 1:
             embeddings = embeddings.unsqueeze(0)
@@ -995,11 +996,11 @@ class GeometrySelectiveClassifier:
         if embeddings.shape[0] == 0:
             raise ValueError("cannot fit on an empty sample")
 
-        centroids: Dict[Any, torch.Tensor] = {}
-        radii: Dict[Any, float] = {}
+        centroids: dict[Any, torch.Tensor] = {}
+        radii: dict[Any, float] = {}
         for label in set(labels):
             mask = torch.tensor(
-                [l == label for l in labels], dtype=torch.bool, device=embeddings.device
+                [x == label for x in labels], dtype=torch.bool, device=embeddings.device
             )
             block = embeddings[mask]
             centroid = block.mean(dim=0)
@@ -1013,7 +1014,7 @@ class GeometrySelectiveClassifier:
         self.fitted = True
         return self
 
-    def _nearest(self, point: torch.Tensor) -> Tuple[Any, float]:
+    def _nearest(self, point: torch.Tensor) -> tuple[Any, float]:
         """The nearest class and the point's distance to it in units of that class's radius.
 
         Acceptance must use the same class as the prediction. A point with no finite
@@ -1032,7 +1033,7 @@ class GeometrySelectiveClassifier:
 
     def predict(
         self, embeddings: torch.Tensor, labels: Optional[Sequence[Any]] = None
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Score rows, returning decisions plus a selectivity diagnostic.
 
         ``uniformity`` is a 1-D proxy for the paper's sufficient condition: the
@@ -1042,9 +1043,9 @@ class GeometrySelectiveClassifier:
         if embeddings.dim() == 1:
             embeddings = embeddings.unsqueeze(0)
         n = int(embeddings.shape[0])
-        accept_flags: List[bool] = []
-        distances: List[float] = []
-        predicted: List[Any] = []
+        accept_flags: list[bool] = []
+        distances: list[float] = []
+        predicted: list[Any] = []
 
         for i in range(n):
             best_label, ratio = self._nearest(embeddings[i])
@@ -1053,7 +1054,7 @@ class GeometrySelectiveClassifier:
             predicted.append(best_label)
 
         accepted_idx = [i for i, ok in enumerate(accept_flags) if ok]
-        report: Dict[str, Any] = {
+        report: dict[str, Any] = {
             "accept": accept_flags,
             "predicted": predicted,
             "normalized_distance": distances,
@@ -1127,7 +1128,7 @@ class CheapVerifier:
     def __init__(self, min_auc_gain: float = 0.0, samples: int = 10) -> None:
         self.min_auc_gain = float(min_auc_gain)
         self.samples = int(samples)
-        self.measurements: List[Dict[str, Any]] = []
+        self.measurements: list[dict[str, Any]] = []
 
     @staticmethod
     def auroc(scores: Sequence[float], labels: Sequence[int]) -> float:
@@ -1157,7 +1158,7 @@ class CheapVerifier:
         probs: Sequence[Sequence[float]],
         labels: Sequence[int],
         sample_probs: Optional[Sequence[Sequence[Sequence[float]]]] = None,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Score candidate verification signals.
 
         Args:
@@ -1167,9 +1168,9 @@ class CheapVerifier:
                 vectors, used to compute discrete semantic entropy. Supplying it
                 is how you demonstrate that the extra samples do not pay.
         """
-        top1: List[float] = []
-        margin: List[float] = []
-        neg_entropy: List[float] = []
+        top1: list[float] = []
+        margin: list[float] = []
+        neg_entropy: list[float] = []
         for row in probs:
             p = torch.tensor(list(row), dtype=torch.float32)
             p = p / p.sum().clamp_min(1e-12)
@@ -1178,14 +1179,14 @@ class CheapVerifier:
             margin.append(float(top2[0] - top2[1]) if top2.numel() > 1 else 0.0)
             neg_entropy.append(float((p * p.clamp_min(1e-12).log()).sum()))
 
-        out: Dict[str, Any] = {
+        out: dict[str, Any] = {
             "top1_probability": {"auc": self.auroc(top1, labels), "extra_calls": 0},
             "decision_margin": {"auc": self.auroc(margin, labels), "extra_calls": 0},
             "neg_entropy": {"auc": self.auroc(neg_entropy, labels), "extra_calls": 0},
         }
 
         if sample_probs is not None:
-            dse: List[float] = []
+            dse: list[float] = []
             for group in sample_probs:
                 if not group:
                     dse.append(0.0)
@@ -1193,7 +1194,7 @@ class CheapVerifier:
                 answers = [
                     int(torch.tensor(list(r), dtype=torch.float32).argmax()) for r in group
                 ]
-                counts: Dict[int, int] = {}
+                counts: dict[int, int] = {}
                 for a in answers:
                     counts[a] = counts.get(a, 0) + 1
                 n = len(answers)
@@ -1209,7 +1210,7 @@ class CheapVerifier:
             key=lambda k: out[k]["auc"],
         )
         free_auc = out[best_free]["auc"]
-        recommendations: List[Dict[str, Any]] = []
+        recommendations: list[dict[str, Any]] = []
         for name, val in out.items():
             gain = val["auc"] - free_auc
             worth_it = val["extra_calls"] == 0 or gain > self.min_auc_gain
@@ -1264,15 +1265,15 @@ class BranchSparsityTracker:
     def __init__(self, threshold: float = 1e-3, min_loops: int = 2) -> None:
         self.threshold = float(threshold)
         self.min_loops = int(min_loops)
-        self._previous: Optional[Dict[int, torch.Tensor]] = None
-        self._last_delta: Dict[int, float] = {}
-        self._frozen: Dict[int, int] = {}  # branch -> loop at which it froze
+        self._previous: Optional[dict[int, torch.Tensor]] = None
+        self._last_delta: dict[int, float] = {}
+        self._frozen: dict[int, int] = {}  # branch -> loop at which it froze
         self._loop_seen = 0
-        self.history: List[Dict[str, Any]] = []
+        self.history: list[dict[str, Any]] = []
 
-    def observe(self, loop_idx: int, branch_states: Dict[int, torch.Tensor]) -> Dict[str, Any]:
+    def observe(self, loop_idx: int, branch_states: dict[int, torch.Tensor]) -> dict[str, Any]:
         """Record one loop's per-branch states and compute per-branch deltas."""
-        deltas: Dict[int, float] = {}
+        deltas: dict[int, float] = {}
         for branch_id, state in branch_states.items():
             if self._previous is not None and branch_id in self._previous:
                 prev = self._previous[branch_id]
@@ -1297,17 +1298,17 @@ class BranchSparsityTracker:
         self.history.append(record)
         return record
 
-    def frozen_branches(self) -> List[int]:
+    def frozen_branches(self) -> list[int]:
         """Branches whose movement fell below the threshold."""
         return sorted(self._frozen)
 
-    def active_branches(self) -> List[int]:
+    def active_branches(self) -> list[int]:
         """Branches still moving, i.e. those that still deserve a forward pass."""
         if not self._last_delta:
             return []
         return sorted(b for b, d in self._last_delta.items() if d > self.threshold)
 
-    def estimated_savings(self, total_loops: int) -> Dict[str, Any]:
+    def estimated_savings(self, total_loops: int) -> dict[str, Any]:
         """Fraction of loop-branches that could have been skipped.
 
         Only counts a branch as saveable once it has had at least ``min_loops``
@@ -1321,7 +1322,7 @@ class BranchSparsityTracker:
                 "total_loops": total_loops,
             }
         saved = 0
-        for branch, froze_at in self._frozen.items():
+        for _branch, froze_at in self._frozen.items():
             if froze_at >= self.min_loops:
                 saved += total_loops - froze_at
         total = total_loops * max(1, len(self._frozen) + len(self.active_branches()))

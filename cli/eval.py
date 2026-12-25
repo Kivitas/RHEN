@@ -14,11 +14,13 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from typing import Any, Dict, Optional, Sequence
+from collections.abc import Sequence
+from typing import Any, Optional
 
-from rhen import RhenEngine
 from cli._errors import report_user_errors
+from rhen import RhenEngine
 from rhen.research import device as devmod
+from rhen.research.errors import UserInputError
 from rhen.research.evaluate import (
     check_eval_args,
     evaluate_decisions,
@@ -27,7 +29,6 @@ from rhen.research.evaluate import (
     load_splits,
     resolve_precision,
 )
-from rhen.research.errors import UserInputError
 from rhen.research.inference import (
     CALIBRATION_FILE,
     apply_calibration,
@@ -39,6 +40,7 @@ from rhen.research.inference import (
 )
 from rhen.research.manifest import write_json
 from rhen.research.presets import preset_config
+
 try:
     from rhen.config import EOSConfig
     from rhen.model import EOSModel
@@ -176,7 +178,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def format_summary_card(report: Dict[str, Any]) -> str:
+def format_summary_card(report: dict[str, Any]) -> str:
     """Format evaluation results into a clean terminal report card."""
     lines = []
     lines.append("=" * 72)
@@ -298,7 +300,7 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
     check_num_loops(model, args.num_loops)
     tokenizer = load_tokenizer(args.checkpoint, args.tokenizer)
 
-    report: Dict[str, Any] = {
+    report: dict[str, Any] = {
         "checkpoint": os.path.abspath(args.checkpoint) if args.checkpoint else f"preset:{args.preset}",
         "device": str(device),
         "precision": policy.name,
