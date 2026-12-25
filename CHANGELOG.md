@@ -44,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `OrchestratorConfig`: `use_fused_recurrent_kernels`, `checkpoint_policy`, `use_triton`
 
 ### Fixed
+- **Audit receiver no longer loses records** (ENG-02). It keeps idle connections open and serves each on its own thread; `SocketAuditSink` reconnects when the peer has closed. There is still no acknowledgement. A store write failure now stops the receiver with `OSError`.
+- **Audit ledger concurrency and restarts** (ENG-09, ENG-10). `record` is thread-safe. `verify_sealed_records` reports `segments`, so honest restarts in one file verify.
+- **Audit sink and receiver edges** (ENG-34, ENG-36, ENG-37). `FileAuditSink` failures raise `AuditSinkError`; only authenticated records count toward gaps, `gaps` lists at most 10,000 numbers (`gap_ranges`, `missing_count` are complete); IPv6 loopback works.
+- **`GeometrySelectiveClassifier`** (ENG-26). Acceptance uses the predicted class's radius, and `fit` discards earlier classes.
 - **Action cards execute at most once under concurrency** (ENG-01). `ActionStagingEngine` holds one re-entrant lock for every state transition and claims a card atomically before its executor runs outside the lock.
 - **Abstained decisions cannot execute** (ENG-04, engine part). They are still staged, but carry a signed abstention marker and fail the new "Decision Abstention Gate" preflight check (`escalate` cards are exempt).
 - **Replay and unsigned critical evidence** (ENG-08). Executed ids go to a pluggable `executed_id_store` (`seen`/`add`, optional atomic `claim`; default `InMemoryExecutedIdStore`); a shared store refuses replays across engines. Editing `metadata["conformal_set"]` no longer affects the critical gate.
@@ -59,6 +63,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Router grouping.** `HierarchicalChoiceRouter` groups options by character-trigram similarity (balanced, deterministic k-medoids) instead of by position, and labels each group with its medoid. Its accuracy against a flat scorer is not measured in this repo.
 - **Banking77 measurement.** `benchmarks/banking77/` reports baselines on the full 3,080-example test split: TF-IDF logistic regression 87.9% (2,707 correct), TF-IDF nearest centroid 80.8%, majority class 1.3%. The untrained RHEN variant was run on 3 examples only (0 of 3 correct). It is a pipeline check, not an accuracy estimate.
 - **README claims.** Removed "production-grade" and "Mission-Critical" from the introduction, and removed "empirically calibrated" and "coverage guarantees" wording. Removed the unmeasured router claim "scores <25% of options without accuracy loss". Calibration, conformal coverage, router accuracy and the absence of comparisons with other systems are now listed under "Known limitations".
+
+### Security
+- **Audit receiver survives hostile input** (ENG-03). A TCP reset, deeply nested JSON, an oversized number or a lone surrogate no longer stops it; the verifiers report such records as invalid.
+- **Audit receiver no longer deletes non-socket files** (ENG-35) at the unix socket path; it raises `ValueError`.
 
 ---
 
