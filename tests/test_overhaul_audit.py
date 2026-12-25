@@ -102,12 +102,11 @@ def test_records_spaced_past_the_idle_timeout_all_arrive():
 
 
 def test_an_idle_connection_does_not_block_another():
-    with Receiver() as rx:
-        with _connect(rx.address):
-            ledger = OutOfBandAuditLedger(sink=SocketAuditSink(rx.address))
-            ledger.record("x", {})
-            stored = rx.wait_for(1)
-            ledger.close()
+    with Receiver() as rx, _connect(rx.address):
+        ledger = OutOfBandAuditLedger(sink=SocketAuditSink(rx.address))
+        ledger.record("x", {})
+        stored = rx.wait_for(1)
+        ledger.close()
     assert len(stored) == 1
 
 

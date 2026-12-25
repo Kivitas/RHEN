@@ -5,30 +5,42 @@ Ergonomic API (decide/evaluate), Adapter Pooling, and MockEncoder.
 
 import json
 import os
-import pytest
+
 import numpy as np
+import pytest
 import torch
 
-from rhen import (
-    Noul, NoulResult,
-    Choice, ChoiceResult,
-    Score, ScoreResult,
-    MultiChoice, MultiChoiceResult,
-    Range, RangeResult,
-    Extract, ExtractResult,
-    Cascade, CascadeResult,
-    SchemaMutation,
-    AbstentionVerdict,
-    ANSWER, ABSTAIN, NEED_CLARIFICATION,
-    RhenAbstentionError,
-    decide, evaluate,
-    get_default_engine, reset_default_engine,
-    ContextBuilder,
-    ActionCard,
-    MockEncoder,
-    HuggingFaceEncoderAdapter,
-)
 import rhen.engine as rhen_engine
+from rhen import (
+    ABSTAIN,
+    ANSWER,
+    NEED_CLARIFICATION,
+    AbstentionVerdict,
+    ActionCard,
+    Cascade,
+    CascadeResult,
+    Choice,
+    ChoiceResult,
+    ContextBuilder,
+    Extract,
+    ExtractResult,
+    HuggingFaceEncoderAdapter,
+    MockEncoder,
+    MultiChoice,
+    MultiChoiceResult,
+    Noul,
+    NoulResult,
+    Range,
+    RangeResult,
+    RhenAbstentionError,
+    SchemaMutation,
+    Score,
+    ScoreResult,
+    decide,
+    evaluate,
+    get_default_engine,
+    reset_default_engine,
+)
 
 
 class TestPackagingAndFacade:

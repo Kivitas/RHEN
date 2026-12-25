@@ -3,18 +3,19 @@ Verification Suite for Pillar 4 (Online Adaptive Conformal Risk Control)
 and Pillar 6 (Cryptographic Merkle Action Ledger & Multi-Agent BFT Consensus).
 """
 
-import time
-import math
 import hashlib
 import json
-from config import EOSConfig
-from meta_cognitive_monitor import AdaptiveConformalEngine, MetaCognitiveMonitor
+import math
+import time
+
 from agent_tools import (
     ActionCard,
     ActionStagingEngine,
-    MerkleActionLedger,
     BFTConsensusEngine,
+    MerkleActionLedger,
 )
+from config import EOSConfig
+from meta_cognitive_monitor import AdaptiveConformalEngine, MetaCognitiveMonitor
 
 
 def test_adaptive_conformal_engine():

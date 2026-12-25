@@ -16,7 +16,7 @@ import random
 import sys
 import warnings
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Optional
 
 import torch
 
@@ -53,7 +53,7 @@ def is_available(device_type: str) -> bool:
     raise ValueError(f"unknown device type {device_type!r}; expected one of {DEVICE_TYPES}")
 
 
-def available_device_types() -> List[str]:
+def available_device_types() -> list[str]:
     return [d for d in AUTO_ORDER if is_available(d)]
 
 
@@ -131,7 +131,7 @@ class PrecisionPolicy:
     autocast_dtype: Optional[torch.dtype]
     use_grad_scaler: bool
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "autocast_dtype": str(self.autocast_dtype) if self.autocast_dtype is not None else None,
@@ -193,7 +193,7 @@ def synchronize(device: torch.device) -> None:
         module.synchronize()
 
 
-def memory_stats(device: torch.device) -> Dict[str, float]:
+def memory_stats(device: torch.device) -> dict[str, float]:
     """Peak and current allocated memory in GiB, when the device reports it."""
     module = _device_module(device.type)
     if module is None or not hasattr(module, "max_memory_allocated"):
@@ -232,9 +232,9 @@ def seed_everything(seed: int, rank: int = 0, deterministic: bool = False) -> in
     return rank_seed
 
 
-def describe_environment(device: Optional[torch.device] = None) -> Dict[str, Any]:
+def describe_environment(device: Optional[torch.device] = None) -> dict[str, Any]:
     """Versions and hardware, recorded in every run manifest."""
-    info: Dict[str, Any] = {
+    info: dict[str, Any] = {
         "python": sys.version.split()[0],
         "platform": platform.platform(),
         "torch": torch.__version__,

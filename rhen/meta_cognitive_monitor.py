@@ -14,7 +14,7 @@ confidence is rewritten. Missing inputs are reported (for example through
 
 import math
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Optional
 
 try:
     from rhen.config import EOSConfig
@@ -30,7 +30,7 @@ def _check_alpha(alpha: float) -> float:
     return value
 
 
-def _conformal_quantile(sorted_scores: List[float], alpha: float) -> float:
+def _conformal_quantile(sorted_scores: list[float], alpha: float) -> float:
     """The ceil((n + 1) * (1 - alpha))-th smallest score, or 1.0 when that rank exceeds n."""
     n = len(sorted_scores)
     # The tolerance stops float error (e.g. 123.00000000000001) from adding a rank.
@@ -53,11 +53,11 @@ class ConformalPredictionEngine:
 
     def __init__(self, alpha: float = 0.05):
         self.alpha = _check_alpha(alpha)
-        self.calibration_scores: List[float] = []
+        self.calibration_scores: list[float] = []
         self.quantile_threshold: float = 1.0 - self.alpha  # Fallback until calibrate() runs
         self.calibrated: bool = False
 
-    def calibrate(self, non_conformity_scores: List[float], alpha: Optional[float] = None) -> float:
+    def calibrate(self, non_conformity_scores: list[float], alpha: Optional[float] = None) -> float:
         """
         Calibrates quantile threshold:
         q_hat = Quantile(scores; ceil((n + 1) * (1 - alpha)) / n)
@@ -86,9 +86,9 @@ class ConformalPredictionEngine:
 
     def predict_set(
         self,
-        probabilities: Union[List[float], Dict[str, float]],
+        probabilities: list[float] | dict[str, float],
         alpha: Optional[float] = None,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Returns conformal prediction set C(S) = {o_k : p(o_k) >= 1.0 - q_hat}.
         Returns dict with:
@@ -117,7 +117,7 @@ class ConformalPredictionEngine:
         threshold = 1.0 - q_hat
         eps = 1e-9
 
-        prediction_set: List[Any] = []
+        prediction_set: list[Any] = []
         if isinstance(probabilities, dict):
             for k_opt, p in probabilities.items():
                 if float(p) >= threshold - eps:
@@ -159,11 +159,11 @@ class AdaptiveConformalEngine:
         self.alpha = float(alpha)
         self.eta = float(eta)
         self.quantile_threshold = float(initial_quantile) if initial_quantile is not None else (1.0 - self.alpha)
-        self.history: List[Dict[str, Any]] = []
+        self.history: list[dict[str, Any]] = []
         self.consecutive_errors: int = 0
         self.drift_detected: bool = False
 
-    def update(self, y_true: Any, prediction_set: List[Any], non_conformity_score: Optional[float] = None) -> Dict[str, Any]:
+    def update(self, y_true: Any, prediction_set: list[Any], non_conformity_score: Optional[float] = None) -> dict[str, Any]:
         # Check if y_true in prediction_set
         covered = (y_true in prediction_set)
         err = 0.0 if covered else 1.0
@@ -196,14 +196,14 @@ class AdaptiveConformalEngine:
         self.history.append(record)
         return record
 
-    def predict_set(self, probabilities: Union[List[float], Dict[str, float]]) -> Dict[str, Any]:
+    def predict_set(self, probabilities: list[float] | dict[str, float]) -> dict[str, Any]:
         threshold = max(0.0, 1.0 - self.quantile_threshold)
         eps = 1e-9
 
         if hasattr(probabilities, "tolist"):
             probabilities = probabilities.tolist()
 
-        prediction_set: List[Any] = []
+        prediction_set: list[Any] = []
         if isinstance(probabilities, dict):
             for k_opt, p in probabilities.items():
                 if float(p) >= threshold - eps:
@@ -248,7 +248,7 @@ class EnergyOODDetector:
 
     def compute_energy(
         self,
-        logits_or_scores: Union[List[float], Dict[str, float]],
+        logits_or_scores: list[float] | dict[str, float],
         temperature: float = 1.0,
     ) -> float:
         """
@@ -305,18 +305,18 @@ class MetaCognitiveMonitor:
     
     def __init__(self, config: EOSConfig):
         self.config = config
-        self.decision_history: List[Dict[str, Any]] = []
+        self.decision_history: list[dict[str, Any]] = []
         # Per-mode calibration factors. Nothing writes them, so they stay empty and no
         # confidence is adjusted from them; kept so get_calibration_report() is stable.
-        self.confidence_calibration: Dict[str, float] = {}
-        self.error_patterns: Dict[str, int] = defaultdict(int)
-        self.success_patterns: Dict[str, int] = defaultdict(int)
+        self.confidence_calibration: dict[str, float] = {}
+        self.error_patterns: dict[str, int] = defaultdict(int)
+        self.success_patterns: dict[str, int] = defaultdict(int)
         
         # Binned calibration parameters (10 equal bins in [0, 1])
-        self.calibration_history: List[Dict[str, Any]] = []
+        self.calibration_history: list[dict[str, Any]] = []
         self.confidence_bins = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
-        self.bin_predictions: Dict[int, List[float]] = {i: [] for i in range(len(self.confidence_bins) - 1)}
-        self.bin_accuracies: Dict[int, List[float]] = {i: [] for i in range(len(self.confidence_bins) - 1)}
+        self.bin_predictions: dict[int, list[float]] = {i: [] for i in range(len(self.confidence_bins) - 1)}
+        self.bin_accuracies: dict[int, list[float]] = {i: [] for i in range(len(self.confidence_bins) - 1)}
         
         # Platt scaling parameters: calibrated_p = 1 / (1 + exp(A * p + B)).
         # Reference values only: decision monitoring does not apply them.
@@ -332,7 +332,7 @@ class MetaCognitiveMonitor:
     # Uncertainty Decomposition
     # --------------------------------------------------------------------------
 
-    def compute_uncertainty(self, probabilities: Union[List[float], Dict[str, float]]) -> Dict[str, float]:
+    def compute_uncertainty(self, probabilities: list[float] | dict[str, float]) -> dict[str, float]:
         """
         Decomposes total uncertainty into Epistemic and Aleatoric components.
         
@@ -377,7 +377,7 @@ class MetaCognitiveMonitor:
             "epistemic_uncertainty": epistemic,
         }
 
-    def decompose_uncertainty(self, probabilities: Union[List[float], Dict[str, float]]) -> Dict[str, float]:
+    def decompose_uncertainty(self, probabilities: list[float] | dict[str, float]) -> dict[str, float]:
         """Convenience alias for compute_uncertainty."""
         return self.compute_uncertainty(probabilities)
 
@@ -387,7 +387,7 @@ class MetaCognitiveMonitor:
 
     def compute_ece(
         self,
-        decisions: Optional[List[Dict[str, Any]]] = None,
+        decisions: Optional[list[dict[str, Any]]] = None,
         n_bins: int = 10,
     ) -> float:
         """
@@ -401,7 +401,7 @@ class MetaCognitiveMonitor:
         """
         if decisions is not None:
             # Only labeled decisions with a stated confidence are counted.
-            usable: List[Tuple[float, float]] = []
+            usable: list[tuple[float, float]] = []
             for d in decisions:
                 if not isinstance(d, dict) or d.get("ground_truth") is None or d.get("confidence") is None:
                     continue
@@ -475,7 +475,7 @@ class MetaCognitiveMonitor:
     def detect_confidence_anomaly(
         self,
         confidence: float,
-        probabilities: Union[List[float], Dict[str, float]],
+        probabilities: list[float] | dict[str, float],
     ) -> bool:
         """
         Detects anomalies such as high-entropy decision distributions
@@ -494,9 +494,9 @@ class MetaCognitiveMonitor:
 
     def compute_conformal_set(
         self,
-        probabilities: Union[List[float], Dict[str, float]],
+        probabilities: list[float] | dict[str, float],
         alpha: Optional[float] = None,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Computes finite-sample conformal prediction set C(S) with guaranteed coverage (1 - alpha).
         The guarantee only holds once the engine is calibrated; the result's ``calibrated``
@@ -506,8 +506,8 @@ class MetaCognitiveMonitor:
 
     def compute_adaptive_conformal_set(
         self,
-        probabilities: Union[List[float], Dict[str, float]],
-    ) -> Dict[str, Any]:
+        probabilities: list[float] | dict[str, float],
+    ) -> dict[str, Any]:
         """
         Computes online adaptive conformal prediction set C_t(S) with empirical coverage guarantee.
         """
@@ -516,10 +516,10 @@ class MetaCognitiveMonitor:
     def update_adaptive_conformal(
         self,
         y_true: Any,
-        prediction_set: Optional[List[Any]] = None,
-        probabilities: Optional[Union[List[float], Dict[str, float]]] = None,
+        prediction_set: Optional[list[Any]] = None,
+        probabilities: Optional[list[float] | dict[str, float]] = None,
         non_conformity_score: Optional[float] = None,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Updates the online adaptive conformal engine with observed ground truth.
         If prediction_set is omitted, it is dynamically computed from probabilities.
@@ -537,9 +537,9 @@ class MetaCognitiveMonitor:
 
     def compute_free_energy(
         self,
-        scores: Union[List[float], Dict[str, float]],
+        scores: list[float] | dict[str, float],
         temperature: float = 1.0,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Computes Helmholtz free energy E(q, S) and evaluates OOD status.
         Higher energy indicates unanswerable / out-of-distribution state.
@@ -560,17 +560,17 @@ class MetaCognitiveMonitor:
 
     async def monitor_decision(
         self,
-        decision_result: Dict[str, Any],
+        decision_result: dict[str, Any],
         context: Any,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Async monitor decision quality and apply meta-cognitive corrections."""
         return self.monitor_decision_sync(decision_result, context)
 
     def monitor_decision_sync(
         self,
-        decision_result: Dict[str, Any],
+        decision_result: dict[str, Any],
         context: Any,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Synchronously monitor decision quality and attach diagnostics and flags.
 
@@ -610,8 +610,8 @@ class MetaCognitiveMonitor:
             uncertainty = {}
         decision_result["uncertainty"] = uncertainty
 
-        conformal_set: Dict[str, Any] = {}
-        adaptive_conformal_set: Dict[str, Any] = {}
+        conformal_set: dict[str, Any] = {}
+        adaptive_conformal_set: dict[str, Any] = {}
         if raw_probs is None:
             # Conformal sets need an explicit probability vector; none is computed without one.
             decision_result["probabilities_missing"] = True
@@ -623,7 +623,7 @@ class MetaCognitiveMonitor:
 
         # Energy uses explicit scores or logits only, whether or not probabilities are present.
         # Probabilities are never used as scores.
-        energy_ood: Dict[str, Any] = {}
+        energy_ood: dict[str, Any] = {}
         if raw_scores is not None:
             energy_ood = self.compute_free_energy(raw_scores)
             decision_result["energy_ood"] = energy_ood
@@ -665,17 +665,17 @@ class MetaCognitiveMonitor:
 
     async def self_correct(
         self,
-        initial_decision: Dict[str, Any],
+        initial_decision: dict[str, Any],
         context: Any,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Async self-correction."""
         return self.self_correct_sync(initial_decision, context)
 
     def self_correct_sync(
         self,
-        initial_decision: Dict[str, Any],
+        initial_decision: dict[str, Any],
         context: Any,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Applies self-correction based on meta-cognitive analysis.
 
@@ -683,7 +683,7 @@ class MetaCognitiveMonitor:
         escalation fields). The initial decision is not modified, and its stated confidence
         is never rewritten or rescaled.
         """
-        corrections: Dict[str, Any] = {}
+        corrections: dict[str, Any] = {}
         applied = False
 
         confidence = self._extract_confidence(initial_decision)
@@ -725,24 +725,24 @@ class MetaCognitiveMonitor:
 
     async def analyze_decision_quality(
         self,
-        results: List[Any],
+        results: list[Any],
         context: Any,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Async analysis wrapper."""
         return self.analyze_decision_quality_sync(results, context)
 
     def analyze_decision_quality_sync(
         self,
-        results: List[Any],
+        results: list[Any],
         context: Any,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Analyzes quality across a batch of decisions (distribution and recommendations).
 
         This is read-only with respect to calibration: the batch is not added to the ECE
         bins, so compute_ece() is unchanged by this call.
         """
-        analysis: Dict[str, Any] = {
+        analysis: dict[str, Any] = {
             "total_decisions": len(results),
             "avg_confidence": 0.0,
             "ece": self.compute_ece(),
@@ -818,7 +818,7 @@ class MetaCognitiveMonitor:
         })
 
     @staticmethod
-    def _explicit_vector(value: Any) -> Optional[Union[List[float], Dict[str, float]]]:
+    def _explicit_vector(value: Any) -> Optional[list[float] | dict[str, float]]:
         """
         Returns a plain copy of an explicitly supplied probability or score vector, or
         None when the value is absent, empty or not a vector. Tensors and arrays are
@@ -842,13 +842,13 @@ class MetaCognitiveMonitor:
             return float(result.confidence)
         return 0.5
 
-    def _extract_path(self, result: Dict[str, Any]) -> List[str]:
+    def _extract_path(self, result: dict[str, Any]) -> list[str]:
         """Extracts execution layer path."""
         if isinstance(result, dict):
             return result.get("path_taken", ["semantic"])
         return ["semantic"]
 
-    def get_calibration_report(self) -> Dict[str, Any]:
+    def get_calibration_report(self) -> dict[str, Any]:
         """Returns a comprehensive calibration and health diagnostic report."""
         return {
             "total_decisions_monitored": len(self.decision_history),
@@ -872,9 +872,9 @@ class RhenCalibrator:
 
     @staticmethod
     def fit_temperature(
-        logits: List[List[float]],
-        labels: List[int],
-        bounds: Tuple[float, float] = (0.25, 4.0),
+        logits: list[list[float]],
+        labels: list[int],
+        bounds: tuple[float, float] = (0.25, 4.0),
         max_iter: int = 30,
         tol: float = 1e-4,
     ) -> float:
@@ -929,7 +929,7 @@ class RhenCalibrator:
         return float(math.exp(best_log_t))
 
     @staticmethod
-    def compute_brier_score(probabilities: List[List[float]], labels: List[int]) -> float:
+    def compute_brier_score(probabilities: list[list[float]], labels: list[int]) -> float:
         """
         Computes multi-class Brier score: (1/N) * sum_{i=1}^N (1/K) * sum_{k=1}^K (p_ik - y_ik)^2.
         """
@@ -944,10 +944,10 @@ class RhenCalibrator:
 
     @staticmethod
     def compute_coverage_at_error_budget(
-        probabilities: List[List[float]],
-        labels: List[int],
+        probabilities: list[list[float]],
+        labels: list[int],
         error_budget: float = 0.05,
-    ) -> Dict[str, float]:
+    ) -> dict[str, float]:
         """
         Evaluates selective classification: accepts predictions with confidence >= threshold
         guaranteeing the empirical error on accepted samples does not exceed error_budget.

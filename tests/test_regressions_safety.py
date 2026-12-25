@@ -703,7 +703,7 @@ class TestAuditLedgerHonesty(unittest.TestCase):
         ))
         try:
             self.assertTrue(stack.audit.remote_sealing)
-            self.assertIsNone(getattr(stack.audit, "_OutOfBandAuditLedger__sealing_key"))
+            self.assertIsNone(stack.audit._OutOfBandAuditLedger__sealing_key)
         finally:
             stack.close()
 
@@ -786,7 +786,7 @@ class TestAuditLedgerHonesty(unittest.TestCase):
         finally:
             stop.set()
 
-        with open(store, "r", encoding="utf-8") as handle:
+        with open(store, encoding="utf-8") as handle:
             stored = [json.loads(line) for line in handle if line.strip()]
         self.assertEqual([r["payload"]["chosen"] for r in stored], ["Failover", "Scale"])
         self.assertTrue(all(isinstance(r.get("mac"), str) for r in stored))

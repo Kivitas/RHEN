@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Optional
 
 import torch
 
@@ -28,7 +29,7 @@ def _pad_log_probs(prob_lists: Sequence[Sequence[float]]) -> torch.Tensor:
     return out
 
 
-def apply_temperature(probs: Sequence[float], temperature: float) -> List[float]:
+def apply_temperature(probs: Sequence[float], temperature: float) -> list[float]:
     if temperature == 1.0:
         return [float(p) for p in probs]
     logp = _pad_log_probs([probs])[0]
@@ -90,12 +91,12 @@ class DecisionCalibration:
     conformal_qhat: Optional[float] = None
     n_calibration: int = 0
     fitted_on: str = ""
-    metrics: Dict[str, Any] = field(default_factory=dict)
+    metrics: dict[str, Any] = field(default_factory=dict)
 
-    def apply(self, probs: Sequence[float]) -> List[float]:
+    def apply(self, probs: Sequence[float]) -> list[float]:
         return apply_temperature(probs, self.temperature)
 
-    def prediction_set(self, probs: Sequence[float]) -> Optional[List[int]]:
+    def prediction_set(self, probs: Sequence[float]) -> Optional[list[int]]:
         if self.conformal_qhat is None:
             return None
         calibrated = self.apply(probs)
@@ -106,13 +107,13 @@ class DecisionCalibration:
             json.dump(asdict(self), fh, indent=2)
 
     @classmethod
-    def load(cls, path: str) -> "DecisionCalibration":
+    def load(cls, path: str) -> DecisionCalibration:
         """Read a saved calibration; raise ``UserInputError`` if it is malformed.
 
         A file with neither ``temperature`` nor ``conformal_qhat`` is malformed: it
         calibrates nothing.
         """
-        with open(path, "r", encoding="utf-8") as fh:
+        with open(path, encoding="utf-8") as fh:
             try:
                 data = json.load(fh)
                 if not isinstance(data, dict) or not {"temperature", "conformal_qhat"} & data.keys():
@@ -139,7 +140,7 @@ class DecisionCalibration:
 
 
 def fit_decision_calibration(
-    records: Sequence[Dict[str, Any]], alpha: Optional[float] = 0.1, fitted_on: str = ""
+    records: Sequence[dict[str, Any]], alpha: Optional[float] = 0.1, fitted_on: str = ""
 ) -> DecisionCalibration:
     """Fit temperature (then conformal on the temperature-scaled probabilities) on single-label records."""
     usable = [r for r in records if r.get("label_index") is not None]
@@ -157,7 +158,7 @@ def fit_decision_calibration(
     )
 
 
-def calibrate_records(records: Sequence[Dict[str, Any]], calibration: DecisionCalibration) -> List[Dict[str, Any]]:
+def calibrate_records(records: Sequence[dict[str, Any]], calibration: DecisionCalibration) -> list[dict[str, Any]]:
     """Copies of single-label records with temperature-scaled probabilities."""
     out = []
     for r in records:

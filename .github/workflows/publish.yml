@@ -30,12 +30,12 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip setuptools wheel build
-          python -m pip install pyflakes
+          python -m pip install ruff
           python -m pip install -e ".[dev]"
 
-      - name: Run Pyflakes
+      - name: Run Ruff
         run: |
-          python -m pyflakes $(git ls-files '*.py')
+          ruff check .
 
       - name: Run Test Suite
         run: |

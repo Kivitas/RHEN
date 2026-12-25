@@ -40,7 +40,8 @@ multi-label ``MultiChoice``), matching the original formulation.
 
 import json
 import math
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from collections.abc import Callable
+from typing import Any, Optional
 
 import torch
 import torch.nn.functional as F
@@ -73,8 +74,8 @@ DEFAULT_BRIER_WEIGHT: float = 0.5
 # --------------------------------------------------------------------------------------
 
 def compute_ddpo_loss(
-    chosen_scores: Union[torch.Tensor, List[float]],
-    rejected_scores: Union[torch.Tensor, List[float]],
+    chosen_scores: torch.Tensor | list[float],
+    rejected_scores: torch.Tensor | list[float],
     beta: float = DEFAULT_DDPO_BETA,
     margin: float = 0.0,
     reduction: str = "mean",
@@ -128,7 +129,7 @@ def compute_permutation_invariance_loss(
     pointer_head,
     q_repr: torch.Tensor,
     option_reprs: torch.Tensor,
-    permutation: Optional[List[int]] = None,
+    permutation: Optional[list[int]] = None,
     kv_latent: Optional[torch.Tensor] = None,
     reduction: str = "batchmean",
     kv_mask: Optional[torch.Tensor] = None,
@@ -218,7 +219,7 @@ def compute_permutation_invariance_loss(
 # Decision curriculum loading (JSONL)
 # --------------------------------------------------------------------------------------
 
-def load_rhen_curriculum(path: str) -> List[Dict[str, Any]]:
+def load_rhen_curriculum(path: str) -> list[dict[str, Any]]:
     """Load a JSONL decision-curriculum file for auxiliary Rhen loss training.
 
     Each line must be a JSON object containing:
@@ -231,8 +232,8 @@ def load_rhen_curriculum(path: str) -> List[Dict[str, Any]]:
     Optional keys: ``ddpo_pairs`` (``[[chosen_idx, rejected_idx], ...]``),
     ``compute_perm_loss`` (bool) and the ``lambda_*`` per-item overrides.
     """
-    items: List[Dict[str, Any]] = []
-    with open(path, "r", encoding="utf-8") as handle:
+    items: list[dict[str, Any]] = []
+    with open(path, encoding="utf-8") as handle:
         for line_no, line in enumerate(handle, start=1):
             line = line.strip()
             if not line or line.startswith("#"):
@@ -256,7 +257,7 @@ def build_rhen_curriculum_provider(
     tokenizer=None,
     repeat: bool = True,
     cache: bool = True,
-) -> Callable[[int], Optional[Dict[str, Any]]]:
+) -> Callable[[int], Optional[dict[str, Any]]]:
     """Build a per-step provider closure over a JSONL decision curriculum.
 
     The closure cycles through the curriculum, packing each entry with the Rhen
@@ -274,9 +275,9 @@ def build_rhen_curriculum_provider(
         raise ValueError(f"Decision curriculum '{path}' contains no usable entries.")
 
     packer = get_rhen_packer(tokenizer)
-    packed_cache: Dict[int, Any] = {}
+    packed_cache: dict[int, Any] = {}
 
-    def provider(step: int) -> Optional[Dict[str, Any]]:
+    def provider(step: int) -> Optional[dict[str, Any]]:
         idx = (int(step) - 1) % len(items)
         if not repeat and int(step) > len(items):
             return None
@@ -292,7 +293,7 @@ def build_rhen_curriculum_provider(
             if cache:
                 packed_cache[idx] = packed
 
-        spec: Dict[str, Any] = {
+        spec: dict[str, Any] = {
             "packed_sequence": packed,
             "branch_labels": item["labels"],
             "ddpo_pairs": item.get("ddpo_pairs"),
@@ -325,9 +326,9 @@ def _ordinal_cdf_target(num_levels: int, label: float, device: torch.device) -> 
 def compute_rhen_multi_task_loss(
     model: "EOSModel",
     packed_sequence,
-    branch_labels: List[Union[int, float, bool]],
+    branch_labels: list[int | float | bool],
     device: torch.device,
-    ddpo_pairs: Optional[List[Tuple[int, int]]] = None,
+    ddpo_pairs: Optional[list[tuple[int, int]]] = None,
     compute_perm_loss: bool = False,
     ddpo_beta: float = DEFAULT_DDPO_BETA,
     lambda_choice: float = 1.0,
@@ -336,8 +337,8 @@ def compute_rhen_multi_task_loss(
     lambda_ddpo: float = 1.0,
     lambda_perm: float = 1.0,
     perm_samples: int = 1,
-    precomputed_results: Optional[List[Dict[str, Any]]] = None,
-) -> Tuple[torch.Tensor, Dict[str, float]]:
+    precomputed_results: Optional[list[dict[str, Any]]] = None,
+) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute the exact multi-task Rhen loss over a packed decision sequence.
 
     Dispatch is driven by the *label* type first (bool -> Noul, int -> Choice,
@@ -361,7 +362,7 @@ def compute_rhen_multi_task_loss(
         results = model.evaluate_rhen(packed_sequence)
 
     total_loss = torch.zeros((), device=device)
-    loss_breakdown: Dict[str, float] = {}
+    loss_breakdown: dict[str, float] = {}
 
     for branch_idx, (branch_meta, label) in enumerate(zip(packed_sequence.branches, branch_labels)):
         res = results[branch_idx]
@@ -593,7 +594,7 @@ def compute_rhen_multi_task_loss(
 ORDER_FREE_PRIMITIVES = ("noul", "choice", "multichoice")
 
 
-def sample_option_permutation(num_options: int, generator: Optional[torch.Generator] = None) -> List[int]:
+def sample_option_permutation(num_options: int, generator: Optional[torch.Generator] = None) -> list[int]:
     """A random non-identity permutation of ``range(num_options)`` (identity only when n < 2)."""
     if num_options < 2:
         return list(range(num_options))
@@ -606,7 +607,7 @@ def sample_option_permutation(num_options: int, generator: Optional[torch.Genera
 def option_order_consistency(
     probs_original: torch.Tensor,
     probs_permuted: torch.Tensor,
-    permutation: List[int],
+    permutation: list[int],
     primitive: str = "choice",
     eps: float = DEFAULT_PERM_EPS,
 ) -> torch.Tensor:
@@ -636,12 +637,12 @@ def option_order_consistency(
 def compute_option_order_consistency_loss(
     model: "EOSModel",
     state: Any,
-    questions: List[Tuple[str, List[str], str, Optional[Dict[str, Any]]]],
-    original_results: Optional[List[Dict[str, Any]]] = None,
+    questions: list[tuple[str, list[str], str, Optional[dict[str, Any]]]],
+    original_results: Optional[list[dict[str, Any]]] = None,
     generator: Optional[torch.Generator] = None,
     tokenizer=None,
     num_loops: Optional[int] = None,
-) -> Tuple[torch.Tensor, Dict[str, float]]:
+) -> tuple[torch.Tensor, dict[str, float]]:
     """Penalise position bias in the trunk by re-presenting every question with reordered options.
 
     Unlike ``compute_permutation_invariance_loss`` (which permutes options *after* the trunk
@@ -659,7 +660,7 @@ def compute_option_order_consistency_loss(
     if original_results is None:
         original_results = model.forward_rhen(packer.pack(state=state, questions_and_options=questions), num_loops=num_loops)
 
-    permutations: List[List[int]] = []
+    permutations: list[list[int]] = []
     permuted_questions = []
     for question, options, primitive, meta in questions:
         perm = sample_option_permutation(len(options), generator) if primitive in ORDER_FREE_PRIMITIVES else list(range(len(options)))

@@ -11,7 +11,7 @@ import functools
 import json
 import os
 import pickle
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 import torch
 
@@ -58,7 +58,7 @@ def _recorded_tokenizer_path(checkpoint: str) -> Optional[str]:
     state_path = os.path.join(checkpoint, "trainer_state.json")
     if not os.path.isfile(state_path):
         return None
-    with user_input(), open(state_path, "r", encoding="utf-8") as fh:
+    with user_input(), open(state_path, encoding="utf-8") as fh:
         state = json.load(fh)
     config = (state.get("train_config") or {}) if isinstance(state, dict) else None
     path = config.get("tokenizer_path") if isinstance(config, dict) else None
@@ -132,7 +132,7 @@ def apply_calibration(engine, calibration: DecisionCalibration) -> None:
 
 
 def _calibrate_branch(
-    branch: Dict[str, Any], calibration: DecisionCalibration, conformal: Optional[ConformalPredictionEngine]
+    branch: dict[str, Any], calibration: DecisionCalibration, conformal: Optional[ConformalPredictionEngine]
 ) -> None:
     primitive = branch.get("primitive")
     if primitive not in _CALIBRATED_PRIMITIVES:

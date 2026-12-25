@@ -35,8 +35,9 @@ This module provides four cooperating pieces:
 import hashlib
 import logging
 import warnings
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Optional
 
 import torch
 import torch.nn as nn
@@ -85,7 +86,7 @@ def _log_tokenizer_fallback_once(exc: BaseException) -> None:
 # --------------------------------------------------------------------------------------
 
 #: Stack-trace frame prefixes. Splitting *before* these keeps each frame intact.
-_STACK_FRAME_PREFIXES: Tuple[str, ...] = (
+_STACK_FRAME_PREFIXES: tuple[str, ...] = (
     "File \"",         # Python / Ruby
     "at ",             # JavaScript / JVM
     "\tat ",           # Go / Java
@@ -97,7 +98,7 @@ _STACK_FRAME_PREFIXES: Tuple[str, ...] = (
 )
 
 #: Markdown construct prefixes that start a new structural unit.
-_MARKDOWN_PREFIXES: Tuple[str, ...] = (
+_MARKDOWN_PREFIXES: tuple[str, ...] = (
     "#",        # ATX headers
     "##",
     "###",
@@ -113,7 +114,7 @@ _MARKDOWN_PREFIXES: Tuple[str, ...] = (
 )
 
 #: YAML top-level construct prefixes.
-_YAML_PREFIXES: Tuple[str, ...] = ("--- ", "... ", "---")
+_YAML_PREFIXES: tuple[str, ...] = ("--- ", "... ", "---")
 
 
 def _is_blank(line: str) -> bool:
@@ -176,13 +177,13 @@ def _fence_state(before: str) -> bool:
     return before.count("```") % 2 == 1
 
 
-def find_fenced_blocks(lines: Sequence[str]) -> List[Tuple[int, int]]:
+def find_fenced_blocks(lines: Sequence[str]) -> list[tuple[int, int]]:
     """Return ``(start, end)`` line ranges for each fenced code block, inclusive.
 
     A block with no closing fence runs to the end of the document. Used to keep a
     budget-forced cut from landing inside a program listing.
     """
-    blocks: List[Tuple[int, int]] = []
+    blocks: list[tuple[int, int]] = []
     open_at: Optional[int] = None
     for idx, line in enumerate(lines):
         stripped = line.strip()
@@ -197,7 +198,7 @@ def find_fenced_blocks(lines: Sequence[str]) -> List[Tuple[int, int]]:
     return blocks
 
 
-def find_semantic_boundaries(text: str) -> List[Tuple[int, str]]:
+def find_semantic_boundaries(text: str) -> list[tuple[int, str]]:
     """Return ``(line_index, strength)`` for every semantic boundary in ``text``.
 
     Lines *inside* an open code fence are never reported as boundaries, because a
@@ -207,7 +208,7 @@ def find_semantic_boundaries(text: str) -> List[Tuple[int, str]]:
     Strength is ``"hard"`` or ``"soft"``; blank lines are ``"soft"``.
     """
     lines = text.splitlines()
-    boundaries: List[Tuple[int, str]] = []
+    boundaries: list[tuple[int, str]] = []
     in_fence = False
 
     for idx, line in enumerate(lines):
@@ -256,7 +257,7 @@ class Chunk:
     def __len__(self) -> int:
         return len(self.text)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "index": self.index,
             "text": self.text,
@@ -361,7 +362,7 @@ class SemanticBoundaryChunker:
 
     # -- public API ---------------------------------------------------------------
 
-    def chunk(self, state: Any) -> List[Chunk]:
+    def chunk(self, state: Any) -> list[Chunk]:
         """Split ``state`` into an ordered list of :class:`Chunk` objects.
 
         ``state`` may be a ``str``, or any object convertible to a string. A payload
@@ -392,11 +393,11 @@ class SemanticBoundaryChunker:
 
         return self._assemble(lines, windows)
 
-    def chunk_text(self, text: str) -> List[str]:
+    def chunk_text(self, text: str) -> list[str]:
         """Convenience wrapper returning only the chunk payloads."""
         return [c.text for c in self.chunk(text)]
 
-    def describe(self, state: Any) -> Dict[str, Any]:
+    def describe(self, state: Any) -> dict[str, Any]:
         """Diagnostic view of the chunking decision for ``state``."""
         chunks = self.chunk(state)
         return {
@@ -412,8 +413,8 @@ class SemanticBoundaryChunker:
     def _plan_windows(
         self,
         lines: Sequence[str],
-        boundaries: List[Tuple[int, str]],
-    ) -> List[Tuple[int, int, int, str]]:
+        boundaries: list[tuple[int, str]],
+    ) -> list[tuple[int, int, int, str]]:
         """Plan ``(start, cut, end, strength)`` windows, one per chunk.
 
         ``lines[cut:end]`` is the new content of a chunk and ``lines[start:cut]``
@@ -430,7 +431,7 @@ class SemanticBoundaryChunker:
         inside = {i: end + 1 for start, end in find_fenced_blocks(lines) for i in range(start + 1, end + 1)}
         fence_ends = {start: end + 1 for start, end in find_fenced_blocks(lines)}
 
-        windows: List[Tuple[int, int, int, str]] = []
+        windows: list[tuple[int, int, int, str]] = []
         cursor = 0
         previous = 0
         strength = "hard"
@@ -488,7 +489,7 @@ class SemanticBoundaryChunker:
         return good
 
     def _overlap_start(
-        self, lines: Sequence[str], cut: int, floor: int, inside: Dict[int, int]
+        self, lines: Sequence[str], cut: int, floor: int, inside: dict[int, int]
     ) -> int:
         """First line, at or after ``floor``, of the overlap before ``cut``.
 
@@ -522,10 +523,10 @@ class SemanticBoundaryChunker:
     def _assemble(
         self,
         lines: Sequence[str],
-        windows: List[Tuple[int, int, int, str]],
-    ) -> List[Chunk]:
+        windows: list[tuple[int, int, int, str]],
+    ) -> list[Chunk]:
         """Build the chunk list from the planned windows."""
-        chunks: List[Chunk] = []
+        chunks: list[Chunk] = []
         for start, cut, end, strength in windows:
             if not "".join(lines[cut:end]).strip():
                 continue  # nothing new in this window
@@ -610,7 +611,7 @@ class SalienceGatedChunkRouter(nn.Module):
         self,
         question_repr: torch.Tensor,
         chunk_reprs: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute routing salience and weights.
 
         Args:
@@ -727,7 +728,7 @@ class ChunkedSpanResult:
     n_candidates: int
     truncated: bool = False
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "value": self.value,
             "chunk_index": self.chunk_index,
@@ -907,7 +908,7 @@ class ChunkedRhenState:
         max_chunk_tokens: int = DEFAULT_MAX_CHUNK_TOKENS,
         overlap_tokens: int = DEFAULT_OVERLAP_TOKENS,
         temperature: float = DEFAULT_TEMPERATURE,
-        encoder: Optional[Callable[[List[str]], torch.Tensor]] = None,
+        encoder: Optional[Callable[[list[str]], torch.Tensor]] = None,
     ) -> None:
         self.chunker = SemanticBoundaryChunker(
             tokenizer=tokenizer,
@@ -918,14 +919,14 @@ class ChunkedRhenState:
         self.pointer = ChunkedSpanPointer()
         self.temperature = float(temperature)
         self.encoder = encoder
-        self._last: Dict[str, Any] = {}
+        self._last: dict[str, Any] = {}
 
     @property
-    def last_trace(self) -> Dict[str, Any]:
+    def last_trace(self) -> dict[str, Any]:
         """Diagnostics from the most recent :meth:`decide` / :meth:`route` call."""
         return dict(self._last)
 
-    def split(self, state: Any) -> List[Chunk]:
+    def split(self, state: Any) -> list[Chunk]:
         """Semantic chunking of ``state``."""
         return self.chunker.chunk(state)
 
@@ -933,7 +934,7 @@ class ChunkedRhenState:
         self,
         state: Any,
         question_repr: torch.Tensor,
-    ) -> Tuple[List[Chunk], torch.Tensor, torch.Tensor]:
+    ) -> tuple[list[Chunk], torch.Tensor, torch.Tensor]:
         """Chunk the state and compute routing salience / weights.
 
         Returns:
@@ -983,7 +984,7 @@ class ChunkedRhenState:
         question_repr: torch.Tensor,
         per_chunk_logits: torch.Tensor,
         patterns: Optional[Sequence[str]] = None,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Fuse ``per_chunk_logits`` (``[N, K]``) across chunks into one simplex.
 
         Returns a dict with the fused ``probabilities`` (normalized over options),

@@ -17,13 +17,13 @@ import math
 import os
 import time
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Optional
 
 import torch
 
 from rhen.engine import ABSTAIN, ANSWER, NEED_CLARIFICATION, Choice, JointChoice, RhenEngine
-
 from rhen.research import device as devmod
 from rhen.research import distributed as distmod
 from rhen.research.calibration import DecisionCalibration, calibrate_records, fit_decision_calibration
@@ -35,7 +35,7 @@ from rhen.research.metrics import ood_detection, summarize
 from rhen_loss import ORDER_FREE_PRIMITIVES, sample_option_permutation
 
 
-def _probs_of(result: Dict[str, Any]) -> List[float]:
+def _probs_of(result: dict[str, Any]) -> list[float]:
     tensor = result.get("probs_tensor")
     if tensor is not None:
         return [float(p) for p in tensor[0].detach().float().cpu().tolist()]
@@ -56,7 +56,7 @@ def decision_records(
     num_loops: Optional[int] = None,
     order_check: bool = False,
     seed: int = 0,
-) -> List[Dict[str, Any]]:
+) -> list[dict[str, Any]]:
     """One record per question (see ``rhen.research.metrics``).
 
     With ``order_check``, each example is evaluated a second time with the options of every
@@ -70,7 +70,7 @@ def decision_records(
     was_training = model.training
     model.eval()
     gen = torch.Generator().manual_seed(int(seed))
-    records: List[Dict[str, Any]] = []
+    records: list[dict[str, Any]] = []
     try:
         for ex in examples:
             items = [q.packer_item() for q in ex.questions]
@@ -87,7 +87,7 @@ def decision_records(
             for i, q in enumerate(ex.questions):
                 res = results[i]
                 probs = _probs_of(res)
-                rec: Dict[str, Any] = {
+                rec: dict[str, Any] = {
                     "task": ex.task,
                     "split": ex.split,
                     "primitive": q.primitive,
@@ -126,7 +126,7 @@ def evaluate_lm(
     policy: Optional[devmod.PrecisionPolicy] = None,
     ctx: Optional[distmod.DistributedContext] = None,
     num_loops: Optional[int] = None,
-) -> Dict[str, float]:
+) -> dict[str, float]:
     """Token-weighted mean cross-entropy and perplexity over sequential windows.
 
     Batches are split round-robin across ranks and the sums are all-reduced, so every rank
@@ -174,13 +174,13 @@ def evaluate_lm(
 
 def decision_report(
     model,
-    splits: Dict[str, Sequence[DecisionExample]],
+    splits: dict[str, Sequence[DecisionExample]],
     tokenizer=None,
     num_loops: Optional[int] = None,
     alpha: float = 0.1,
     order_check: bool = True,
     seed: int = 0,
-) -> Tuple[Dict[str, Any], Optional[DecisionCalibration]]:
+) -> tuple[dict[str, Any], Optional[DecisionCalibration]]:
     """Raw and calibrated metrics per split.
 
     Calibration is fitted on ``val`` when it has single-label questions (multichoice answers
@@ -190,7 +190,7 @@ def decision_report(
         name: decision_records(model, exs, tokenizer, num_loops, order_check=order_check and name != "val", seed=seed)
         for name, exs in splits.items()
     }
-    report: Dict[str, Any] = {"splits": {}}
+    report: dict[str, Any] = {"splits": {}}
     calibration = None
     if any(r.get("label_index") is not None for r in records.get("val", ())):
         calibration = fit_decision_calibration(records["val"], alpha=alpha, fitted_on="val")
@@ -210,13 +210,13 @@ def decision_report(
     return report, calibration
 
 
-def load_examples(path: str, limit: Optional[int] = None) -> List[DecisionExample]:
+def load_examples(path: str, limit: Optional[int] = None) -> list[DecisionExample]:
     """``load_decision_jsonl`` that also names the line holding a non-object record."""
     try:
         with user_input():
             return load_decision_jsonl(path)[:limit]
     except AttributeError as exc:
-        with open(path, "r", encoding="utf-8") as fh:
+        with open(path, encoding="utf-8") as fh:
             for line_no, line in enumerate(fh, start=1):
                 if line.strip() and not isinstance(json.loads(line), dict):
                     raise UserInputError(f"{path}:{line_no}: each line must be a JSON object") from exc
@@ -229,7 +229,7 @@ def load_splits(
     test: Optional[str] = None,
     test_ood: Optional[str] = None,
     limit: Optional[int] = None,
-) -> Dict[str, List[DecisionExample]]:
+) -> dict[str, list[DecisionExample]]:
     """The val/test/test_ood examples from explicit files, else from ``decision_dir``.
 
     A split that ``decision_dir`` does not have is left out; a file or directory named by
@@ -255,7 +255,7 @@ def load_splits(
 
 def evaluate_decisions(
     model,
-    splits: Dict[str, Sequence[DecisionExample]],
+    splits: dict[str, Sequence[DecisionExample]],
     *,
     device: torch.device,
     policy: devmod.PrecisionPolicy,
@@ -265,7 +265,7 @@ def evaluate_decisions(
     alpha: float = 0.1,
     order_check: bool = True,
     seed: int = 0,
-) -> Tuple[Dict[str, Any], Optional[DecisionCalibration]]:
+) -> tuple[dict[str, Any], Optional[DecisionCalibration]]:
     """``decision_report`` in the requested precision; saves the calibration to ``checkpoint``."""
     with devmod.autocast(device, policy):
         report, calibration = decision_report(
@@ -293,7 +293,7 @@ def resolve_precision(precision: str, device: torch.device) -> devmod.PrecisionP
         raise UserInputError(str(exc)) from exc
 
 
-def _selective_summary(records: Sequence[Tuple[str, Optional[bool]]]) -> Dict[str, Any]:
+def _selective_summary(records: Sequence[tuple[str, Optional[bool]]]) -> dict[str, Any]:
     labeled = [correct for _, correct in records if correct is not None]
     answered = [correct for verdict, correct in records if verdict == ANSWER and correct is not None]
     unlabeled = [verdict for verdict, correct in records if correct is None]
@@ -324,10 +324,10 @@ class _ChallengeOutcome:
         return self.actual == self.expected and (self.expected != ANSWER or self.correct_option is True)
 
 
-def _challenge_summary(records: Sequence[_ChallengeOutcome]) -> Dict[str, Any]:
-    by_expected: Dict[str, List[_ChallengeOutcome]] = defaultdict(list)
-    by_family: Dict[str, List[_ChallengeOutcome]] = defaultdict(list)
-    by_pair: Dict[str, List[_ChallengeOutcome]] = defaultdict(list)
+def _challenge_summary(records: Sequence[_ChallengeOutcome]) -> dict[str, Any]:
+    by_expected: dict[str, list[_ChallengeOutcome]] = defaultdict(list)
+    by_family: dict[str, list[_ChallengeOutcome]] = defaultdict(list)
+    by_pair: dict[str, list[_ChallengeOutcome]] = defaultdict(list)
     for record in records:
         by_expected[record.expected].append(record)
         by_family[record.family].append(record)
@@ -359,25 +359,25 @@ def _challenge_summary(records: Sequence[_ChallengeOutcome]) -> Dict[str, Any]:
 @torch.no_grad()
 def joint_choice_report(
     engine: RhenEngine,
-    splits: Dict[str, Sequence[DecisionExample]],
+    splits: dict[str, Sequence[DecisionExample]],
     *,
     order_strategy: str = "reverse",
     min_panel_margin: float = 0.0,
     min_panel_probability: float = 0.0,
     num_loops: Optional[int] = None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Compare deployed SDK verdicts on the same eligible choice questions."""
     settings = {
         "order_strategy": order_strategy,
         "min_panel_margin": min_panel_margin,
         "min_panel_probability": min_panel_probability,
     }
-    report: Dict[str, Any] = {"settings": settings, "splits": {}}
+    report: dict[str, Any] = {"settings": settings, "splits": {}}
     for name, examples in splits.items():
-        plain_records: List[Tuple[str, Optional[bool]]] = []
-        joint_records: List[Tuple[str, Optional[bool]]] = []
-        plain_challenge: List[_ChallengeOutcome] = []
-        joint_challenge: List[_ChallengeOutcome] = []
+        plain_records: list[tuple[str, Optional[bool]]] = []
+        joint_records: list[tuple[str, Optional[bool]]] = []
+        plain_challenge: list[_ChallengeOutcome] = []
+        joint_challenge: list[_ChallengeOutcome] = []
         skipped = 0
         for example in examples:
             eligible = []
@@ -493,7 +493,7 @@ def _run(args: argparse.Namespace) -> None:
         raise UserInputError(f"No decision splits found in {args.decision_dir}")
     model = load_model(args.checkpoint, device)
     check_num_loops(model, args.num_loops)
-    report: Dict[str, Any] = {
+    report: dict[str, Any] = {
         "checkpoint": os.path.abspath(args.checkpoint), "device": str(device), "precision": policy.name,
     }
 

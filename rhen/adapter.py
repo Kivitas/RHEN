@@ -8,7 +8,8 @@ Allows developers to use Rhen's JEV-type non-autoregressive decision layer
 
 import logging
 import weakref
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Optional
+
 import torch
 import torch.nn as nn
 
@@ -120,11 +121,11 @@ class HuggingFaceEncoderAdapter(nn.Module):
     def forward_rhen(
         self,
         packed_or_state: Any,
-        questions_and_options: Optional[List[Tuple[str, List[str]]]] = None,
+        questions_and_options: Optional[list[tuple[str, list[str]]]] = None,
         tokenizer: Optional[Any] = None,
         num_loops: Optional[int] = None,
         pooling_mode: Optional[str] = None,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """
         Differentiable forward pass for Rhen decisions using the external encoder.
         """
@@ -270,11 +271,11 @@ class HuggingFaceEncoderAdapter(nn.Module):
     def evaluate_rhen(
         self,
         packed_or_state: Any,
-        questions_and_options: Optional[List[Tuple[str, List[str]]]] = None,
+        questions_and_options: Optional[list[tuple[str, list[str]]]] = None,
         tokenizer: Optional[Any] = None,
         num_loops: Optional[int] = None,
         pooling_mode: Optional[str] = None,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """
         Evaluation pass for Rhen decisions.
         """

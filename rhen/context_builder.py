@@ -12,7 +12,7 @@ import csv
 import io
 import json
 import re
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Optional
 
 #: Longest section name rendered in a section header line.
 MAX_SECTION_NAME_CHARS: int = 80
@@ -56,9 +56,9 @@ class ContextBuilder:
     """Builder for constructing rich, structured state context."""
 
     def __init__(self):
-        self.sections: List[Dict[str, str]] = []
-        self.entities: Dict[str, Dict[str, Any]] = {}
-        self.multimodal_items: List[Dict[str, Any]] = []
+        self.sections: list[dict[str, str]] = []
+        self.entities: dict[str, dict[str, Any]] = {}
+        self.multimodal_items: list[dict[str, Any]] = []
 
     def add_text(self, text: str, section_name: Optional[str] = None) -> "ContextBuilder":
         """Add a raw text section. Content is neutralized; the section name is one line, capped at 80 characters."""
@@ -69,7 +69,7 @@ class ContextBuilder:
         })
         return self
 
-    def add_json(self, data: Union[Dict, List], section_name: Optional[str] = None) -> "ContextBuilder":
+    def add_json(self, data: dict | list, section_name: Optional[str] = None) -> "ContextBuilder":
         """Add formatted JSON data. The rendered text is neutralized, so string values and keys are covered."""
         # Control-token syntax can only occur inside JSON strings (no JSON structure character
         # contains '<' or '|'), so neutralizing the rendered text touches only user strings.
@@ -92,8 +92,8 @@ class ContextBuilder:
 
     def add_tabular(
         self,
-        rows: List[Dict[str, Any]],
-        headers: Optional[List[str]] = None,
+        rows: list[dict[str, Any]],
+        headers: Optional[list[str]] = None,
         section_name: Optional[str] = None,
     ) -> "ContextBuilder":
         """Add tabular records formatted as Markdown / Open-Jev tabular representation."""
@@ -130,7 +130,7 @@ class ContextBuilder:
         self,
         entity_type: str,
         entity_id: str,
-        attributes: Dict[str, Any],
+        attributes: dict[str, Any],
     ) -> "ContextBuilder":
         """Register an entity with resolved attributes (Laya entity pattern)."""
         key = f"{entity_type}:{entity_id}"
@@ -146,7 +146,7 @@ class ContextBuilder:
         summary: str,
         duration_sec: Optional[float] = None,
         sample_rate: Optional[int] = None,
-        detected_events: Optional[List[str]] = None,
+        detected_events: Optional[list[str]] = None,
     ) -> "ContextBuilder":
         """Add an acoustic / audio modality descriptor."""
         descriptor = {
@@ -162,8 +162,8 @@ class ContextBuilder:
     def add_vision_descriptor(
         self,
         summary: str,
-        resolution: Optional[Tuple[int, int]] = None,
-        objects_detected: Optional[List[str]] = None,
+        resolution: Optional[tuple[int, int]] = None,
+        objects_detected: Optional[list[str]] = None,
     ) -> "ContextBuilder":
         """Add a visual scene / vision modality descriptor."""
         descriptor = {
@@ -182,7 +182,7 @@ class ContextBuilder:
         # 1. Registered Entities (if any). Entity fields are user text: neutralized at render time.
         if self.entities:
             parts.append("--- ENTITIES ---")
-            for key, ent in self.entities.items():
+            for _key, ent in self.entities.items():
                 attrs_str = ", ".join(_neutralize(f"{k}={v}") for k, v in ent["attributes"].items())
                 parts.append(f"[{_neutralize(ent['entity_type']).upper()}] {_neutralize(ent['entity_id'])}: {attrs_str}")
             parts.append("")
@@ -211,7 +211,7 @@ class ContextBuilder:
 
         return "\n".join(parts).strip()
 
-    def build(self) -> Dict[str, Any]:
+    def build(self) -> dict[str, Any]:
         """Produce structured payload dictionary containing state string and metadata."""
         return {
             "state_text": self.build_state_string(),
@@ -228,14 +228,14 @@ class ContextBuilder:
         return self
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "ContextBuilder":
+    def from_dict(cls, data: dict[str, Any]) -> "ContextBuilder":
         """Convenience factory: initialize context builder directly from dictionary."""
         builder = cls()
         builder.add_json(data, section_name="Primary Context")
         return builder
 
     @classmethod
-    def from_tabular(cls, rows: List[Dict[str, Any]], headers: Optional[List[str]] = None) -> "ContextBuilder":
+    def from_tabular(cls, rows: list[dict[str, Any]], headers: Optional[list[str]] = None) -> "ContextBuilder":
         """Convenience factory: initialize context builder directly from tabular records."""
         builder = cls()
         builder.add_tabular(rows, headers=headers)

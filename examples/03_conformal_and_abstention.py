@@ -9,17 +9,18 @@ Demonstrates Rhen's statistical guarantees and selective abstention:
 5. Geometric Convex-Hull Selective Gate: ANSWER, ABSTAIN, or NEED_CLARIFICATION.
 """
 
-import sys
 import os
+import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from rhen import (
-    ConformalPredictionEngine,
     AdaptiveConformalEngine,
+    ConformalPredictionEngine,
     EnergyOODDetector,
     GeometricAbstentionGate,
 )
+
 
 def main():
     print("=" * 70)

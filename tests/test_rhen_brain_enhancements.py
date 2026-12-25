@@ -19,10 +19,10 @@ import torch
 import torch.nn.functional as F
 
 from config import EOSConfig
-from model import EOSModel
-from rhen_packer import get_rhen_packer, sanitize_delimiter_text
-from rhen_loss import compute_rhen_multi_task_loss
 from meta_cognitive_monitor import RhenCalibrator
+from model import EOSModel
+from rhen_loss import compute_rhen_multi_task_loss
+from rhen_packer import get_rhen_packer, sanitize_delimiter_text
 
 
 def test_delimiter_sanitization():

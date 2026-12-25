@@ -22,7 +22,7 @@ import os
 import pickle
 import random
 import shutil
-from typing import Any, Dict, List, Optional
+from typing import Any, Optional
 
 import torch
 
@@ -50,7 +50,7 @@ def _unb64(text: str) -> bytes:
     return base64.b64decode(text.encode("ascii"))
 
 
-def _rng_state() -> Dict[str, Any]:
+def _rng_state() -> dict[str, Any]:
     """
     Every generator's state as plain Python types (dict, list, int, float, str, None).
 
@@ -58,7 +58,7 @@ def _rng_state() -> Dict[str, Any]:
     Byte-valued generator states (torch and accelerator RNGs) are stored as base64.
     """
     py_version, py_internal, py_gauss = random.getstate()
-    state: Dict[str, Any] = {
+    state: dict[str, Any] = {
         "format": RNG_FORMAT,
         "python": {"version": int(py_version), "internal": [int(x) for x in py_internal],
                    "gauss_next": py_gauss},
@@ -84,7 +84,7 @@ def _rng_state() -> Dict[str, Any]:
     return state
 
 
-def _set_rng_state(state: Dict[str, Any]) -> None:
+def _set_rng_state(state: dict[str, Any]) -> None:
     """Restore a state written by ``_rng_state`` (or the legacy object format)."""
     if state.get("format") != RNG_FORMAT:
         _set_rng_state_legacy(state)
@@ -111,7 +111,7 @@ def _set_rng_state(state: Dict[str, Any]) -> None:
             ])
 
 
-def _set_rng_state_legacy(state: Dict[str, Any]) -> None:
+def _set_rng_state_legacy(state: dict[str, Any]) -> None:
     """Restore the pre-v2 layout, which stored Python and NumPy state objects directly."""
     random.setstate(state["python"])
     torch.set_rng_state(state["torch"])
@@ -125,7 +125,7 @@ def _set_rng_state_legacy(state: Dict[str, Any]) -> None:
             module.set_rng_state_all(state[name])
 
 
-def _load_rng_file(rng_path: str, allow_unsafe_legacy_rng: bool = False) -> Dict[str, Any]:
+def _load_rng_file(rng_path: str, allow_unsafe_legacy_rng: bool = False) -> dict[str, Any]:
     """
     Read an ``rng_rank<k>.pt`` file with ``weights_only=True``.
 
@@ -153,7 +153,7 @@ def _load_rng_file(rng_path: str, allow_unsafe_legacy_rng: bool = False) -> Dict
         return torch.load(rng_path, map_location="cpu", weights_only=False)
 
 
-def model_state_dict(wrapped: torch.nn.Module, model: torch.nn.Module) -> Optional[Dict[str, torch.Tensor]]:
+def model_state_dict(wrapped: torch.nn.Module, model: torch.nn.Module) -> Optional[dict[str, torch.Tensor]]:
     """Full state dict of ``model`` (rank 0 only under FSDP; None on other ranks)."""
     if distmod.is_fsdp(wrapped):
         from torch.distributed.fsdp import FullStateDictConfig, StateDictType
@@ -172,10 +172,10 @@ def save_checkpoint(
     step: int,
     wrapped: torch.nn.Module,
     model: torch.nn.Module,
-    optimizers: List[torch.optim.Optimizer],
-    schedulers: List[Any],
+    optimizers: list[torch.optim.Optimizer],
+    schedulers: list[Any],
     scaler: Any,
-    trainer_state: Dict[str, Any],
+    trainer_state: dict[str, Any],
     ctx: distmod.DistributedContext,
     keep_last: int = 3,
 ) -> str:
@@ -240,7 +240,7 @@ def latest_checkpoint(run_dir: str) -> Optional[str]:
     pointer = os.path.join(run_dir, "checkpoints", LATEST)
     if not os.path.exists(pointer):
         return None
-    with open(pointer, "r", encoding="utf-8") as fh:
+    with open(pointer, encoding="utf-8") as fh:
         name = fh.read().strip()
     path = os.path.join(run_dir, "checkpoints", name)
     if not name or not os.path.isdir(path):
@@ -256,7 +256,7 @@ def load_model_weights(model: torch.nn.Module, path: str, strict: bool = True) -
     model.load_state_dict(state, strict=strict)
 
 
-def _check_optimizer_layout(path: str, optimizers: List[torch.optim.Optimizer], saved: List[Any]) -> None:
+def _check_optimizer_layout(path: str, optimizers: list[torch.optim.Optimizer], saved: list[Any]) -> None:
     """Refuse to resume when the saved optimizer state no longer fits this model's parameters.
 
     This happens when the model gained or lost parameters since the checkpoint was written
@@ -287,12 +287,12 @@ def load_checkpoint(
     path: str,
     wrapped: torch.nn.Module,
     model: torch.nn.Module,
-    optimizers: List[torch.optim.Optimizer],
-    schedulers: List[Any],
+    optimizers: list[torch.optim.Optimizer],
+    schedulers: list[Any],
     scaler: Any,
     ctx: distmod.DistributedContext,
     allow_unsafe_legacy_rng: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Restore everything saved by ``save_checkpoint``; returns the trainer state.
 
     Loading a checkpoint runs deserialization, so checkpoints must come from a trusted
@@ -329,7 +329,7 @@ def load_checkpoint(
     rng_path = os.path.join(path, f"rng_rank{ctx.rank}.pt")
     if os.path.exists(rng_path):
         _set_rng_state(_load_rng_file(rng_path, allow_unsafe_legacy_rng=allow_unsafe_legacy_rng))
-    with open(os.path.join(path, "trainer_state.json"), "r", encoding="utf-8") as fh:
+    with open(os.path.join(path, "trainer_state.json"), encoding="utf-8") as fh:
         return json.load(fh)
 
 
@@ -338,7 +338,7 @@ def load_model_from_checkpoint(path: str, device: Optional[torch.device] = None)
     from config import EOSConfig
     from model import EOSModel
 
-    with open(os.path.join(path, "model_config.json"), "r", encoding="utf-8") as fh:
+    with open(os.path.join(path, "model_config.json"), encoding="utf-8") as fh:
         cfg_dict = json.load(fh)
     for key in ("model_type", "transformers_version", "architectures"):
         cfg_dict.pop(key, None)

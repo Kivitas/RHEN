@@ -1,8 +1,10 @@
+import warnings
+from typing import Optional
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Optional
-import warnings
+
 
 class RingMLA(nn.Module):
     """

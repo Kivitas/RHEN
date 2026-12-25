@@ -1,7 +1,9 @@
+import math
+from typing import Optional
+
 import torch
 import torch.nn as nn
-import math
-from typing import Optional, Dict, Tuple
+
 
 class RecurrentMuP:
     """
@@ -146,7 +148,7 @@ class MuPParameterGroups:
         
         self.param_groups = self._create_groups()
     
-    def _create_groups(self) -> Dict[str, list]:
+    def _create_groups(self) -> dict[str, list]:
         """Create parameter groups with mUP scaling."""
         groups = {
             "muon_2d": [],      # 2D matrices for Muon optimizer
@@ -283,7 +285,7 @@ def compute_mup_scaling(
     num_layers: int,
     base_hidden: int = 1024,
     base_layers: int = 16,
-) -> Tuple[float, float]:
+) -> tuple[float, float]:
     """
     Compute mUP scaling factors for width and depth.
     

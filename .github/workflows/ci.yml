@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   lint:
-    name: Pyflakes Code Quality
+    name: Ruff Code Quality
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -27,11 +27,11 @@ jobs:
       - name: Install Lint Tools
         run: |
           python -m pip install --upgrade pip
-          pip install pyflakes
+          pip install ruff
 
-      - name: Run Pyflakes
+      - name: Run Ruff
         run: |
-          python -m pyflakes $(git ls-files '*.py')
+          ruff check .
 
   test:
     name: Test (${{ matrix.os }} - Py${{ matrix.python-version }})

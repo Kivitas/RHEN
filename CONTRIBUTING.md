@@ -51,13 +51,10 @@ Code lives in `rhen/` and `cli/`. The `*.py` files at the repository root, `opti
 
 ## Development & Verification Guidelines
 
-1. **Code Quality & Linting** — all contributions must pass `pyflakes` with zero errors. CI checks all tracked Python files:
+1. **Code Quality & Linting** — all contributions must pass `ruff check .` with zero errors. CI runs it across the repository:
    ```bash
-   python -m pyflakes $(git ls-files '*.py')
+   ruff check .
    ```
-   In PowerShell:
-   ```powershell
-   python -m pyflakes (git ls-files '*.py')
    ```
 
 2. **Run the Full Pytest Battery** — verify that all test suites pass with zero failures:
@@ -86,7 +83,7 @@ Code lives in `rhen/` and `cli/`. The `*.py` files at the repository root, `opti
 6. **Calibrated Confidence & Selective Abstention** — calibration is not measured in this repository, so do not claim it. Never rewrite confidence post-hoc except through a fitted calibration (`rhen-eval`, applied by `rhen-decide`). When state is off-manifold or uncertain, signal abstention through `should_abstain`, conformal sets $C(S)$, or the geometric convex-hull gate rather than guessing.
 
 7. **Pull Request Checklist**
-   - [ ] All tracked files pass pyflakes linting (`python -m pyflakes $(git ls-files '*.py')`).
+   - [ ] `ruff check .` passes (lint configuration lives in `pyproject.toml`).
    - [ ] Full test suite passes cleanly (`pytest tests/`).
    - [ ] New primitives or safety gates include unit tests in `tests/`.
    - [ ] No binary checkpoints (`.pt`, `.bin`), large datasets, or cache files committed.

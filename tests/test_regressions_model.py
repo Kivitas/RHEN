@@ -667,7 +667,7 @@ class MoeBalanceAndCheckpointTests(unittest.TestCase):
         torch.manual_seed(0)
         model = EOSModel(_tiny(**self.CFG)).train()
         model.set_moe_balance_update_mode("step")
-        uniform = lambda load: torch.full_like(load, 1.0 / load.numel())
+        uniform = lambda load: torch.full_like(load, 1.0 / load.numel())  # noqa: E731
         before = [m.congestion_bias.clone() for m in model.moe_balance_modules()]
         # A rank that saw no tokens still joins the reduction; a uniform mean load is no update.
         self.assertEqual(model.apply_moe_balance_updates(reduce_fn=uniform), len(before))

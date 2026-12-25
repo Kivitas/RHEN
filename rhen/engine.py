@@ -5,44 +5,44 @@ Clean facade exporting core Rhen decision engines, gates, verdicts, and primitiv
 """
 
 from .rhen import (
-    # Core Engines & Gates
-    RhenEngine,
-    AdvancedRhenEngine,
-    LatentSearchEngine,
-    GeometricAbstentionGate,
+    ABSTAIN,
     # Abstention Constants & Verdict
     ANSWER,
-    ABSTAIN,
     NEED_CLARIFICATION,
+    SCHEMA_MUTATION_TYPES,
     AbstentionVerdict,
+    AdvancedRhenEngine,
+    Cascade,
+    CascadeResult,
+    Choice,
+    ChoiceResult,
+    Extract,
+    ExtractResult,
+    GeometricAbstentionGate,
+    JointChoice,
+    JointChoiceResult,
+    LatentRolloutResult,
+    LatentSearchEngine,
+    LatentSearchResult,
+    MultiChoice,
+    MultiChoiceResult,
+    # Decision Primitives & Results
+    Noul,
+    NoulResult,
+    Range,
+    RangeResult,
     RhenAbstentionError,
+    # Core Engines & Gates
+    RhenEngine,
+    # Schema & Latent structures
+    SchemaMutation,
+    Score,
+    ScoreResult,
     # High-level ergonomic APIs
     decide,
     evaluate,
     get_default_engine,
     reset_default_engine,
-    # Decision Primitives & Results
-    Noul,
-    NoulResult,
-    Choice,
-    ChoiceResult,
-    JointChoice,
-    JointChoiceResult,
-    Score,
-    ScoreResult,
-    MultiChoice,
-    MultiChoiceResult,
-    Range,
-    RangeResult,
-    Extract,
-    ExtractResult,
-    Cascade,
-    CascadeResult,
-    # Schema & Latent structures
-    SchemaMutation,
-    SCHEMA_MUTATION_TYPES,
-    LatentSearchResult,
-    LatentRolloutResult,
 )
 
 __all__ = [

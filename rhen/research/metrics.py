@@ -17,7 +17,8 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from collections.abc import Iterable, Sequence
+from typing import Any, Optional
 
 SINGLE_LABEL = ("noul", "choice", "score")
 EPS = 1e-12
@@ -31,7 +32,7 @@ def top_label_ece(confidences: Sequence[float], correct: Sequence[bool], n_bins:
     """Expected calibration error of the top label with equal-width confidence bins."""
     if not confidences:
         return float("nan")
-    bins: List[List[int]] = [[] for _ in range(n_bins)]
+    bins: list[list[int]] = [[] for _ in range(n_bins)]
     for i, c in enumerate(confidences):
         bins[min(n_bins - 1, int(c * n_bins))].append(i)
     n = len(confidences)
@@ -44,7 +45,7 @@ def top_label_ece(confidences: Sequence[float], correct: Sequence[bool], n_bins:
     return ece
 
 
-def risk_coverage(confidences: Sequence[float], correct: Sequence[bool]) -> Dict[str, float]:
+def risk_coverage(confidences: Sequence[float], correct: Sequence[bool]) -> dict[str, float]:
     """Area under the risk-coverage curve (lower is better) and selective accuracy.
 
     Predictions are accepted in order of decreasing confidence; at coverage k/n the risk is
@@ -87,12 +88,12 @@ def auroc(positive_scores: Sequence[float], negative_scores: Sequence[float]) ->
     return (rank_sum - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg)
 
 
-def conformal_set(probs: Sequence[float], qhat: float) -> List[int]:
+def conformal_set(probs: Sequence[float], qhat: float) -> list[int]:
     """Split-conformal prediction set: every class whose non-conformity 1 - p is at most qhat."""
     return [k for k, p in enumerate(probs) if 1.0 - p <= qhat]
 
 
-def single_label_metrics(records: Sequence[Dict[str, Any]], n_bins: int = 15, qhat: Optional[float] = None) -> Dict[str, Any]:
+def single_label_metrics(records: Sequence[dict[str, Any]], n_bins: int = 15, qhat: Optional[float] = None) -> dict[str, Any]:
     recs = [r for r in records if r.get("label_index") is not None]
     if not recs:
         return {}
@@ -104,7 +105,7 @@ def single_label_metrics(records: Sequence[Dict[str, Any]], n_bins: int = 15, qh
         correct.append(pred == y)
         nll.append(-math.log(max(float(probs[y]), EPS)))
         brier.append(sum((float(p) - (1.0 if k == y else 0.0)) ** 2 for k, p in enumerate(probs)))
-    out: Dict[str, Any] = {
+    out: dict[str, Any] = {
         "n": len(recs),
         "accuracy": _mean([float(c) for c in correct]),
         "nll": _mean(nll),
@@ -127,7 +128,7 @@ def single_label_metrics(records: Sequence[Dict[str, Any]], n_bins: int = 15, qh
     return out
 
 
-def multichoice_metrics(records: Sequence[Dict[str, Any]], threshold: float = 0.5) -> Dict[str, Any]:
+def multichoice_metrics(records: Sequence[dict[str, Any]], threshold: float = 0.5) -> dict[str, Any]:
     recs = [r for r in records if r.get("label_set") is not None]
     if not recs:
         return {}
@@ -142,18 +143,18 @@ def multichoice_metrics(records: Sequence[Dict[str, Any]], threshold: float = 0.
     return {"n": len(recs), "exact_match": _mean(exact), "hamming_accuracy": _mean(hamming), "brier": _mean(brier)}
 
 
-def _group(records: Iterable[Dict[str, Any]], key: str) -> Dict[str, List[Dict[str, Any]]]:
-    groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+def _group(records: Iterable[dict[str, Any]], key: str) -> dict[str, list[dict[str, Any]]]:
+    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in records:
         groups[str(r.get(key, ""))].append(r)
     return dict(groups)
 
 
-def summarize(records: Sequence[Dict[str, Any]], qhat: Optional[float] = None, n_bins: int = 15) -> Dict[str, Any]:
+def summarize(records: Sequence[dict[str, Any]], qhat: Optional[float] = None, n_bins: int = 15) -> dict[str, Any]:
     """Overall, per-primitive and per-task metrics for a list of records."""
     single = [r for r in records if r.get("primitive") in SINGLE_LABEL]
     multi = [r for r in records if r.get("primitive") == "multichoice"]
-    out: Dict[str, Any] = {
+    out: dict[str, Any] = {
         "n_questions": len(records),
         "single_label": single_label_metrics(single, n_bins=n_bins, qhat=qhat),
         "multichoice": multichoice_metrics(multi),
@@ -181,14 +182,14 @@ def summarize(records: Sequence[Dict[str, Any]], qhat: Optional[float] = None, n
     return out
 
 
-def ood_detection(id_records: Sequence[Dict[str, Any]], ood_records: Sequence[Dict[str, Any]]) -> Dict[str, float]:
+def ood_detection(id_records: Sequence[dict[str, Any]], ood_records: Sequence[dict[str, Any]]) -> dict[str, float]:
     """How well free energy and (1 - confidence) separate OOD from ID questions (AUROC)."""
-    out: Dict[str, float] = {}
+    out: dict[str, float] = {}
     id_fe = [r["free_energy"] for r in id_records if r.get("free_energy") is not None]
     ood_fe = [r["free_energy"] for r in ood_records if r.get("free_energy") is not None]
     if id_fe and ood_fe:
         out["auroc_free_energy"] = auroc(ood_fe, id_fe)  # higher energy = more OOD
-    def uncertainty(records: Sequence[Dict[str, Any]]) -> List[float]:
+    def uncertainty(records: Sequence[dict[str, Any]]) -> list[float]:
         return [
             1.0 - max(r["probs"]) for r in records
             if r.get("probs") and (r.get("primitive") in SINGLE_LABEL or r.get("label_index") is not None)

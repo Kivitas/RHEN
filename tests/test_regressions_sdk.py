@@ -31,6 +31,7 @@ from meta_cognitive_monitor import EnergyOODDetector
 from rhen import (
     ABSTAIN,
     ANSWER,
+    SCHEMA_MUTATION_TYPES,
     AdvancedRhenEngine,
     Choice,
     ChoiceResult,
@@ -43,7 +44,6 @@ from rhen import (
     NoulResult,
     RangeResult,
     RhenEngine,
-    SCHEMA_MUTATION_TYPES,
     SchemaMutation,
 )
 from tokenizer import get_tokenizer

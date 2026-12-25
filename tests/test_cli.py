@@ -9,7 +9,8 @@ import sys
 import tempfile
 import unittest
 
-from cli import decide, eval as rhen_eval, tasks, train
+from cli import decide, tasks, train
+from cli import eval as rhen_eval
 
 
 class TestCLITasks(unittest.TestCase):
@@ -32,13 +33,13 @@ class TestCLITasks(unittest.TestCase):
             for split in ("train", "val", "test", "test_ood"):
                 path = os.path.join(tmpdir, f"{split}.jsonl")
                 self.assertTrue(os.path.exists(path), f"Missing {split}.jsonl")
-                with open(path, "r", encoding="utf-8") as fh:
+                with open(path, encoding="utf-8") as fh:
                     lines = [line.strip() for line in fh if line.strip()]
                 self.assertEqual(len(lines), 6)
 
             meta_path = os.path.join(tmpdir, "benchmark.json")
             self.assertTrue(os.path.exists(meta_path))
-            with open(meta_path, "r", encoding="utf-8") as fh:
+            with open(meta_path, encoding="utf-8") as fh:
                 meta = json.load(fh)
             self.assertEqual(meta["seed"], 42)
 
@@ -63,7 +64,7 @@ class TestCLIDecide(unittest.TestCase):
             ])
             self.assertEqual(code, 0)
 
-            with open(out_path, "r", encoding="utf-8") as fh:
+            with open(out_path, encoding="utf-8") as fh:
                 data = json.load(fh)
 
             self.assertEqual(data["num_questions"], 2)
@@ -129,7 +130,7 @@ class TestCLIEval(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertTrue(os.path.exists(report_path))
 
-            with open(report_path, "r", encoding="utf-8") as fh:
+            with open(report_path, encoding="utf-8") as fh:
                 report = json.load(fh)
 
             self.assertIn("decisions", report)

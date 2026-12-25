@@ -2,10 +2,10 @@
 
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from itertools import combinations
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Optional
 
 from .abstention import ABSTAIN, ANSWER, NEED_CLARIFICATION, AbstentionVerdict
 from .primitives import Choice, ChoiceResult, JointChoice, JointChoiceResult, Noul, NoulResult
@@ -24,11 +24,11 @@ class _SourceCheck:
 class _JointChoicePlan:
     question: JointChoice
     start: int
-    orders: List[List[str]]
-    checks: List[_SourceCheck]
+    orders: list[list[str]]
+    checks: list[_SourceCheck]
 
 
-def _distribution(result: ChoiceResult, options: List[str]) -> Dict[str, float]:
+def _distribution(result: ChoiceResult, options: list[str]) -> dict[str, float]:
     if not isinstance(result, ChoiceResult) or set(result.probabilities) != set(options):
         raise ValueError("JointChoice requires model probabilities for every candidate")
     values = {option: float(result.probabilities[option]) for option in options}
@@ -41,7 +41,7 @@ def _distribution(result: ChoiceResult, options: List[str]) -> Dict[str, float]:
     return {option: probability / total for option, probability in values.items()}
 
 
-def _resolve(plan: _JointChoicePlan, results: List[Any]) -> JointChoiceResult:
+def _resolve(plan: _JointChoicePlan, results: list[Any]) -> JointChoiceResult:
     q = plan.question
     options = list(q.options)
     panels = results[plan.start:plan.start + len(plan.orders)]
@@ -65,8 +65,8 @@ def _resolve(plan: _JointChoicePlan, results: List[Any]) -> JointChoiceResult:
     )
     perplexity = math.exp(-math.fsum(p * math.log(p) for p in probabilities.values() if p > 0))
 
-    hard_reasons: List[str] = []
-    clarification_reasons: List[str] = []
+    hard_reasons: list[str] = []
+    clarification_reasons: list[str] = []
     for index, panel in enumerate(panels, start=1):
         label = f"Option ordering {index}"
         verdict = panel.abstention_verdict
@@ -93,7 +93,7 @@ def _resolve(plan: _JointChoicePlan, results: List[Any]) -> JointChoiceResult:
     if margin < q.min_margin:
         clarification_reasons.append(f"Top-two margin {margin:.3f} is below {q.min_margin:.3f}")
 
-    source_checks: Dict[str, List[Dict[str, Any]]] = {}
+    source_checks: dict[str, list[dict[str, Any]]] = {}
     for check in plan.checks:
         probability = None
         status = "missing"
@@ -143,7 +143,7 @@ def _resolve(plan: _JointChoicePlan, results: List[Any]) -> JointChoiceResult:
     )
 
 
-def _option_orders(question: JointChoice) -> List[List[str]]:
+def _option_orders(question: JointChoice) -> list[list[str]]:
     if question.order_strategy == "reverse":
         return [list(question.options), list(reversed(question.options))]
     options = sorted(question.options)
@@ -151,8 +151,8 @@ def _option_orders(question: JointChoice) -> List[List[str]]:
 
 
 def evaluate_joint_choices(
-    evaluate: Callable[..., List[Any]], state: Any, questions: List[Any], **kwargs: Any,
-) -> List[Any]:
+    evaluate: Callable[..., list[Any]], state: Any, questions: list[Any], **kwargs: Any,
+) -> list[Any]:
     """Expand joint questions, score all branches together, and restore request order."""
     if isinstance(state, PackedRhenSequence):
         raise ValueError("JointChoice needs unpacked state to add comparison and source branches")
@@ -162,8 +162,8 @@ def evaluate_joint_choices(
         except json.JSONDecodeError:
             pass
     sources = state.get("sources", {}) if isinstance(state, Mapping) else {}
-    expanded: List[Any] = []
-    requests: List[int | _JointChoicePlan] = []
+    expanded: list[Any] = []
+    requests: list[int | _JointChoicePlan] = []
     for question in questions:
         if not isinstance(question, JointChoice):
             requests.append(len(expanded))

@@ -9,9 +9,9 @@ Rhen) so results at small scale exercise the same code as the full model. Values
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any
 
-PRESETS: Dict[str, Dict[str, Any]] = {
+PRESETS: dict[str, dict[str, Any]] = {
     "tiny": dict(
         hidden_size=64,
         intermediate_size=128,
@@ -100,7 +100,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
 }
 
 
-def preset_config(name: str, **overrides: Any) -> Dict[str, Any]:
+def preset_config(name: str, **overrides: Any) -> dict[str, Any]:
     if name not in PRESETS:
         raise ValueError(f"unknown preset {name!r}; choose from {sorted(PRESETS)}")
     merged = dict(PRESETS[name])

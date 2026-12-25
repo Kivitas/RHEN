@@ -3,14 +3,13 @@
 import json
 import os
 import signal
-import sys
 
 import pytest
 
 from cli import train as cli_train
 from rhen.research import checkpointing as ckpt
 from rhen.research import sweep
-from rhen.research.train import Trainer, TrainConfig
+from rhen.research.train import TrainConfig, Trainer
 
 EXAMPLE = {"state": {"x": 1}, "questions": [{"question": "q", "options": ["a", "b"], "primitive": "choice", "label": 0}]}
 

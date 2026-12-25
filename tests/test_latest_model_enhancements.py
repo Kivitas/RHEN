@@ -13,9 +13,9 @@ Verification Suite for Latest Model Enhancements:
 import torch
 
 from config import EOSConfig
-from model import MultiLatentAttention, TitansNeuralMemory, DynamicThinkingBudgetController
-from rhen_packer import RhenPacker
+from model import DynamicThinkingBudgetController, MultiLatentAttention, TitansNeuralMemory
 from rhen import LatentSearchEngine, LatentSearchResult
+from rhen_packer import RhenPacker
 
 
 def test_diff_v2_and_decoupled_mla():

@@ -22,13 +22,13 @@ import pytest
 import torch
 import torch.nn as nn
 
-from rhen.adapter import HuggingFaceEncoderAdapter, MockEncoderOutput
-from rhen.rhen_packer import PackedBranchMeta, PackedRhenSequence
 import rhen.rhen_chunker as chunker_mod
 import rhen.rhen_packer as packer_mod
+from rhen.adapter import HuggingFaceEncoderAdapter, MockEncoderOutput
 from rhen.optim.fused_swiglu import FusedSwiGLU
 from rhen.research import checkpointing as ckpt
 from rhen.research.distributed import DistributedContext
+from rhen.rhen_packer import PackedBranchMeta, PackedRhenSequence
 
 HIDDEN = 16
 VOCAB = 50

@@ -10,8 +10,8 @@ Demonstrates Rhen's cryptographic safety fabric:
 6. Out-of-Band Audit Ledger (arXiv:2609.30266) with gap and link tampering detection.
 """
 
-import sys
 import os
+import sys
 import time
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -21,6 +21,7 @@ from rhen import (
     ActionStagingEngine,
     OutOfBandAuditLedger,
 )
+
 
 def main():
     print("=" * 70)

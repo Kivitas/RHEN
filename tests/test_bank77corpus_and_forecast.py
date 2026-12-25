@@ -13,9 +13,9 @@ import pytest
 import torch
 
 import bank77corpus
+from cli.eval import format_summary_card
 from rhen.decision_pipeline import DecisionPolicy, ForecastAwareDecider
 from rhen.forecasting import Forecast, NaiveQuantileForecaster
-from cli.eval import format_summary_card
 from rhen.research.data import load_decision_jsonl
 from rhen.research.evaluate import decision_report
 from rhen.research.train import TrainConfig

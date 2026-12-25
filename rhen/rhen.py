@@ -12,15 +12,15 @@ High-level interface for non-autoregressive parallel decisions over structured s
 - RhenEngine: Main orchestration engine for O(1) state forward passes
 """
 
-from collections.abc import Mapping
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 import inspect
 import json
 import logging
 import numbers
 import threading
 import weakref
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
+from typing import Any, Optional
 
 import torch
 
@@ -35,11 +35,11 @@ except ImportError:
 # here, so ``from rhen.rhen import X`` and ``rhen.rhen.X`` keep working. None of
 # these modules imports ``rhen.rhen``.
 from .abstention import (  # noqa: F401  (re-exported)
+    _JSON_TO_NONFINITE,
+    _NONFINITE_TO_JSON,
     ABSTAIN,
     ANSWER,
     NEED_CLARIFICATION,
-    _JSON_TO_NONFINITE,
-    _NONFINITE_TO_JSON,
     AbstentionVerdict,
     GeometricAbstentionGate,
     _affine_min_norm_weights,
@@ -51,6 +51,8 @@ from .abstention import (  # noqa: F401  (re-exported)
     _restore_nonfinite_fields,
     _strict_json_dumps,
 )
+from .latent_ops import LatentOpsMixin  # noqa: F401  (re-exported)
+from .latent_search import LatentSearchEngine  # noqa: F401  (re-exported)
 from .primitives import (  # noqa: F401  (re-exported)
     SCHEMA_MUTATION_TYPES,
     Cascade,
@@ -77,7 +79,6 @@ from .primitives import (  # noqa: F401  (re-exported)
     _robust_serialize_value,
     _stable_seed,
 )
-from .latent_search import LatentSearchEngine  # noqa: F401  (re-exported)
 from .result_builders import (  # noqa: F401  (re-exported)
     _LEAF_PRIMITIVES,
     _RESULT_BUILDERS,
@@ -101,7 +102,6 @@ from .result_builders import (  # noqa: F401  (re-exported)
     _schema_mutation_from_raw,
     _stage_context_value,
 )
-from .latent_ops import LatentOpsMixin  # noqa: F401  (re-exported)
 
 logger = logging.getLogger(__name__)
 
@@ -283,9 +283,9 @@ class RhenEngine(LatentOpsMixin):
 
     def abstention_verdict(
         self,
-        probabilities: Union[Dict[str, float], List[float], None],
+        probabilities: dict[str, float] | list[float] | None,
         free_energy: Optional[float] = None,
-        conformal_set: Optional[Dict[str, Any]] = None,
+        conformal_set: Optional[dict[str, Any]] = None,
         option_latents: Optional[Sequence[Sequence[float]]] = None,
         query_latent: Optional[Sequence[float]] = None,
         *,
@@ -320,7 +320,7 @@ class RhenEngine(LatentOpsMixin):
         if gate is None:
             gate = GeometricAbstentionGate()
         accepts = _gate_keywords(gate)
-        gate_kwargs: Dict[str, Any] = {}
+        gate_kwargs: dict[str, Any] = {}
         if margin_mode != "top2" and {"margin_mode", "threshold"} <= accepts:
             # A gate with the older signature gets the call it understands.
             gate_kwargs["margin_mode"] = margin_mode
@@ -402,11 +402,11 @@ class RhenEngine(LatentOpsMixin):
 
     def _extract_conformal_and_energy(
         self,
-        raw_res: Dict[str, Any],
-        probabilities: Union[List[float], Dict[str, float], None] = None,
-        scores: Optional[List[float]] = None,
+        raw_res: dict[str, Any],
+        probabilities: list[float] | dict[str, float] | None = None,
+        scores: Optional[list[float]] = None,
         temperature: float = 1.0,
-    ) -> Tuple[Optional[Dict[str, Any]], Optional[float]]:
+    ) -> tuple[Optional[dict[str, Any]], Optional[float]]:
         """
         Extracts conformal prediction set and free energy from raw branch output,
         or queries ConformalPredictionEngine and EnergyOODDetector.
@@ -438,7 +438,7 @@ class RhenEngine(LatentOpsMixin):
 
     def _extract_schema_mutation(
         self,
-        raw_res: Union[Dict[str, Any], Any],
+        raw_res: dict[str, Any] | Any,
         question_text: str = "",
     ) -> Optional[SchemaMutation]:
         """Extracts the dynamic schema mutation from a raw branch result.
@@ -451,15 +451,15 @@ class RhenEngine(LatentOpsMixin):
 
     @staticmethod
     def _speculative_branch_questions(
-        packed: Any, root_question: Any, speculative_branches: Dict[Any, List[Any]]
-    ) -> List[Any]:
+        packed: Any, root_question: Any, speculative_branches: dict[Any, list[Any]]
+    ) -> list[Any]:
         """The caller's question object behind each packed branch (None when unknown).
 
         Branch 0 is the root; every later branch names its parent option in
         ``condition_option_idx`` and appears in the order of that option's list.
         """
-        out: List[Any] = [root_question]
-        used: Dict[Any, int] = {}
+        out: list[Any] = [root_question]
+        used: dict[Any, int] = {}
         for meta in list(packed.branches)[1:]:
             key = getattr(meta, "condition_option_idx", None)
             children = speculative_branches.get(key)
@@ -478,10 +478,10 @@ class RhenEngine(LatentOpsMixin):
         self,
         state: Any,
         root_question: Any,
-        speculative_branches: Dict[int, List[Any]],
-        latent_tensors: Optional[Dict[str, Any]] = None,
+        speculative_branches: dict[int, list[Any]],
+        latent_tensors: Optional[dict[str, Any]] = None,
         **kwargs: Any,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Executes a 2D speculative tree cascade in a single O(1) state forward pass.
 
@@ -541,7 +541,7 @@ class RhenEngine(LatentOpsMixin):
         # verdicts, confidences and the engine's gate settings agree with it.
         ctx = self._result_context(state)
         originals = self._speculative_branch_questions(packed, root_question, speculative_branches)
-        unpacked_results: List[Any] = []
+        unpacked_results: list[Any] = []
         for branch_meta, original, raw_res in zip(packed.branches, originals, raw_results):
             kind = _primitive_kind(original) if original is not None else None
             if kind is not None and str(original.to_tuple()[0]) != str(branch_meta.question_text):
@@ -551,7 +551,7 @@ class RhenEngine(LatentOpsMixin):
             unpacked_results.append(_build_result(kind, original, raw_res, ctx))
 
         root_result = unpacked_results[0]
-        unpacked_speculative: Dict[int, List[Any]] = {}
+        unpacked_speculative: dict[int, list[Any]] = {}
 
         for b_idx in range(1, len(packed.branches)):
             b_meta = packed.branches[b_idx]
@@ -599,7 +599,7 @@ class RhenEngine(LatentOpsMixin):
         self,
         state: Any,
         question: str,
-        options: List[str],
+        options: list[str],
         effort: Optional[str] = None,
         num_loops: Optional[int] = None,
     ) -> ChoiceResult:
@@ -622,7 +622,7 @@ class RhenEngine(LatentOpsMixin):
         self,
         state: Any,
         question: str,
-        levels: Optional[List[str]] = None,
+        levels: Optional[list[str]] = None,
         min_score: float = 0.0,
         max_score: float = 10.0,
         effort: Optional[str] = None,
@@ -645,7 +645,7 @@ class RhenEngine(LatentOpsMixin):
         self,
         state: Any,
         question: str,
-        options: List[str],
+        options: list[str],
         threshold: float = 0.5,
         effort: Optional[str] = None,
         num_loops: Optional[int] = None,
@@ -694,11 +694,11 @@ class RhenEngine(LatentOpsMixin):
     def decide_parallel(
         self,
         state: Any,
-        questions: List[Union[Noul, Choice, JointChoice, Score, MultiChoice, Range, Extract, Cascade, Tuple[str, List[str]]]],
+        questions: list[Noul | Choice | JointChoice | Score | MultiChoice | Range | Extract | Cascade | tuple[str, list[str]]],
         effort: Optional[str] = None,
         num_loops: Optional[int] = None,
         **kwargs: Any,
-    ) -> List[Union[NoulResult, ChoiceResult, JointChoiceResult, ScoreResult, MultiChoiceResult, RangeResult, ExtractResult, CascadeResult, Dict[str, Any]]]:
+    ) -> list[NoulResult | ChoiceResult | JointChoiceResult | ScoreResult | MultiChoiceResult | RangeResult | ExtractResult | CascadeResult | dict[str, Any]]:
         """Evaluates multiple typed decision questions concurrently over shared state."""
         return self.evaluate(
             state, questions, effort=effort, num_loops=num_loops, **kwargs
@@ -707,14 +707,14 @@ class RhenEngine(LatentOpsMixin):
     def evaluate(
         self,
         state: Any,
-        questions: List[Union[Noul, Choice, JointChoice, Score, MultiChoice, Range, Extract, Cascade, Tuple[str, List[str]]]],
+        questions: list[Noul | Choice | JointChoice | Score | MultiChoice | Range | Extract | Cascade | tuple[str, list[str]]],
         delta_state: Optional[Any] = None,
         is_delta: bool = False,
-        latent_tensors: Optional[Dict[str, Any]] = None,
+        latent_tensors: Optional[dict[str, Any]] = None,
         effort: Optional[str] = None,
         num_loops: Optional[int] = None,
         **kwargs: Any,
-    ) -> List[Union[NoulResult, ChoiceResult, JointChoiceResult, ScoreResult, MultiChoiceResult, RangeResult, ExtractResult, CascadeResult, Dict[str, Any]]]:
+    ) -> list[NoulResult | ChoiceResult | JointChoiceResult | ScoreResult | MultiChoiceResult | RangeResult | ExtractResult | CascadeResult | dict[str, Any]]:
         """
         Evaluates a batch of mixed decision primitives concurrently over a single state
         in one forward pass ($O(1)$ state compute). Supports state deltas via pack_delta
@@ -789,7 +789,7 @@ class RhenEngine(LatentOpsMixin):
                 packed_input = state
 
             # Errors from the model or packer propagate: there is no retry with altered questions.
-            eval_kwargs: Dict[str, Any] = {
+            eval_kwargs: dict[str, Any] = {
                 "packed_or_state": packed_input,
                 "questions_and_options": tuples,
                 "tokenizer": self.tokenizer,
@@ -827,7 +827,7 @@ class RhenEngine(LatentOpsMixin):
         state: Any,
         delta_state: Optional[Any] = None,
         is_delta: bool = False,
-        latent_tensors: Optional[Dict[str, Any]] = None,
+        latent_tensors: Optional[dict[str, Any]] = None,
         effort: Optional[str] = None,
         num_loops: Optional[int] = None,
         **kwargs: Any,
@@ -846,14 +846,10 @@ class RhenEngine(LatentOpsMixin):
     def cascade(
         self,
         state: Any,
-        stages: Union[
-            List[Callable[[Dict[str, Any]], Union[Noul, Choice, Score, MultiChoice, Range, Extract]]],
-            List[Union[Noul, Choice, Score, MultiChoice, Range, Extract]],
-            Cascade,
-        ],
+        stages: list[Callable[[dict[str, Any]], Noul | Choice | Score | MultiChoice | Range | Extract]] | list[Noul | Choice | Score | MultiChoice | Range | Extract] | Cascade,
         effort: Optional[str] = None,
         num_loops: Optional[int] = None,
-    ) -> Union[List[Union[NoulResult, ChoiceResult, ScoreResult, MultiChoiceResult, RangeResult, ExtractResult]], CascadeResult]:
+    ) -> list[NoulResult | ChoiceResult | ScoreResult | MultiChoiceResult | RangeResult | ExtractResult] | CascadeResult:
         """
         Executes a multi-stage decision cascade.
 
@@ -881,7 +877,7 @@ class RhenEngine(LatentOpsMixin):
             raise ValueError("cascade requires at least one stage")
 
         if callable(stages[0]):
-            context: Dict[str, Any] = {}
+            context: dict[str, Any] = {}
             stage_results = []
             for stage_fn in stages:
                 question = stage_fn(context)
@@ -927,7 +923,7 @@ class AdvancedRhenEngine(RhenEngine):
         self,
         state: Any,
         question: str,
-        options: List[str],
+        options: list[str],
         horizon: int = 2,
     ) -> LatentRolloutResult:
         """Calibrated-choice horizon projection (see ``RhenEngine.simulate_latent_outcomes``)."""
@@ -942,7 +938,7 @@ class AdvancedRhenEngine(RhenEngine):
         self,
         state: Any,
         root_question: Any,
-        candidate_branches: Sequence[Union[str, int]],
+        candidate_branches: Sequence[str | int],
         beam_width: int = 3,
         max_depth: int = 3,
         transition_operator: Optional[Callable] = None,
@@ -1006,10 +1002,10 @@ class AdvancedRhenEngine(RhenEngine):
         self,
         state: Any,
         root_question: Any,
-        speculative_branches: Dict[int, List[Any]],
-        latent_tensors: Optional[Dict[str, Any]] = None,
+        speculative_branches: dict[int, list[Any]],
+        latent_tensors: Optional[dict[str, Any]] = None,
         **kwargs: Any,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Expose speculative_cascade for O(1) multi-path tree execution."""
         return super().speculative_cascade(
             state=state,
@@ -1024,10 +1020,10 @@ class AdvancedRhenEngine(RhenEngine):
         state: Any = None,
         question: Optional[Any] = None,
         mutation: Optional[SchemaMutation] = None,
-        latent_tensors: Optional[Dict[str, Any]] = None,
+        latent_tensors: Optional[dict[str, Any]] = None,
         state_or_result: Optional[Any] = None,
         **kwargs: Any,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Executes the dynamic schema mutation carried by a decision, or predicted for a question:
 
@@ -1194,7 +1190,7 @@ def _raw_multichoice_threshold(question: Any) -> Optional[float]:
     return float(meta.get("threshold", 0.5)) if isinstance(meta, Mapping) else 0.5
 
 
-def _raw_result_verdict(res: Dict[str, Any], eng: Any, question: Any = None) -> AbstentionVerdict:
+def _raw_result_verdict(res: dict[str, Any], eng: Any, question: Any = None) -> AbstentionVerdict:
     """Verdict for a raw-tuple result, which is the model's plain dict.
 
     A raw multichoice tuple has independent labels, so it is judged by each
@@ -1220,7 +1216,7 @@ def _raw_result_verdict(res: Dict[str, Any], eng: Any, question: Any = None) -> 
 
 def decide(
     state: Any,
-    questions: Union[Any, List[Any]],
+    questions: Any | list[Any],
     on_abstain: str = "return",
     engine: Optional[RhenEngine] = None,
     effort: Optional[str] = None,
@@ -1257,10 +1253,7 @@ def decide(
 
     # Validate upfront
     for q in q_list:
-        if isinstance(q, Choice):
-            if not q.options or len(q.options) == 0:
-                raise ValueError("Choice requires at least one option")
-        elif isinstance(q, MultiChoice):
+        if isinstance(q, Choice) or isinstance(q, MultiChoice):
             if not q.options or len(q.options) == 0:
                 raise ValueError("Choice requires at least one option")
         elif isinstance(q, tuple) and len(q) >= 2 and isinstance(q[1], (list, tuple)):

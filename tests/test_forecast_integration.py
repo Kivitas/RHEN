@@ -28,7 +28,15 @@ from unittest import mock
 
 import numpy as np
 
-from rhen.rhen import ABSTAIN, ANSWER, AbstentionVerdict, ChoiceResult
+from rhen.decision_pipeline import (
+    DecisionGateError,
+    DecisionPolicy,
+    FeedbackLedger,
+    ForecastAwareDecider,
+    FutureAwareDecision,
+    PolicyOutcome,
+    PolicyStatus,
+)
 from rhen.forecasting import (
     QUANTILE_LEVELS,
     Forecast,
@@ -39,15 +47,7 @@ from rhen.forecasting import (
     mase,
     pinball_loss,
 )
-from rhen.decision_pipeline import (
-    DecisionGateError,
-    DecisionPolicy,
-    FeedbackLedger,
-    FutureAwareDecision,
-    ForecastAwareDecider,
-    PolicyOutcome,
-    PolicyStatus,
-)
+from rhen.rhen import ABSTAIN, ANSWER, AbstentionVerdict, ChoiceResult
 
 # Quantile row for a single step: values 10..18 at levels 0.1..0.9.
 ROW = [10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0]
@@ -224,7 +224,7 @@ class TestNaiveQuantileForecaster(unittest.TestCase):
         self.assertAlmostEqual(lower[0], -1.0)
         self.assertAlmostEqual(lower[3], -3.0)  # 1 + sqrt(4) * (-2)
         self.assertEqual(upper, [1.0, 1.0, 1.0, 1.0])
-        widths = [u - l for l, u in zip(lower, upper)]
+        widths = [u - lo for lo, u in zip(lower, upper)]
         self.assertEqual(widths, sorted(widths))  # bands never narrow with horizon
 
     def test_series_are_forecast_in_order(self):
@@ -254,9 +254,8 @@ class TestTimesFMAdapter(unittest.TestCase):
             TimesFMForecaster(license_acknowledged="yes")
 
     def test_missing_timesfm_package_gives_install_hint(self):
-        with mock.patch.dict(sys.modules, {"timesfm3": None}):
-            with self.assertRaises(ImportError) as ctx:
-                TimesFMForecaster(license_acknowledged=True)
+        with mock.patch.dict(sys.modules, {"timesfm3": None}), self.assertRaises(ImportError) as ctx:
+            TimesFMForecaster(license_acknowledged=True)
         self.assertIn('pip install "timesfm[torch]>=3.0.2"', str(ctx.exception))
 
     def _fake_timesfm3(self, quantile_width=9):

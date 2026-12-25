@@ -13,18 +13,21 @@ Features:
 4. Probabilities (uncalibrated), pointer head temperatures, and chosen actions.
 """
 
-import sys
 import os
+import sys
+
 import torch
 import torch.nn as nn
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from transformers import BertConfig, BertModel
+
 from rhen import (
     HuggingFaceEncoderAdapter,
     get_rhen_tokenizer,
 )
+
 
 def main():
     print("=" * 70)

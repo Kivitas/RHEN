@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import os
 import random
-from typing import Callable, Dict, List, Sequence
+from collections.abc import Callable, Sequence
 
 from rhen.research.data import DecisionExample, DecisionQuestion, write_decision_jsonl
 
@@ -50,7 +50,7 @@ def _phrase(rng: random.Random, family: str, ood: bool) -> str:
     return rng.choice(unseen if ood else seen)
 
 
-def _shuffled(rng: random.Random, options: Sequence[str]) -> List[str]:
+def _shuffled(rng: random.Random, options: Sequence[str]) -> list[str]:
     out = list(options)
     rng.shuffle(out)
     return out
@@ -136,7 +136,7 @@ def _lookup(rng: random.Random, ood: bool) -> DecisionExample:
     return DecisionExample(state, [q], task="lookup")
 
 
-FAMILIES: Dict[str, Callable[[random.Random, bool], DecisionExample]] = {
+FAMILIES: dict[str, Callable[[random.Random, bool], DecisionExample]] = {
     "lookup": _lookup,
     "routing": _routing,
     "approval": _approval,
@@ -155,7 +155,7 @@ RULES = {
 }
 
 
-def generate_split(split: str, n: int, seed: int, families: Sequence[str] = tuple(FAMILIES)) -> List[DecisionExample]:
+def generate_split(split: str, n: int, seed: int, families: Sequence[str] = tuple(FAMILIES)) -> list[DecisionExample]:
     """``n`` examples of ``split``, cycling through ``families``; fixed by (seed, split)."""
     if split not in SPLITS:
         raise ValueError(f"split must be one of {SPLITS}")
@@ -180,7 +180,7 @@ def write_benchmark(
     n_ood: int = 2_000,
     seed: int = 0,
     families: Sequence[str] = tuple(FAMILIES),
-) -> Dict[str, str]:
+) -> dict[str, str]:
     """Write ``<split>.jsonl`` for every split plus a ``benchmark.json`` description."""
     sizes = {"train": n_train, "val": n_val, "test": n_test, "test_ood": n_ood}
     paths = {}

@@ -32,12 +32,13 @@ from __future__ import annotations
 import json
 import math
 import uuid
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from threading import Lock
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
 
@@ -97,10 +98,10 @@ class PolicyOutcome:
     status: PolicyStatus
     option: Optional[str]
     expected_utility: Optional[float]
-    reasons: List[str] = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)
     risk_tier: Optional[str] = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "status": self.status.value,
             "option": self.option,
@@ -143,7 +144,7 @@ class DecisionPolicy:
     def __init__(
         self,
         utility: Callable[[str, Mapping[str, Any]], float],
-        constraints: Sequence[Tuple[str, Callable[[str, Mapping[str, Any]], bool]]] = (),
+        constraints: Sequence[tuple[str, Callable[[str, Mapping[str, Any]], bool]]] = (),
         min_confidence: float = 0.6,
         max_forecast_uncertainty: float = 0.5,
         approval_required_tiers: Sequence[str] = ("high", "critical"),
@@ -154,7 +155,7 @@ class DecisionPolicy:
             raise TypeError("utility must be callable as utility(option, features) -> float")
         self.utility = utility
 
-        checked: List[Tuple[str, Callable[..., bool]]] = []
+        checked: list[tuple[str, Callable[..., bool]]] = []
         for item in constraints:
             if not (isinstance(item, tuple) and len(item) == 2):
                 raise TypeError("each constraint must be a (name, predicate) pair")
@@ -186,7 +187,7 @@ class DecisionPolicy:
             raise ValueError("tier_cutoffs must be three non-decreasing values in [0, 1]")
         self.tier_cutoffs = cuts
 
-    def risk_tier(self, option: str, features: Mapping[str, Any]) -> Tuple[str, str]:
+    def risk_tier(self, option: str, features: Mapping[str, Any]) -> tuple[str, str]:
         """Return ``(tier, reason)`` for one option."""
         if self.tier_fn is not None:
             tier = self.tier_fn(option, features)
@@ -210,10 +211,10 @@ class DecisionPolicy:
         )
 
     def evaluate(self, choice_result: Any, features: Mapping[str, Any]) -> PolicyOutcome:
-        reasons: List[str] = []
-        probabilities: Dict[str, float] = dict(choice_result.probabilities)
+        reasons: list[str] = []
+        probabilities: dict[str, float] = dict(choice_result.probabilities)
 
-        admissible: List[str] = []
+        admissible: list[str] = []
         for option in probabilities:
             failed = [name for name, predicate in self.constraints if not bool(predicate(option, features))]
             if failed:
@@ -232,7 +233,7 @@ class DecisionPolicy:
             reasons.append(f"non-finite probability for option(s): {', '.join(map(repr, invalid))}")
             return PolicyOutcome(PolicyStatus.ABSTAIN, None, None, reasons, None)
 
-        scored: List[Tuple[str, float, float]] = []
+        scored: list[tuple[str, float, float]] = []
         for option in admissible:
             utility = float(self.utility(option, features))
             if not math.isfinite(utility):
@@ -252,7 +253,7 @@ class DecisionPolicy:
         reasons.append(f"selected {best_option!r} with expected utility {best_eu:.4g} (utility {best_utility:.4g})")
         reasons.append(tier_reason)
 
-        abstain_reasons: List[str] = []
+        abstain_reasons: list[str] = []
         confidence = float(choice_result.confidence)
         if not confidence >= self.min_confidence:
             abstain_reasons.append(f"confidence {confidence:.3f} is below min_confidence {self.min_confidence}")
@@ -281,7 +282,7 @@ class DecisionPolicy:
         return PolicyOutcome(PolicyStatus.EXECUTE, best_option, best_eu, reasons, tier)
 
 
-def _breach_bounds(step_probs: Sequence[float]) -> Tuple[float, float]:
+def _breach_bounds(step_probs: Sequence[float]) -> tuple[float, float]:
     """Bounds on P(the path exceeds a threshold at some step), from per-step probabilities.
 
     Lower bound: the largest single-step probability, since the union is at least each member.
@@ -294,9 +295,9 @@ def _breach_bounds(step_probs: Sequence[float]) -> Tuple[float, float]:
 
 def _build_features(
     forecasts: Mapping[str, Forecast],
-    histories: Mapping[str, List[float]],
+    histories: Mapping[str, list[float]],
     thresholds: Mapping[str, float],
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Features the policy reads. Breach figures include bounds and a Gaussian-copula estimate.
 
     Per series: ``breach_prob_step_max_lower`` (max single-step probability),
@@ -306,16 +307,16 @@ def _build_features(
     upper bound covers any breach of any series. The risk tier is gated on
     ``breach_prob_any_step_upper``.
     """
-    per_series: Dict[str, Dict[str, Any]] = {}
-    all_step_probs: List[float] = []
-    series_copula_probs: List[float] = []
-    uncertainties: List[float] = []
+    per_series: dict[str, dict[str, Any]] = {}
+    all_step_probs: list[float] = []
+    series_copula_probs: list[float] = []
+    uncertainties: list[float] = []
     for name, fc in forecasts.items():
         last = histories[name][-1]
         lower, upper = fc.interval(0.8)
         end = fc.mean[-1]
         uncertainty = fc.uncertainty()
-        entry: Dict[str, Any] = {
+        entry: dict[str, Any] = {
             "last_value": last,
             "median_end": end,
             "mean_path_change": end - last,
@@ -376,7 +377,7 @@ def _format_path(values: Sequence[float]) -> str:
 def _augmented_state(
     state: Any,
     forecasts: Mapping[str, Forecast],
-    histories: Mapping[str, List[float]],
+    histories: Mapping[str, list[float]],
     thresholds: Mapping[str, float],
     method: str,
     horizon: int,
@@ -406,13 +407,13 @@ class FutureAwareDecision:
     decision_id: str
     created_at: str
     question: str
-    options: List[str]
+    options: list[str]
     horizon: int
-    thresholds: Dict[str, float]
-    forecasts: Dict[str, Forecast]
-    features: Dict[str, Any]
+    thresholds: dict[str, float]
+    forecasts: dict[str, Forecast]
+    features: dict[str, Any]
     augmented_state: str
-    choice: "ChoiceResult"
+    choice: ChoiceResult
     outcome: PolicyOutcome
     executed_at: Optional[str] = None
     executed_option: Optional[str] = None
@@ -420,10 +421,10 @@ class FutureAwareDecision:
     # The decider's private approval registry (decision_id -> approval record). Set by the
     # decider. ``approval`` reads from it. ``execute`` gates on the decider's own registry,
     # never on this reference or on any attribute of the decision.
-    _approvals: Optional[Mapping[str, Dict[str, str]]] = field(default=None, repr=False, compare=False)
+    _approvals: Optional[Mapping[str, dict[str, str]]] = field(default=None, repr=False, compare=False)
 
     @property
-    def approval(self) -> Optional[Dict[str, str]]:
+    def approval(self) -> Optional[dict[str, str]]:
         """Read-only copy of the approval recorded for this decision, or None.
 
         Assigning to this attribute raises AttributeError. Approvals are written only by
@@ -434,7 +435,7 @@ class FutureAwareDecision:
         entry = self._approvals.get(self.decision_id)
         return None if entry is None else dict(entry)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "decision_id": self.decision_id,
             "created_at": self.created_at,
@@ -479,15 +480,15 @@ class ForecastAwareDecider:
         engine: Any,
         forecaster: Forecaster,
         policy: Optional[DecisionPolicy] = None,
-        ledger: Optional["FeedbackLedger"] = None,
+        ledger: Optional[FeedbackLedger] = None,
     ) -> None:
         self.engine = engine
         self.forecaster = forecaster
         self.policy = policy if policy is not None else DecisionPolicy(utility=_unit_utility)
         self.ledger = ledger
-        self._decisions: Dict[str, FutureAwareDecision] = {}
-        self._approvals: Dict[str, Dict[str, str]] = {}
-        self._execution_plans: Dict[str, Tuple[PolicyStatus, Optional[str]]] = {}
+        self._decisions: dict[str, FutureAwareDecision] = {}
+        self._approvals: dict[str, dict[str, str]] = {}
+        self._execution_plans: dict[str, tuple[PolicyStatus, Optional[str]]] = {}
         self._execution_lock = Lock()
 
     def decide(
@@ -565,7 +566,7 @@ class ForecastAwareDecider:
                 f"unknown decision_id {decision_id!r}; approve and execute act only on decisions made by this decider"
             ) from None
 
-    def approve(self, decision_id: str, approver: str) -> Dict[str, str]:
+    def approve(self, decision_id: str, approver: str) -> dict[str, str]:
         """Record an explicit human approval for a NEEDS_APPROVAL decision.
 
         The approval (approver and UTC timestamp) is written to this decider's private registry,
@@ -638,25 +639,25 @@ class DecisionRecord:
     decision_id: str
     created_at: str
     question: str
-    options: List[str]
+    options: list[str]
     horizon: int
-    thresholds: Dict[str, float]
-    forecasts: Dict[str, Forecast]
+    thresholds: dict[str, float]
+    forecasts: dict[str, Forecast]
     choice_label: str
-    probabilities: Dict[str, float]
+    probabilities: dict[str, float]
     confidence: float
     status: str
     option: Optional[str]
     expected_utility: Optional[float]
     risk_tier: Optional[str]
-    features: Dict[str, Any]
-    approval: Optional[Dict[str, str]] = None
+    features: dict[str, Any]
+    approval: Optional[dict[str, str]] = None
     executed_option: Optional[str] = None
     executed_at: Optional[str] = None
     execution_error: Optional[str] = None
-    outcome: Optional[Dict[str, Any]] = None
+    outcome: Optional[dict[str, Any]] = None
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "decision_id": self.decision_id,
             "created_at": self.created_at,
@@ -681,7 +682,7 @@ class DecisionRecord:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "DecisionRecord":
+    def from_dict(cls, data: Mapping[str, Any]) -> DecisionRecord:
         return cls(
             decision_id=str(data["decision_id"]),
             created_at=str(data["created_at"]),
@@ -719,14 +720,14 @@ class FeedbackLedger:
     """In-memory record of decisions and their realized outcomes, with JSONL persistence."""
 
     def __init__(self) -> None:
-        self._records: List[DecisionRecord] = []
-        self._index: Dict[str, int] = {}
+        self._records: list[DecisionRecord] = []
+        self._index: dict[str, int] = {}
 
     def __len__(self) -> int:
         return len(self._records)
 
     @property
-    def records(self) -> List[DecisionRecord]:
+    def records(self) -> list[DecisionRecord]:
         return list(self._records)
 
     def get(self, decision_id: str) -> DecisionRecord:
@@ -776,7 +777,7 @@ class FeedbackLedger:
         record.executed_at = executed_at
         record.execution_error = error
 
-    def record_outcome(self, decision_id: str, realized_series: Mapping[str, Sequence[float]]) -> Dict[str, Any]:
+    def record_outcome(self, decision_id: str, realized_series: Mapping[str, Sequence[float]]) -> dict[str, Any]:
         """Score a decision against realized values for every forecast series.
 
         Per series, this records the pinball loss over the nine quantile levels, the number
@@ -792,10 +793,10 @@ class FeedbackLedger:
         if missing:
             raise ValueError(f"realized_series is missing series: {missing}")
 
-        per_series: Dict[str, Dict[str, Any]] = {}
+        per_series: dict[str, dict[str, Any]] = {}
         for name, fc in record.forecasts.items():
             y = _as_realized(realized_series[name], fc.horizon, name)
-            entry: Dict[str, Any] = {"horizon": fc.horizon}
+            entry: dict[str, Any] = {"horizon": fc.horizon}
             if fc.quantiles is not None:
                 lower80, upper80 = fc.interval(0.8)
                 lower50, upper50 = fc.interval(0.5)
@@ -819,7 +820,7 @@ class FeedbackLedger:
         record.outcome = {"recorded_at": _utc_now(), "series": per_series}
         return record.outcome
 
-    def calibration_report(self) -> Dict[str, Any]:
+    def calibration_report(self) -> dict[str, Any]:
         """Aggregate calibration across every decision that has an outcome.
 
         Pinball loss and coverage are weighted by horizon steps. Coverage targets are 0.8 and
@@ -829,7 +830,7 @@ class FeedbackLedger:
         own. This is a calibration summary, not evidence that decisions were better.
         """
         scored = [r for r in self._records if r.outcome is not None]
-        acc: Dict[str, Dict[str, float]] = {}
+        acc: dict[str, dict[str, float]] = {}
         for rec in scored:
             for name, entry in rec.outcome["series"].items():
                 a = acc.setdefault(name, {
@@ -852,7 +853,7 @@ class FeedbackLedger:
                     a["predicted_upper_sum"] += entry["predicted_breach_upper"]
                     a["realized_breaches"] += int(entry["realized_breach"])
 
-        series_report: Dict[str, Dict[str, Any]] = {}
+        series_report: dict[str, dict[str, Any]] = {}
         for name, a in acc.items():
             steps = a["quantile_steps"]
             nb = a["breach_outcomes"]
@@ -871,7 +872,7 @@ class FeedbackLedger:
                 "mean_predicted_breach_upper": (a["predicted_upper_sum"] / nb) if nb else None,
                 "realized_breach_rate": (a["realized_breaches"] / nb) if nb else None,
             }
-        status_counts: Dict[str, int] = {}
+        status_counts: dict[str, int] = {}
         for rec in self._records:
             status_counts[rec.status] = status_counts.get(rec.status, 0) + 1
         return {
@@ -881,13 +882,13 @@ class FeedbackLedger:
             "series": series_report,
         }
 
-    def to_jsonl(self, path: Union[str, Path]) -> None:
+    def to_jsonl(self, path: str | Path) -> None:
         with Path(path).open("w", encoding="utf-8") as fh:
             for rec in self._records:
                 fh.write(json.dumps(rec.to_dict(), sort_keys=True) + "\n")
 
     @classmethod
-    def from_jsonl(cls, path: Union[str, Path]) -> "FeedbackLedger":
+    def from_jsonl(cls, path: str | Path) -> FeedbackLedger:
         ledger = cls()
         with Path(path).open("r", encoding="utf-8") as fh:
             for line in fh:

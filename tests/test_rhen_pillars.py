@@ -22,6 +22,24 @@ import time
 
 import torch
 
+from eos_eval import CostLedger, PreRegistration, ReferenceRelativeThreshold
+from eos_loop import (
+    DepthControlProtocol,
+    FlashLoopUpdater,
+    LoopCurriculum,
+    StepSizeController,
+    WorkingSetAttention,
+)
+from rhen_credit import (
+    CascadeSearch,
+    HillSampler,
+    SchemaContrastiveAdvantage,
+    SegmentAdvantage,
+    TrajectoryGraph,
+    fit_boptr,
+    search_vs_rl,
+)
+from rhen_pillars import PillarStack, RhenPillarConfig
 from rhen_verify import (
     AuditSinkError,
     BranchSparsityTracker,
@@ -33,24 +51,6 @@ from rhen_verify import (
     serve_audit_socket,
     verify_sealed_records,
 )
-from rhen_credit import (
-    CascadeSearch,
-    HillSampler,
-    SchemaContrastiveAdvantage,
-    SegmentAdvantage,
-    TrajectoryGraph,
-    fit_boptr,
-    search_vs_rl,
-)
-from eos_loop import (
-    DepthControlProtocol,
-    FlashLoopUpdater,
-    LoopCurriculum,
-    StepSizeController,
-    WorkingSetAttention,
-)
-from eos_eval import CostLedger, PreRegistration, ReferenceRelativeThreshold
-from rhen_pillars import PillarStack, RhenPillarConfig
 
 AUDIT_KEY = b"32-bytes-of-real-entropy-here!!"
 TESTS = []
@@ -159,7 +159,7 @@ def test_audit_records_reach_a_separate_process_store():
         stop.set()
         server.join(timeout=2)
 
-    with open(store, "r", encoding="utf-8") as fh:
+    with open(store, encoding="utf-8") as fh:
         external = [json.loads(line) for line in fh if line.strip()]
     assert len(external) == 3, f"expected 3 records out-of-process, got {len(external)}"
     check = verify_sealed_records(external, AUDIT_KEY)
@@ -174,7 +174,7 @@ def test_file_sink_persists_records():
     ledger.record("a", {})
     ledger.record("b", {})
     ledger.close()
-    with open(path, "r", encoding="utf-8") as fh:
+    with open(path, encoding="utf-8") as fh:
         assert len([line for line in fh if line.strip()]) == 2
 
 

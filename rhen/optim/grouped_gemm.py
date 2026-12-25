@@ -1,7 +1,9 @@
+from typing import Optional
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Optional, Tuple
+
 
 class GroupedGEMMWrapper(nn.Module):
     """
@@ -68,7 +70,7 @@ class GroupedGEMMWrapper(nn.Module):
         router_weights: torch.Tensor,  # [B*S, K]
         selected_experts: torch.Tensor,  # [B*S, K]
         router_probs: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Fused MoE forward pass with grouped GEMM optimization."""
         x_flat = x.view(-1, self.hidden_size)
         num_tokens = x_flat.shape[0]
@@ -138,7 +140,7 @@ class GroupedGEMMWrapper(nn.Module):
         selected_experts: Optional[torch.Tensor] = None,
         seq_len: Optional[int] = None,
         router_probs: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Forward pass for grouped MoE computation.
         

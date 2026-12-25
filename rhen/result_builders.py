@@ -4,7 +4,8 @@ Split out of :mod:`rhen.rhen`, which still re-exports every name defined here.
 """
 
 import math
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
@@ -42,7 +43,7 @@ if TYPE_CHECKING:
 
 
 def _schema_mutation_from_raw(
-    raw_res: Union[Dict[str, Any], Any],
+    raw_res: dict[str, Any] | Any,
     question_text: str = "",
 ) -> Optional[SchemaMutation]:
     """Body of ``RhenEngine._extract_schema_mutation``: the schema mutation of a raw branch.
@@ -86,7 +87,7 @@ def _schema_mutation_from_raw(
                     f"(one per schema mutation type), got {len(logits_list)}"
                 )
             max_l = max(logits_list)
-            exps = [math.exp(l - max_l) for l in logits_list]
+            exps = [math.exp(x - max_l) for x in logits_list]
             sum_exps = sum(exps)
             probs = [e / max(sum_exps, 1e-12) for e in exps]
             best_idx = max(range(len(logits_list)), key=lambda i: logits_list[i])
@@ -132,11 +133,11 @@ def _forced_abstain(verdict: AbstentionVerdict, reason: str, drop_prefix: Option
     )
 
 
-def _raw_temperature(raw: Dict[str, Any]) -> float:
+def _raw_temperature(raw: dict[str, Any]) -> float:
     return float(raw.get("temperature", 1.0))
 
 
-def _raw_probabilities(raw: Dict[str, Any], what: str) -> List[float]:
+def _raw_probabilities(raw: dict[str, Any], what: str) -> list[float]:
     probs = raw.get("probabilities")
     if probs is None:
         raise ValueError(f"{what}: the model returned no probabilities")
@@ -145,7 +146,7 @@ def _raw_probabilities(raw: Dict[str, Any], what: str) -> List[float]:
     return [float(p) for p in probs]
 
 
-def _build_noul_result(q: "Noul", raw: Dict[str, Any], ctx: _ResultContext) -> "NoulResult":
+def _build_noul_result(q: "Noul", raw: dict[str, Any], ctx: _ResultContext) -> "NoulResult":
     p_true = _raw_probabilities(raw, f"Noul {q.proposition!r}")[0]
     noul_probs = {"Yes": p_true, "No": 1.0 - p_true}
     temperature = _raw_temperature(raw)
@@ -163,7 +164,7 @@ def _build_noul_result(q: "Noul", raw: Dict[str, Any], ctx: _ResultContext) -> "
     )
 
 
-def _build_choice_result(q: "Choice", raw: Dict[str, Any], ctx: _ResultContext) -> "ChoiceResult":
+def _build_choice_result(q: "Choice", raw: dict[str, Any], ctx: _ResultContext) -> "ChoiceResult":
     probs = _raw_probabilities(raw, f"Choice {q.question!r}")
     prob_dict = {opt: p for opt, p in zip(q.options, probs)}
     chosen_index = raw.get("chosen_index")
@@ -173,7 +174,7 @@ def _build_choice_result(q: "Choice", raw: Dict[str, Any], ctx: _ResultContext) 
     chosen_label = raw.get("chosen_option")
     if chosen_label is None:
         chosen_label = q.options[chosen_index] if 0 <= chosen_index < len(q.options) else ""
-    typesafe_conf = raw.get("typesafe_confidence", None)
+    typesafe_conf = raw.get("typesafe_confidence")
     if typesafe_conf is None:
         k = max(len(q.options), 2)
         p_max = float(raw.get("confidence", max(probs) if probs else 0.0))
@@ -195,7 +196,7 @@ def _build_choice_result(q: "Choice", raw: Dict[str, Any], ctx: _ResultContext) 
     )
 
 
-def _build_score_result(q: "Score", raw: Dict[str, Any], ctx: _ResultContext) -> "ScoreResult":
+def _build_score_result(q: "Score", raw: dict[str, Any], ctx: _ResultContext) -> "ScoreResult":
     probs = _raw_probabilities(raw, f"Score {q.question!r}")
     num_levels = len(probs)
     norm_weights = [i / max(num_levels - 1, 1) for i in range(num_levels)]
@@ -226,7 +227,7 @@ def _build_score_result(q: "Score", raw: Dict[str, Any], ctx: _ResultContext) ->
     )
 
 
-def _build_multichoice_result(q: "MultiChoice", raw: Dict[str, Any], ctx: _ResultContext) -> "MultiChoiceResult":
+def _build_multichoice_result(q: "MultiChoice", raw: dict[str, Any], ctx: _ResultContext) -> "MultiChoiceResult":
     raw_probs = raw.get("probabilities", []) or []
     if isinstance(raw_probs, torch.Tensor):
         raw_probs = raw_probs.detach().cpu().reshape(-1).tolist()
@@ -269,7 +270,7 @@ def _build_multichoice_result(q: "MultiChoice", raw: Dict[str, Any], ctx: _Resul
     )
 
 
-def _build_range_result(q: "Range", raw: Dict[str, Any], ctx: _ResultContext) -> "RangeResult":
+def _build_range_result(q: "Range", raw: dict[str, Any], ctx: _ResultContext) -> "RangeResult":
     probs = raw.get("probabilities", [0.5, 0.5])
     if len(probs) >= 2 and sum(probs[:2]) > 0:
         p_high = probs[1] / sum(probs[:2])
@@ -311,11 +312,11 @@ def _build_range_result(q: "Range", raw: Dict[str, Any], ctx: _ResultContext) ->
     )
 
 
-def _build_extract_result(q: "Extract", raw: Dict[str, Any], ctx: _ResultContext) -> "ExtractResult":
-    extracted_val = raw.get("extracted_value", None)
-    start_i = raw.get("start_idx", None)
-    end_i = raw.get("end_idx", None)
-    conf = raw.get("confidence", None)
+def _build_extract_result(q: "Extract", raw: dict[str, Any], ctx: _ResultContext) -> "ExtractResult":
+    extracted_val = raw.get("extracted_value")
+    start_i = raw.get("start_idx")
+    end_i = raw.get("end_idx")
+    conf = raw.get("confidence")
 
     empty = not extracted_val
     if empty:
@@ -360,7 +361,7 @@ def _build_extract_result(q: "Extract", raw: Dict[str, Any], ctx: _ResultContext
     )
 
 
-_RESULT_BUILDERS: Dict[str, Callable[[Any, Dict[str, Any], _ResultContext], Any]] = {
+_RESULT_BUILDERS: dict[str, Callable[[Any, dict[str, Any], _ResultContext], Any]] = {
     "noul": _build_noul_result,
     "choice": _build_choice_result,
     "score": _build_score_result,
@@ -370,7 +371,7 @@ _RESULT_BUILDERS: Dict[str, Callable[[Any, Dict[str, Any], _ResultContext], Any]
 }
 
 #: Leaf primitive classes and their builder keys, in dispatch order.
-_LEAF_PRIMITIVES: Tuple[Tuple[type, str], ...] = (
+_LEAF_PRIMITIVES: tuple[tuple[type, str], ...] = (
     (Noul, "noul"),
     (Choice, "choice"),
     (Score, "score"),
@@ -391,7 +392,7 @@ def _build_result(kind: str, question: Any, raw: Any, ctx: _ResultContext) -> An
     return _RESULT_BUILDERS[kind](question, raw, ctx)
 
 
-def _stage_context_value(res: Any) -> Tuple[Optional[str], Any]:
+def _stage_context_value(res: Any) -> tuple[Optional[str], Any]:
     """``(key, value)`` a finished stage contributes to a cascade's decisions."""
     if isinstance(res, NoulResult):
         return res.proposition, res.decision
@@ -408,9 +409,9 @@ def _stage_context_value(res: Any) -> Tuple[Optional[str], Any]:
     return None, None
 
 
-def _assemble_cascade_result(cascade: "Cascade", stage_results: List[Any]) -> "CascadeResult":
+def _assemble_cascade_result(cascade: "Cascade", stage_results: list[Any]) -> "CascadeResult":
     """Aggregate finished stage results into a :class:`CascadeResult`."""
-    context: Dict[str, Any] = {}
+    context: dict[str, Any] = {}
     for res in stage_results:
         key, value = _stage_context_value(res)
         if key is not None:
@@ -466,14 +467,14 @@ def _assemble_cascade_result(cascade: "Cascade", stage_results: List[Any]) -> "C
     )
 
 
-def _flatten_questions(questions: Sequence[Any]) -> Tuple[List[Tuple[str, Any]], List[Any]]:
+def _flatten_questions(questions: Sequence[Any]) -> tuple[list[tuple[str, Any]], list[Any]]:
     """Flatten questions, expanding cascades into their stages.
 
     Returns ``(leaves, plan)``: ``leaves`` is the ``(kind, question)`` list sent to the
     model as branches, in order; ``plan`` has one entry per input question, either a
     leaf index or ``("cascade", cascade, sub_plan)``.
     """
-    leaves: List[Tuple[str, Any]] = []
+    leaves: list[tuple[str, Any]] = []
 
     def visit(q: Any) -> Any:
         if isinstance(q, Cascade):
@@ -495,14 +496,14 @@ def _flatten_questions(questions: Sequence[Any]) -> Tuple[List[Tuple[str, Any]],
     return leaves, plan
 
 
-def _assemble_plan(entry: Any, leaf_results: List[Any]) -> Any:
+def _assemble_plan(entry: Any, leaf_results: list[Any]) -> Any:
     if isinstance(entry, int):
         return leaf_results[entry]
     _, cascade, sub_plan = entry
     return _assemble_cascade_result(cascade, [_assemble_plan(sub, leaf_results) for sub in sub_plan])
 
 
-def _check_packed_matches(packed: "PackedRhenSequence", tuples: List[Any]) -> None:
+def _check_packed_matches(packed: "PackedRhenSequence", tuples: list[Any]) -> None:
     """A packed state must hold exactly the requested questions, in order."""
     branches = list(getattr(packed, "branches", []) or [])
     if len(branches) != len(tuples):
@@ -520,7 +521,7 @@ def _check_packed_matches(packed: "PackedRhenSequence", tuples: List[Any]) -> No
             )
 
 
-def _primitive_from_branch(branch: Any) -> Tuple[str, Any]:
+def _primitive_from_branch(branch: Any) -> tuple[str, Any]:
     """Rebuild the primitive a packed branch was built from (for speculative trees)."""
     prim = str(getattr(branch, "primitive_type", "choice") or "choice").lower()
     meta = getattr(branch, "metadata", None) or {}
@@ -529,7 +530,7 @@ def _primitive_from_branch(branch: Any) -> Tuple[str, Any]:
     if prim == "noul":
         return "noul", Noul(proposition=text)
     if prim == "score":
-        kw: Dict[str, Any] = {"min_score": float(meta.get("min_score", 0.0)), "max_score": float(meta.get("max_score", 10.0))}
+        kw: dict[str, Any] = {"min_score": float(meta.get("min_score", 0.0)), "max_score": float(meta.get("max_score", 10.0))}
         if options:
             kw["levels"] = options
         return "score", Score(question=text, **kw)

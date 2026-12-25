@@ -16,22 +16,24 @@ import asyncio
 import json
 import math
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from collections.abc import Callable, Sequence
+from typing import Any, Optional
+
 import torch
 
 try:
-    from rhen.rhen import AdvancedRhenEngine
-    from rhen.config import EOSConfig
-    from rhen.meta_cognitive_monitor import MetaCognitiveMonitor
     from rhen.agent_tools import ActionCard, ActionStagingEngine, build_decision_certificate
+    from rhen.config import EOSConfig
     from rhen.context_builder import ContextBuilder
+    from rhen.meta_cognitive_monitor import MetaCognitiveMonitor
+    from rhen.rhen import AdvancedRhenEngine
     from rhen.rhen_pillars import PillarStack, RhenPillarConfig
 except ImportError:
-    from rhen import AdvancedRhenEngine
-    from config import EOSConfig
-    from meta_cognitive_monitor import MetaCognitiveMonitor
     from agent_tools import ActionCard, ActionStagingEngine, build_decision_certificate
+    from config import EOSConfig
     from context_builder import ContextBuilder
+    from meta_cognitive_monitor import MetaCognitiveMonitor
+    from rhen import AdvancedRhenEngine
     from rhen_pillars import PillarStack, RhenPillarConfig
 
 
@@ -40,7 +42,7 @@ def _get(result: Any, name: str) -> Any:
     return result.get(name) if isinstance(result, dict) else getattr(result, name, None)
 
 
-def _distribution(result: Any, question: Any) -> Optional[Dict[Any, float]]:
+def _distribution(result: Any, question: Any) -> Optional[dict[Any, float]]:
     """The result's option probabilities keyed by label, or ``None`` if it has none."""
     p_true = _get(result, "p_true")
     if p_true is not None:
@@ -57,7 +59,7 @@ def _distribution(result: Any, question: Any) -> Optional[Dict[Any, float]]:
     return {key: float(value) for key, value in probs.items()}
 
 
-def _resolve_label(label: Any, options: List[Any]) -> Any:
+def _resolve_label(label: Any, options: list[Any]) -> Any:
     """Map a feedback label (option name, index or bool) to one of ``options``."""
     if hasattr(label, "item"):
         label = label.item()
@@ -90,7 +92,7 @@ class UnifiedAIOrchestrator:
         self,
         config: EOSConfig,
         pillars: Optional[RhenPillarConfig] = None,
-        action_signing_key: Optional[Union[bytes, str]] = None,
+        action_signing_key: Optional[bytes | str] = None,
     ):
         """
         Args:
@@ -138,16 +140,16 @@ class UnifiedAIOrchestrator:
     async def unified_decide(
         self,
         state: Any,
-        questions: Optional[Union[List, Any]] = None,
+        questions: Optional[list | Any] = None,
         generation_request: Optional[str] = None,
         use_three_layer: Optional[bool] = None,
         context: Optional[Any] = None,
         auto_stage_actions: bool = False,
-        latent_tensors: Optional[Dict[str, torch.Tensor]] = None,
-        speculative_branches: Optional[Dict[int, List[Any]]] = None,
+        latent_tensors: Optional[dict[str, torch.Tensor]] = None,
+        speculative_branches: Optional[dict[int, list[Any]]] = None,
         feedback_label: Optional[Any] = None,
         **kwargs: Any,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Unified decision interface: a speculative cascade, or typed decision primitives.
 
         ``use_three_layer`` is accepted for call compatibility and ignored; the
@@ -167,7 +169,7 @@ class UnifiedAIOrchestrator:
         if questions is not None and not isinstance(questions, list):
             questions = [questions]
 
-        result: Dict[str, Any] = {
+        result: dict[str, Any] = {
             "orchestrator_mode": "unified_system_one",
             "timestamp": time.time(),
             "routing": {},
@@ -249,16 +251,16 @@ class UnifiedAIOrchestrator:
     def unified_decide_sync(
         self,
         state: Any,
-        questions: Optional[Union[List, Any]] = None,
+        questions: Optional[list | Any] = None,
         generation_request: Optional[str] = None,
         use_three_layer: Optional[bool] = None,
         context: Optional[Any] = None,
         auto_stage_actions: bool = False,
-        latent_tensors: Optional[Dict[str, torch.Tensor]] = None,
-        speculative_branches: Optional[Dict[int, List[Any]]] = None,
+        latent_tensors: Optional[dict[str, torch.Tensor]] = None,
+        speculative_branches: Optional[dict[int, list[Any]]] = None,
         feedback_label: Optional[Any] = None,
         **kwargs: Any,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Synchronous wrapper for unified_decide."""
         try:
             loop = asyncio.get_running_loop()
@@ -304,12 +306,12 @@ class UnifiedAIOrchestrator:
     async def _decision_mode(
         self,
         state: Any,
-        questions: List,
-        latent_tensors: Optional[Dict[str, torch.Tensor]] = None,
-    ) -> Dict[str, Any]:
+        questions: list,
+        latent_tensors: Optional[dict[str, torch.Tensor]] = None,
+    ) -> dict[str, Any]:
         """Evaluate typed primitives on the single Rhen decision layer, then monitor them."""
         results = self.semantic_engine.evaluate(state, questions, latent_tensors=latent_tensors)
-        decision: Dict[str, Any] = {
+        decision: dict[str, Any] = {
             "mode": "decision",
             "results": results,
             "routing": "single_decision_layer",
@@ -330,7 +332,7 @@ class UnifiedAIOrchestrator:
         decision["meta_cognitive"] = meta
         return decision
 
-    def _assess(self, result: Any, question: Any) -> Dict[str, Any]:
+    def _assess(self, result: Any, question: Any) -> dict[str, Any]:
         """Diagnostics for one result: uncertainty, conformal sets, energy and abstention."""
         monitor = self.meta_cognitive
         probs = _distribution(result, question)
@@ -363,9 +365,9 @@ class UnifiedAIOrchestrator:
         }
 
     @staticmethod
-    def _certificate(assessment: Dict[str, Any]) -> Dict[str, Any]:
+    def _certificate(assessment: dict[str, Any]) -> dict[str, Any]:
         """The explicit ``decision_certificate`` fields that the orchestrator can supply."""
-        certificate: Dict[str, Any] = {
+        certificate: dict[str, Any] = {
             "abstained": assessment["abstained"],
             "abstention_reasons": assessment["abstention_reasons"],
         }
@@ -380,10 +382,10 @@ class UnifiedAIOrchestrator:
             certificate[key] = value
         return certificate
 
-    def _monitor_each_result(self, meta: Dict[str, Any], results: List, questions: List) -> None:
+    def _monitor_each_result(self, meta: dict[str, Any], results: list, questions: list) -> None:
         """Add ``per_result`` diagnostics and recommend escalation if any result needs it."""
         meta["per_result"] = []
-        flags: Dict[str, bool] = {}
+        flags: dict[str, bool] = {}
         for index, (question, result) in enumerate(zip(questions, results)):
             assessment = self._assess(result, question)
             conformal = assessment["conformal_set"] or {}
@@ -406,7 +408,7 @@ class UnifiedAIOrchestrator:
                 "deliberative_escalation": True,
             }
 
-    def _score_feedback(self, label: Any, result: Any, question: Any) -> Dict[str, Any]:
+    def _score_feedback(self, label: Any, result: Any, question: Any) -> dict[str, Any]:
         """Score ``label`` against the adaptive set predicted before this update, then update."""
         probs = _distribution(result, question)
         if probs is None:
@@ -430,13 +432,13 @@ class UnifiedAIOrchestrator:
         self,
         decision_result: Any,
         action_type: str = "execute",
-        payload: Optional[Dict[str, Any]] = None,
+        payload: Optional[dict[str, Any]] = None,
         title: Optional[str] = None,
         persona: str = "DefaultAgent",
         risk_tier: Optional[str] = None,
-        required_permissions: Optional[List[str]] = None,
-        metadata: Optional[Dict[str, Any]] = None,
-        decision_certificate: Optional[Dict[str, Any]] = None,
+        required_permissions: Optional[list[str]] = None,
+        metadata: Optional[dict[str, Any]] = None,
+        decision_certificate: Optional[dict[str, Any]] = None,
     ) -> ActionCard:
         """Stage a new Action Card with preflight verification criteria and Merkle ledger recording.
 
@@ -465,8 +467,8 @@ class UnifiedAIOrchestrator:
     def verify_action(
         self,
         card: ActionCard,
-        granted_permissions: Optional[List[str]] = None,
-    ) -> Tuple[bool, List[str]]:
+        granted_permissions: Optional[list[str]] = None,
+    ) -> tuple[bool, list[str]]:
         """Verify preflight permissions and safety thresholds for an Action Card."""
         return self.action_staging.verify_action(card, granted_permissions=granted_permissions)
 
@@ -480,7 +482,7 @@ class UnifiedAIOrchestrator:
         chosen: Any,
         confidence: float,
         **extra: Any,
-    ) -> Optional[Dict[str, Any]]:
+    ) -> Optional[dict[str, Any]]:
         """Seal a decision in the out-of-band audit ledger.
 
         Returns ``None`` when auditing is disabled (the default). Raises
@@ -497,33 +499,33 @@ class UnifiedAIOrchestrator:
             "mac": entry.mac,
         }
 
-    def verify_audit_chain(self) -> Dict[str, Any]:
+    def verify_audit_chain(self) -> dict[str, Any]:
         """Verify every sealed audit entry; empty result when disabled."""
         if self.pillars.audit is None:
             return {"enabled": False}
         return self.pillars.audit.verify_chain()
 
-    def calibration_route(self, state: Any) -> Dict[str, Any]:
+    def calibration_route(self, state: Any) -> dict[str, Any]:
         """Language-aware calibration profile for a state string."""
         text = state.build_state_string() if isinstance(state, ContextBuilder) else str(state)
         return self.pillars.route_calibration(text)
 
     def check_ood_regression(
         self, predictions: Sequence[Any], labels: Sequence[Any], name: str = "candidate"
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Gate a candidate change against the held-out OOD scoreboard."""
         return self.pillars.check_regression(predictions, labels, name).to_dict()
 
     def establish_ood_baseline(
         self, predictions: Sequence[Any], labels: Sequence[Any], name: str = "baseline"
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         return self.pillars.establish_baseline(predictions, labels, name)
 
-    def search_ceiling(self, sample_fn: Callable[[int], Tuple[Any, float]]) -> Dict[str, Any]:
+    def search_ceiling(self, sample_fn: Callable[[int], tuple[Any, float]]) -> dict[str, Any]:
         """Search-only baseline that any later RL result must beat."""
         return self.pillars.search_baseline(sample_fn)
 
-    def pillar_cost_report(self) -> Dict[str, Any]:
+    def pillar_cost_report(self) -> dict[str, Any]:
         """Per-pillar latency/benefit accounting."""
         return self.pillars.cost_report()
 
@@ -538,9 +540,9 @@ class UnifiedAIOrchestrator:
     def execute_action(
         self,
         card_id: str,
-        executor_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+        executor_fn: Optional[Callable[[dict[str, Any]], dict[str, Any]]] = None,
         bypass_verification: bool = False,
-        granted_permissions: Optional[List[str]] = None,
+        granted_permissions: Optional[list[str]] = None,
         require_approval: bool = False,
     ) -> ActionCard:
         """Execute an Action Card across the execution boundary.
@@ -556,11 +558,11 @@ class UnifiedAIOrchestrator:
             require_approval=require_approval,
         )
 
-    def get_staged_actions(self) -> List[ActionCard]:
+    def get_staged_actions(self) -> list[ActionCard]:
         """Return all currently staged actions."""
         return self.action_staging.get_staged_cards()
 
-    def get_action_history(self) -> List[ActionCard]:
+    def get_action_history(self) -> list[ActionCard]:
         """Return history of all processed actions."""
         return self.action_staging.get_history()
 

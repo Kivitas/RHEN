@@ -25,10 +25,12 @@ Design rules, all deliberate:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Optional, Sequence, Tuple
+from typing import Any, Optional
 
 try:
+    from rhen.eos_eval import CostLedger, PreRegistration, ReferenceRelativeThreshold
     from rhen.rhen_cognition import (
         DurationThresholdingHead,
         HierarchicalChoiceRouter,
@@ -52,8 +54,8 @@ try:
         OutOfBandAuditLedger,
         SocketAuditSink,
     )
-    from rhen.eos_eval import CostLedger, PreRegistration, ReferenceRelativeThreshold
 except ImportError:
+    from eos_eval import CostLedger, PreRegistration, ReferenceRelativeThreshold
     from rhen_cognition import (
         DurationThresholdingHead,
         HierarchicalChoiceRouter,
@@ -77,7 +79,6 @@ except ImportError:
         OutOfBandAuditLedger,
         SocketAuditSink,
     )
-    from eos_eval import CostLedger, PreRegistration, ReferenceRelativeThreshold
 
 __all__ = [
     "RhenPillarConfig",
@@ -92,7 +93,7 @@ class RhenPillarConfig:
 
     # Language-aware calibration routing
     enable_language_calibration: bool = False
-    calibration_profiles: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    calibration_profiles: dict[str, dict[str, float]] = field(default_factory=dict)
 
     # Hierarchical choice for large option sets
     enable_hierarchical_choice: bool = False
@@ -163,9 +164,9 @@ class PillarDecision:
 
     allowed: bool
     reason: str
-    detail: Dict[str, Any] = field(default_factory=dict)
+    detail: dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return dict(self.__dict__)
 
 
@@ -202,7 +203,7 @@ class PillarStack:
         self.thresholds = ReferenceRelativeThreshold()
         self.sparsity = BranchSparsityTracker()
         self.costs = CostLedger()
-        self.registrations: Dict[str, PreRegistration] = {}
+        self.registrations: dict[str, PreRegistration] = {}
 
         self.audit: Optional[OutOfBandAuditLedger] = None
         if cfg.enable_audit:
@@ -240,7 +241,7 @@ class PillarStack:
 
     # -- gates -------------------------------------------------------------
 
-    def route_calibration(self, state_text: str) -> Dict[str, Any]:
+    def route_calibration(self, state_text: str) -> dict[str, Any]:
         """Language-specific temperature/alpha for this state."""
         if not self.config.enable_language_calibration:
             return {
@@ -255,7 +256,7 @@ class PillarStack:
 
     def route_choice(
         self, options: Sequence[str], score_fn: Optional[Callable] = None
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Coarse-to-fine option selection for large option sets."""
         if not self.config.enable_hierarchical_choice:
             return {
@@ -268,7 +269,7 @@ class PillarStack:
         with self.costs.time("hierarchical_choice"):
             return self.choice_router.route(list(options), score_fn=score_fn)
 
-    def plan_depth(self, hidden: Any) -> Dict[str, Any]:
+    def plan_depth(self, hidden: Any) -> dict[str, Any]:
         """Per-branch recurrent-loop budget (TDT)."""
         if not self.config.enable_duration_thresholding or hidden is None:
             return {"applied": False}
@@ -300,16 +301,16 @@ class PillarStack:
 
     def establish_baseline(
         self, predictions: Sequence[Any], labels: Sequence[Any], name: str = "baseline"
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         return self.ood_guard.establish_baseline(predictions, labels, name=name)
 
-    def threshold_verdict(self, score: float, regime: Optional[str] = None) -> Dict[str, Any]:
+    def threshold_verdict(self, score: float, regime: Optional[str] = None) -> dict[str, Any]:
         """Per-regime alarm verdict; abstains when the regime is uncalibrated."""
         if not self.config.enable_reference_relative_thresholds:
             return {"admitted": True, "verdict": "disabled", "threshold": None}
         return self.thresholds.is_anomalous(score, regime or self.config.ood_regime)
 
-    def calibrate_regime(self, regime: str, scores: Sequence[float]) -> Dict[str, Any]:
+    def calibrate_regime(self, regime: str, scores: Sequence[float]) -> dict[str, Any]:
         return self.thresholds.calibrate(regime, scores)
 
     def authorize_action(
@@ -331,7 +332,7 @@ class PillarStack:
         with self.costs.time("audit_ledger"):
             return self.audit.record_decision(question, chosen, confidence, **extra)
 
-    def search_baseline(self, sample_fn: Callable[[int], Tuple[Any, float]]) -> Dict[str, Any]:
+    def search_baseline(self, sample_fn: Callable[[int], tuple[Any, float]]) -> dict[str, Any]:
         """Record the search-only ceiling any later RL result must beat."""
         if not self.config.enable_search:
             return {"applied": False, "best_score": None}
@@ -347,7 +348,7 @@ class PillarStack:
 
     def rl_report(
         self, base_scores: Sequence[float], rl_scores: Optional[Sequence[float]] = None
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Quantify how much of an RL gain search already explains."""
         return search_vs_rl(base_scores, rl_scores).to_dict()
 
@@ -363,7 +364,7 @@ class PillarStack:
         self.registrations[claim_id] = reg
         return reg
 
-    def cost_report(self) -> Dict[str, Any]:
+    def cost_report(self) -> dict[str, Any]:
         return self.costs.report()
 
     def close(self) -> None:

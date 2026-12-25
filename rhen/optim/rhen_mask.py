@@ -8,7 +8,8 @@ Provides exact hybrid attention masking for parallel latent decision evaluation:
    achieving O(1) state computation across M concurrent decision questions.
 """
 
-from typing import List, Optional, Tuple
+from typing import Optional
+
 import torch
 
 
@@ -29,8 +30,8 @@ class Rhen2DBranchMask:
     @staticmethod
     def apply_option_isolation(
         mask_2d: torch.Tensor,
-        branch_offsets: List[Tuple[int, int]],
-        branch_option_spans: List[List[Tuple[int, int]]],
+        branch_offsets: list[tuple[int, int]],
+        branch_option_spans: list[list[tuple[int, int]]],
     ) -> torch.Tensor:
         """Mask out cross-option attention within each branch in-place on a 2D [L, L] mask."""
         device = mask_2d.device
@@ -63,10 +64,10 @@ class Rhen2DBranchMask:
     @staticmethod
     def create_mask(
         state_length: int,
-        branch_lengths: List[int],
+        branch_lengths: list[int],
         device: Optional[torch.device] = None,
         dtype: torch.dtype = torch.float32,
-        branch_option_spans: Optional[List[List[Tuple[int, int]]]] = None,
+        branch_option_spans: Optional[list[list[tuple[int, int]]]] = None,
         isolate_options: bool = False,
     ) -> torch.Tensor:
         """
@@ -96,7 +97,7 @@ class Rhen2DBranchMask:
 
         # 2. Branch regions
         curr_offset = state_length
-        branch_offsets: List[Tuple[int, int]] = []
+        branch_offsets: list[tuple[int, int]] = []
         for b_len in branch_lengths:
             if b_len <= 0:
                 branch_offsets.append((curr_offset, curr_offset))
@@ -123,12 +124,12 @@ class Rhen2DBranchMask:
 
     @staticmethod
     def create_batch_mask(
-        batch_state_lengths: List[int],
-        batch_branch_lengths: List[List[int]],
+        batch_state_lengths: list[int],
+        batch_branch_lengths: list[list[int]],
         max_seq_len: Optional[int] = None,
         device: Optional[torch.device] = None,
         dtype: torch.dtype = torch.float32,
-        batch_branch_option_spans: Optional[List[Optional[List[List[Tuple[int, int]]]]]] = None,
+        batch_branch_option_spans: Optional[list[Optional[list[list[tuple[int, int]]]]]] = None,
         isolate_options: bool = False,
     ) -> torch.Tensor:
         """
@@ -185,10 +186,10 @@ class Rhen2DBranchMask:
 
 def build_rhen_attention_mask(
     state_len: int,
-    branch_lens: List[int],
+    branch_lens: list[int],
     device: Optional[torch.device] = None,
     dtype: torch.dtype = torch.float32,
-    branch_option_spans: Optional[List[List[Tuple[int, int]]]] = None,
+    branch_option_spans: Optional[list[list[tuple[int, int]]]] = None,
     isolate_options: bool = False,
 ) -> torch.Tensor:
     """Convenience functional wrapper for single-sequence Rhen 2D mask."""

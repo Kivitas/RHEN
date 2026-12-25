@@ -18,13 +18,14 @@ use only). ``TimesFMForecaster`` therefore refuses to load them unless the calle
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple, runtime_checkable
+from typing import Any, Optional, Protocol, runtime_checkable
 
 import numpy as np
 
 #: Quantile levels stored in every forecast row, in order.
-QUANTILE_LEVELS: Tuple[float, ...] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
+QUANTILE_LEVELS: tuple[float, ...] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
 #: Index of the 0.5 level in ``QUANTILE_LEVELS`` (the median).
 MEDIAN_INDEX: int = 4
 
@@ -166,8 +167,8 @@ class Forecast:
 
     name: str
     horizon: int
-    mean: List[float]
-    quantiles: Optional[List[List[float]]] = None
+    mean: list[float]
+    quantiles: Optional[list[list[float]]] = None
 
     def __post_init__(self) -> None:
         self.horizon = _check_horizon(self.horizon)
@@ -195,7 +196,7 @@ class Forecast:
             raise ValueError(f"forecast {self.name!r} has no quantiles")
         return np.asarray(self.quantiles, dtype=np.float64)
 
-    def interval(self, level: float) -> Tuple[List[float], List[float]]:
+    def interval(self, level: float) -> tuple[list[float], list[float]]:
         """Central prediction interval per step, as ``(lower, upper)`` lists.
 
         ``level=0.8`` returns the 0.1 and 0.9 quantiles; ``level=0.5`` returns the 0.25 and
@@ -220,7 +221,7 @@ class Forecast:
         upper = [float(np.interp(p_hi, _LEVELS_ARR, row)) for row in rows]
         return lower, upper
 
-    def step_exceedance_probs(self, threshold: float) -> List[float]:
+    def step_exceedance_probs(self, threshold: float) -> list[float]:
         """P(value > threshold) at each step of the horizon, in step order.
 
         Each entry is ``prob_exceeds(threshold, step=i)``. See ``prob_exceeds`` for the tie
@@ -334,7 +335,7 @@ class Forecast:
 
     # ------------------------------------------------------------ serialization
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "horizon": self.horizon,
@@ -343,7 +344,7 @@ class Forecast:
         }
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "Forecast":
+    def from_dict(cls, data: dict[str, Any]) -> Forecast:
         return cls(
             name=str(data["name"]),
             horizon=int(data["horizon"]),
@@ -359,7 +360,7 @@ class Forecaster(Protocol):
     ``predict`` returns one ``Forecast`` per input series, in the same order.
     """
 
-    def predict(self, series_list: Sequence[Sequence[float]], horizon: int) -> List[Forecast]:
+    def predict(self, series_list: Sequence[Sequence[float]], horizon: int) -> list[Forecast]:
         ...
 
 
@@ -378,9 +379,9 @@ class NaiveQuantileForecaster:
 
     name = "naive_random_walk"
 
-    def predict(self, series_list: Sequence[Sequence[float]], horizon: int) -> List[Forecast]:
+    def predict(self, series_list: Sequence[Sequence[float]], horizon: int) -> list[Forecast]:
         horizon = _check_horizon(horizon)
-        out: List[Forecast] = []
+        out: list[Forecast] = []
         steps = np.sqrt(np.arange(1, horizon + 1, dtype=np.float64))[:, None]
         for i, raw in enumerate(series_list):
             x = _as_series(raw, min_len=2, label=f"series[{i}]")
@@ -436,7 +437,7 @@ class TimesFMForecaster:
         )
         self._evaluator = TimesFM3Evaluator(config)
 
-    def predict(self, series_list: Sequence[Sequence[float]], horizon: int) -> List[Forecast]:
+    def predict(self, series_list: Sequence[Sequence[float]], horizon: int) -> list[Forecast]:
         horizon = _check_horizon(horizon)
         contexts = [
             _as_series(raw, min_len=1, label=f"series[{i}]").astype(np.float32)
@@ -454,7 +455,7 @@ class TimesFMForecaster:
         )
         if len(outputs) != len(contexts):
             raise RuntimeError(f"TimesFM returned {len(outputs)} forecasts for {len(contexts)} series")
-        result: List[Forecast] = []
+        result: list[Forecast] = []
         for i, out in enumerate(outputs):
             if out.forecast is None or out.quantiles is None:
                 raise RuntimeError("TimesFM returned no forecast or quantiles; return_quantiles must be True")

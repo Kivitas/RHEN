@@ -99,7 +99,7 @@ class DataTests(unittest.TestCase):
 
     def _corpus(self):
         docs = [" ".join(str(i % 50) for i in range(j, j + 400)) for j in range(20)]
-        encode = lambda text: [int(t) for t in text.split()]
+        encode = lambda text: [int(t) for t in text.split()]  # noqa: E731
         return data.prepare_token_corpus(docs, encode, self.tmp, vocab_size=60, eos_token_id=59, val_fraction=0.2)
 
     def test_prepare_writes_meta_and_splits(self):

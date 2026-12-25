@@ -15,12 +15,12 @@ from __future__ import annotations
 import os
 import sys
 import time
-from typing import List
 
 # Ensure repository root is on sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import torch
+
 from rhen import (
     Choice,
     MultiChoice,
@@ -97,7 +97,7 @@ def run_benchmark(num_trials: int = 20):
     for _ in range(5):
         _ = engine.evaluate(state, questions)
 
-    rhen_latencies: List[float] = []
+    rhen_latencies: list[float] = []
 
     t_start = time.perf_counter()
     for _ in range(num_trials):

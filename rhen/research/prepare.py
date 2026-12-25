@@ -12,12 +12,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from typing import Iterator, List
+from collections.abc import Iterator
 
 from rhen.research.data import prepare_token_corpus
 
 
-def iter_documents(paths: List[str], text_field: str = "text") -> Iterator[str]:
+def iter_documents(paths: list[str], text_field: str = "text") -> Iterator[str]:
     for path in paths:
         if os.path.isdir(path):
             children = []
@@ -25,7 +25,7 @@ def iter_documents(paths: List[str], text_field: str = "text") -> Iterator[str]:
                 children += [os.path.join(root, f) for f in files if f.endswith((".txt", ".jsonl"))]
             yield from iter_documents(sorted(children), text_field)
         elif path.endswith(".jsonl"):
-            with open(path, "r", encoding="utf-8") as fh:
+            with open(path, encoding="utf-8") as fh:
                 for line in fh:
                     line = line.strip()
                     if line:
@@ -33,7 +33,7 @@ def iter_documents(paths: List[str], text_field: str = "text") -> Iterator[str]:
                         if text:
                             yield str(text)
         else:
-            with open(path, "r", encoding="utf-8") as fh:
+            with open(path, encoding="utf-8") as fh:
                 text = fh.read()
             if text.strip():
                 yield text

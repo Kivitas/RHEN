@@ -8,7 +8,7 @@ import json
 import os
 import subprocess
 import sys
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 import torch
 
@@ -23,7 +23,7 @@ def canonical_hash(obj: Any) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def git_state(repo: str = REPO_ROOT) -> Dict[str, Any]:
+def git_state(repo: str = REPO_ROOT) -> dict[str, Any]:
     """Commit, branch and whether the working tree has uncommitted changes."""
 
     def run(*args: str) -> Optional[str]:
@@ -47,12 +47,12 @@ def git_state(repo: str = REPO_ROOT) -> Dict[str, Any]:
 
 
 def build_manifest(
-    train_config: Dict[str, Any],
-    model_config: Dict[str, Any],
+    train_config: dict[str, Any],
+    model_config: dict[str, Any],
     device: Optional[torch.device] = None,
     world_size: int = 1,
-    extra: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    extra: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
     manifest = {
         "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "command": [sys.executable, *sys.argv],
@@ -68,7 +68,7 @@ def build_manifest(
     return manifest
 
 
-def write_json(path: str, payload: Dict[str, Any]) -> None:
+def write_json(path: str, payload: dict[str, Any]) -> None:
     """Write JSON atomically (temp file + rename), so a crash never leaves a torn file."""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp = path + ".tmp"

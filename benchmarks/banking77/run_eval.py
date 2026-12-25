@@ -34,8 +34,9 @@ import time
 import urllib.parse
 import urllib.request
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Optional
 
 import numpy as np
 
@@ -66,7 +67,7 @@ RHEN_QUESTION = "Which banking intent?"
 # Data loading
 # ---------------------------------------------------------------------------
 
-def _fetch_json(url: str, retries: int = 3) -> Dict[str, Any]:
+def _fetch_json(url: str, retries: int = 3) -> dict[str, Any]:
     """GET a JSON document over HTTPS with simple retries."""
     last_exc: Optional[BaseException] = None
     for attempt in range(retries):
@@ -86,18 +87,18 @@ def _fetch_revision() -> Optional[str]:
         return None
 
 
-def _label_names_from_features(features: List[Dict[str, Any]]) -> List[str]:
+def _label_names_from_features(features: list[dict[str, Any]]) -> list[str]:
     for feature in features:
         if feature.get("name") == "label":
             return list(feature["type"]["names"])
     raise RuntimeError("rows API response has no 'label' feature")
 
 
-def _download_split_via_rows_api(split: str) -> Dict[str, Any]:
+def _download_split_via_rows_api(split: str) -> dict[str, Any]:
     """Page through the datasets-server rows API for one split (JSON, no pyarrow)."""
-    rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     total: Optional[int] = None
-    label_names: Optional[List[str]] = None
+    label_names: Optional[list[str]] = None
     offset = 0
     while total is None or offset < total:
         query = urllib.parse.urlencode({
@@ -124,9 +125,9 @@ def _download_split_via_rows_api(split: str) -> Dict[str, Any]:
     return {"num_rows_total": total, "label_names": label_names, "rows": rows}
 
 
-def _load_via_rows_api(cache_dir: Path) -> Dict[str, Any]:
+def _load_via_rows_api(cache_dir: Path) -> dict[str, Any]:
     cache_dir.mkdir(parents=True, exist_ok=True)
-    splits: Dict[str, Dict[str, Any]] = {}
+    splits: dict[str, dict[str, Any]] = {}
     for split in SPLITS:
         cache_file = cache_dir / f"{HF_DATASET.replace('/', '__')}-{split}.json"
         if not cache_file.exists():
@@ -154,14 +155,14 @@ def _load_via_rows_api(cache_dir: Path) -> Dict[str, Any]:
     }
 
 
-def _load_via_datasets_library() -> Optional[Dict[str, Any]]:
+def _load_via_datasets_library() -> Optional[dict[str, Any]]:
     try:
         import datasets  # type: ignore
     except ImportError:
         return None
     ds = datasets.load_dataset(HF_DATASET)
     label_names = list(ds["train"].features["label"].names)
-    splits: Dict[str, Dict[str, Any]] = {}
+    splits: dict[str, dict[str, Any]] = {}
     for split in SPLITS:
         part = ds[split]
         texts = [str(t) for t in part["text"]]
@@ -181,7 +182,7 @@ def _load_via_datasets_library() -> Optional[Dict[str, Any]]:
     }
 
 
-def load_banking77(cache_dir: Path, prefer_datasets_library: bool = True) -> Dict[str, Any]:
+def load_banking77(cache_dir: Path, prefer_datasets_library: bool = True) -> dict[str, Any]:
     """Return the official train and test splits of PolyAI/banking77.
 
     Uses the `datasets` library when it is installed, otherwise the datasets-server
@@ -207,7 +208,7 @@ def select_test_indices(n_total: int, limit: Optional[int], seed: int) -> np.nda
 # Metrics
 # ---------------------------------------------------------------------------
 
-def wilson_interval(successes: int, n: int, z: float = Z95) -> Tuple[float, float]:
+def wilson_interval(successes: int, n: int, z: float = Z95) -> tuple[float, float]:
     """Wilson score interval for a binomial proportion."""
     if n <= 0:
         raise ValueError("n must be positive")
@@ -240,13 +241,13 @@ def summarize(
     seconds: float,
     probs: Optional[np.ndarray] = None,
     abstained: Optional[np.ndarray] = None,
-    extra: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    extra: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
     correct = np.asarray(y_pred) == np.asarray(y_true)
     n = int(correct.size)
     k = int(correct.sum())
     lo, hi = wilson_interval(k, n)
-    out: Dict[str, Any] = {
+    out: dict[str, Any] = {
         "status": "ok",
         "n": n,
         "correct": k,
@@ -275,7 +276,7 @@ def summarize(
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:'[a-z0-9]+)?")
 
 
-def tokenize(text: str) -> List[str]:
+def tokenize(text: str) -> list[str]:
     return _TOKEN_RE.findall(text.lower())
 
 
@@ -284,10 +285,10 @@ class TfidfVectorizer:
 
     def __init__(self, min_df: int = TFIDF_MIN_DF) -> None:
         self.min_df = min_df
-        self.vocab_: Dict[str, int] = {}
+        self.vocab_: dict[str, int] = {}
         self.idf_: np.ndarray = np.zeros(0, dtype=np.float32)
 
-    def fit(self, texts: Sequence[str]) -> "TfidfVectorizer":
+    def fit(self, texts: Sequence[str]) -> TfidfVectorizer:
         df: Counter = Counter()
         for text in texts:
             df.update(set(tokenize(text)))
@@ -311,7 +312,7 @@ class TfidfVectorizer:
         return X / norms
 
 
-def run_majority(train_labels: np.ndarray, test_labels: np.ndarray, n_classes: int) -> Dict[str, Any]:
+def run_majority(train_labels: np.ndarray, test_labels: np.ndarray, n_classes: int) -> dict[str, Any]:
     counts = np.bincount(train_labels, minlength=n_classes)
     majority = int(np.argmax(counts))  # ties resolve to the smallest label index
     prior = counts / counts.sum()
@@ -332,7 +333,7 @@ def run_majority(train_labels: np.ndarray, test_labels: np.ndarray, n_classes: i
 def run_nearest_centroid(
     train_texts: Sequence[str], train_labels: np.ndarray,
     test_texts: Sequence[str], test_labels: np.ndarray, n_classes: int,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     t0 = time.perf_counter()
     vec = TfidfVectorizer().fit(train_texts)
     X_train = vec.transform(train_texts)
@@ -362,7 +363,7 @@ def _softmax(logits: np.ndarray) -> np.ndarray:
     return e / e.sum(axis=1, keepdims=True)
 
 
-def fit_logreg(X: np.ndarray, y: np.ndarray, n_classes: int, lr: float, epochs: int, l2: float) -> Tuple[np.ndarray, np.ndarray]:
+def fit_logreg(X: np.ndarray, y: np.ndarray, n_classes: int, lr: float, epochs: int, l2: float) -> tuple[np.ndarray, np.ndarray]:
     """Full-batch gradient descent on the mean cross-entropy with L2 on the weights."""
     n, d = X.shape
     Y = np.eye(n_classes, dtype=np.float32)[y]
@@ -379,7 +380,7 @@ def fit_logreg(X: np.ndarray, y: np.ndarray, n_classes: int, lr: float, epochs: 
 def run_logreg(
     train_texts: Sequence[str], train_labels: np.ndarray,
     test_texts: Sequence[str], test_labels: np.ndarray, n_classes: int, seed: int,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Pick the learning rate on a 10% validation slice of train, then refit on all of train."""
     t0 = time.perf_counter()
     vec = TfidfVectorizer().fit(train_texts)
@@ -428,7 +429,7 @@ def run_logreg(
 # RHEN variant (untrained, optional)
 # ---------------------------------------------------------------------------
 
-def run_rhen_untrained(texts: Sequence[str], label_names: List[str], test_labels: np.ndarray) -> Dict[str, Any]:
+def run_rhen_untrained(texts: Sequence[str], label_names: list[str], test_labels: np.ndarray) -> dict[str, Any]:
     """RhenEngine().choice() with the default configuration. Nothing is trained here."""
     try:
         import torch
@@ -497,7 +498,7 @@ def run_rhen_untrained(texts: Sequence[str], label_names: List[str], test_labels
 # Provenance helpers
 # ---------------------------------------------------------------------------
 
-def _git(args: List[str]) -> Optional[str]:
+def _git(args: list[str]) -> Optional[str]:
     try:
         out = subprocess.run(
             ["git", *args], cwd=SCRIPT_DIR, capture_output=True, text=True, timeout=30, check=True,
@@ -526,7 +527,7 @@ def _fmt_pct(x: Optional[float]) -> str:
     return "n/a" if x is None else f"{100.0 * x:.2f}%"
 
 
-def markdown_table(variants: Dict[str, Dict[str, Any]]) -> str:
+def markdown_table(variants: dict[str, dict[str, Any]]) -> str:
     lines = [
         "| variant | status | n | top-1 | 95% Wilson CI | ECE (10 bins) | abstain rate | s/example |",
         "|---|---|---|---|---|---|---|---|",
@@ -548,7 +549,7 @@ def markdown_table(variants: Dict[str, Dict[str, Any]]) -> str:
 # Main
 # ---------------------------------------------------------------------------
 
-def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Reproducible Banking77 evaluation: numpy baselines and an untrained RHEN variant.",
     )
@@ -574,11 +575,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return args
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
 
     data = load_banking77(args.cache_dir)
-    label_names: List[str] = data["label_names"]
+    label_names: list[str] = data["label_names"]
     n_classes = len(label_names)
     train = data["splits"]["train"]
     test = data["splits"]["test"]
@@ -592,7 +593,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         file=sys.stderr,
     )
 
-    variants: Dict[str, Dict[str, Any]] = {}
+    variants: dict[str, dict[str, Any]] = {}
     variants["majority_class"] = run_majority(train["labels"], test_labels, n_classes)
     variants["tfidf_nearest_centroid"] = run_nearest_centroid(
         train["texts"], train["labels"], test_texts, test_labels, n_classes)
@@ -605,7 +606,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         variants["rhen_untrained"] = run_rhen_untrained(
             test_texts[:n_rhen], label_names, test_labels[:n_rhen])
 
-    results: Dict[str, Any] = {
+    results: dict[str, Any] = {
         "benchmark": "banking77",
         "task": "English intent classification, 77 labels",
         "dataset": {
