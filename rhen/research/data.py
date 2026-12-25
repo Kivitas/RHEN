@@ -332,6 +332,12 @@ def collate_packed_sequences(
             attention_mask[b_idx, 0, :curr_len, :curr_len] = torch.minimum(
                 attention_mask[b_idx, 0, :curr_len, :curr_len], seq_mask
             )
+        # A padded query row with no visible key gives a NaN softmax, and the NaN then
+        # reaches real positions through 0 * NaN. Let each padded position see itself only;
+        # real positions still never see padding.
+        if curr_len < max_len:
+            pad_idx = torch.arange(curr_len, max_len, device=device)
+            attention_mask[b_idx, 0, pad_idx, pad_idx] = True if mask_dtype == torch.bool else 0.0
 
     depth_tensor: Optional[torch.Tensor] = None
     if any(getattr(seq, "depth_ids", None) is not None for seq in sequences):
@@ -362,25 +368,30 @@ def collate_packed_sequences(
                 branch_depth_tensor[b_idx, :n] = bd_t[:n]
 
     extra_kwargs: Dict[str, Any] = {}
-    if "position_ids" in getattr(PackedRhenSequence, "__dataclass_fields__", {}):
-        if any(getattr(seq, "position_ids", None) is not None for seq in sequences):
-            pos_tensor = torch.zeros((batch_size, max_len), dtype=torch.long, device=device)
-            for b_idx, seq in enumerate(sequences):
-                p = getattr(seq, "position_ids", None)
-                if p is not None:
-                    p_t = (
-                        p.to(device=device, dtype=torch.long).reshape(-1)
-                        if isinstance(p, torch.Tensor)
-                        else torch.tensor(p, dtype=torch.long, device=device).reshape(-1)
-                    )
-                else:
-                    p_t = torch.arange(seq_lens[b_idx], dtype=torch.long, device=device)
-                n = min(int(p_t.numel()), seq_lens[b_idx])
-                pos_tensor[b_idx, :n] = p_t[:n]
-            extra_kwargs["position_ids"] = pos_tensor
-    if "options_isolated" in getattr(PackedRhenSequence, "__dataclass_fields__", {}):
-        iso_flags = {getattr(seq, "options_isolated", None) for seq in sequences}
-        extra_kwargs["options_isolated"] = iso_flags.pop() if len(iso_flags) == 1 else None
+    if any(getattr(seq, "position_ids", None) is not None for seq in sequences):
+        pos_tensor = torch.zeros((batch_size, max_len), dtype=torch.long, device=device)
+        for b_idx, seq in enumerate(sequences):
+            p = getattr(seq, "position_ids", None)
+            if p is not None:
+                p_t = (
+                    p.to(device=device, dtype=torch.long).reshape(-1)
+                    if isinstance(p, torch.Tensor)
+                    else torch.tensor(p, dtype=torch.long, device=device).reshape(-1)
+                )
+            else:
+                p_t = torch.arange(seq_lens[b_idx], dtype=torch.long, device=device)
+            n = min(int(p_t.numel()), seq_lens[b_idx])
+            pos_tensor[b_idx, :n] = p_t[:n]
+        extra_kwargs["position_ids"] = pos_tensor
+    # Fail closed: one non-isolated item makes the whole batch non-isolated, so a model
+    # configured for option isolation re-applies it.
+    iso_flags = [getattr(seq, "options_isolated", None) for seq in sequences]
+    if any(flag is False for flag in iso_flags):
+        extra_kwargs["options_isolated"] = False
+    elif all(flag is True for flag in iso_flags):
+        extra_kwargs["options_isolated"] = True
+    else:
+        extra_kwargs["options_isolated"] = None
 
     collated = PackedRhenSequence(
         input_ids=input_ids,
@@ -399,4 +410,8 @@ def collate_packed_sequences(
     collated.batch_state_lengths = batch_state_lengths
     collated.batch_branch_lengths = batch_branch_lengths
     collated.batch_branches = [list(seq.branches) for seq in sequences]
+    # Per-item facts forward_rhen needs to split a batch whose items differ in layout.
+    collated.batch_seq_lengths = list(seq_lens)
+    collated.batch_options_isolated = iso_flags
+    collated.batch_position_ids_given = [getattr(seq, "position_ids", None) is not None for seq in sequences]
     return collated

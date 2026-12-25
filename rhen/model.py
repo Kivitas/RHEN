@@ -252,7 +252,10 @@ class DynamicStepAdapter(nn.Module):
         self.gate = nn.Embedding(max_loops + 1, 1)
 
     def reset_parameters(self):
-        nn.init.zeros_(self.lora_A.weight)
+        # The zero gate makes the adapter the identity at init. lora_A and lora_B both stay
+        # non-zero: with a zero gate *and* a zero lora_A, every adapter gradient is zero and
+        # the adapter would never train.
+        nn.init.normal_(self.lora_A.weight, std=0.01)
         nn.init.normal_(self.lora_B.weight, std=0.01)
         nn.init.zeros_(self.gate.weight)
 
@@ -783,7 +786,8 @@ class SparseMoESwiGLUFFN(nn.Module):
                 expert_input = x_flat[token_idx]
                 expert_out = expert(expert_input)
                 expert_weights = weights[token_idx, top_k_idx].unsqueeze(-1)
-                output.index_add_(0, token_idx, expert_out * expert_weights)
+                # Under autocast the expert output is bf16/fp16 while the buffer is fp32.
+                output.index_add_(0, token_idx, (expert_out * expert_weights).to(output.dtype))
 
         return output.view(batch_size, seq_len, hidden_size), aux_loss
 
@@ -946,7 +950,8 @@ class SharedExpertFineGrainedMoE(nn.Module):
                 expert_input = x_flat[token_idx]
                 expert_out = expert(expert_input)
                 expert_weights = unbiased_weights[token_idx, top_k_idx].unsqueeze(-1)
-                routed_output.index_add_(0, token_idx, expert_out * expert_weights)
+                # Under autocast the expert output is bf16/fp16 while the buffer is fp32.
+                routed_output.index_add_(0, token_idx, (expert_out * expert_weights).to(routed_output.dtype))
 
         total_output = shared_output + routed_output
         return total_output.view(batch_size, seq_len, hidden_size), router_z_loss
@@ -1022,6 +1027,10 @@ class AdaptiveLoopRouter(nn.Module):
         self.active_loops = 0
         self.total_loops = 0
         self.prev_entropy: Optional[torch.Tensor] = None
+
+    def reset_parameters(self):
+        """Start with a low halting probability (bias -1); EOSModel re-applies it after post_init."""
+        nn.init.constant_(self.halt_proj.bias, -1.0)
 
     def reset(self) -> None:
         """Clear per-sequence freezing state. Call at the start of a forward pass."""
@@ -1579,6 +1588,7 @@ class MultiHeadRhenPointerHead(nn.Module):
         option_reprs: Union[torch.Tensor, List[torch.Tensor]],
         kv_latent: Optional[torch.Tensor] = None,
         return_details: bool = False,
+        kv_mask: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
         """
         Args:
@@ -1586,6 +1596,8 @@ class MultiHeadRhenPointerHead(nn.Module):
             option_reprs: [B, NumOptions, H] candidate option representations at <|/opt|> or list of multi-layer tensors.
             kv_latent: Optional [B, S_kv, H] Key/Value latent buffer or state representation for DLHP.
             return_details: If True, returns full dict with probabilities, temperature, and head scores.
+            kv_mask: Optional [B, S_kv] bool mask of the valid ``kv_latent`` positions (padding
+                of a collated batch is False and is not probed).
         """
         if isinstance(q_repr, list):
             q_repr = self.fuse_layers([q.unsqueeze(1) if q.ndim == 2 else q for q in q_repr])
@@ -1616,7 +1628,11 @@ class MultiHeadRhenPointerHead(nn.Module):
             pq = self.norm_probe_q(self.probe_q(q_repr))
             pk = self.norm_probe_k(self.probe_k(kv_latent))
             pv = self.probe_v(kv_latent)
-            probe_attn = F.softmax(torch.matmul(pq, pk.transpose(-1, -2)) / math.sqrt(self.rank), dim=-1)
+            probe_logits = torch.matmul(pq, pk.transpose(-1, -2)) / math.sqrt(self.rank)
+            if kv_mask is not None:
+                valid = kv_mask.to(device=probe_logits.device, dtype=torch.bool).unsqueeze(1)
+                probe_logits = probe_logits.masked_fill(~valid, torch.finfo(probe_logits.dtype).min)
+            probe_attn = F.softmax(probe_logits, dim=-1)
             h_probe = torch.matmul(probe_attn, pv)
             po = self.norm_probe_o(self.probe_o(option_reprs))
             s_probe = torch.matmul(h_probe, po.transpose(-1, -2)).squeeze(1) / math.sqrt(self.rank)
@@ -2418,6 +2434,162 @@ class EOSKVCache:
         return self.seq_len
 
 
+def _per_item_list(packed: Any, attr: str, default: Any, batch_size: int) -> List[Any]:
+    """A collated pack's per-item list ``attr`` (validated against the batch size)."""
+    values = getattr(packed, attr, None)
+    if values is None:
+        return [default] * batch_size
+    values = list(values)
+    if len(values) != batch_size:
+        raise ValueError(f"{attr} has {len(values)} entries for a batch of {batch_size}")
+    return values
+
+
+def _branch_layout(branch: Any) -> Tuple[Any, ...]:
+    return (
+        int(branch.decide_idx),
+        tuple(int(x) for x in (getattr(branch, "option_start_indices", None) or ())),
+        tuple(int(x) for x in branch.option_end_indices),
+        str(getattr(branch, "primitive_type", "choice")),
+        getattr(branch, "metadata", None) or {},
+    )
+
+
+def _collated_layouts_differ(packed: Any, state_lengths: List[int], branch_lengths: List[List[int]]) -> bool:
+    """True if the items of a collated pack do not all share item 0's token layout."""
+    if any(int(s) != int(state_lengths[0]) for s in state_lengths):
+        return True
+    first = [int(b) for b in branch_lengths[0]]
+    if any([int(b) for b in lens] != first for lens in branch_lengths):
+        return True
+    seq_lengths = getattr(packed, "batch_seq_lengths", None)
+    if seq_lengths is not None and any(int(n) != int(seq_lengths[0]) for n in seq_lengths):
+        return True
+    batch_branches = getattr(packed, "batch_branches", None)
+    if batch_branches is not None:
+        ref = [_branch_layout(br) for br in batch_branches[0]]
+        if any([_branch_layout(br) for br in branches] != ref for branches in batch_branches):
+            return True
+    return False
+
+
+def _check_same_branch_structure(batch_branches: List[List[Any]]) -> None:
+    def structure(branches):
+        return [
+            (str(getattr(br, "primitive_type", "choice")), len(br.option_end_indices))
+            for br in branches
+        ]
+
+    ref = structure(batch_branches[0])
+    for idx, branches in enumerate(batch_branches[1:], start=1):
+        if structure(branches) != ref:
+            raise ValueError(
+                "collated items must share one branch structure (the same questions' primitives "
+                f"and option counts); item {idx} has {structure(branches)}, item 0 has {ref}. "
+                "Call forward_rhen per item instead."
+            )
+
+
+def _uncollate_packed_item(
+    packed: Any,
+    b: int,
+    batch_state_lengths: List[int],
+    batch_branch_lengths: List[List[int]],
+    batch_branches: List[List[Any]],
+) -> Any:
+    """Cut item ``b`` back out of a padded collated pack."""
+    try:
+        from rhen.rhen_packer import PackedRhenSequence
+    except ImportError:
+        from rhen_packer import PackedRhenSequence
+
+    s_len = int(batch_state_lengths[b])
+    b_lens = [int(x) for x in batch_branch_lengths[b]]
+    seq_lengths = getattr(packed, "batch_seq_lengths", None)
+    length = int(seq_lengths[b]) if seq_lengths is not None else s_len + sum(b_lens)
+
+    def row(t):
+        if t is None:
+            return None
+        if not isinstance(t, torch.Tensor):
+            t = torch.as_tensor(t)
+        return t[b:b + 1, :length] if t.ndim == 2 else t[:length].unsqueeze(0)
+
+    mask = packed.attention_mask
+    if mask.ndim == 4:
+        mask = mask[b:b + 1, :, :length, :length]
+    elif mask.ndim == 3:
+        mask = mask[b:b + 1, :length, :length]
+    else:
+        mask = mask[b:b + 1, :length]
+
+    position_ids = row(getattr(packed, "position_ids", None))
+    given = getattr(packed, "batch_position_ids_given", None)
+    if given is not None and not given[b]:
+        position_ids = None
+    iso = getattr(packed, "batch_options_isolated", None)
+    options_isolated = iso[b] if iso is not None else getattr(packed, "options_isolated", None)
+
+    return PackedRhenSequence(
+        input_ids=packed.input_ids[b:b + 1, :length],
+        attention_mask=mask,
+        state_length=s_len,
+        branch_lengths=b_lens,
+        branches=list(batch_branches[b]),
+        depth_ids=row(getattr(packed, "depth_ids", None)),
+        branch_depth_ids=row(getattr(packed, "branch_depth_ids", None)),
+        is_delta=bool(getattr(packed, "is_delta", False)),
+        is_speculative_tree=False,
+        position_ids=position_ids,
+        options_isolated=options_isolated,
+    )
+
+
+#: Result tensors whose length follows the item's state length, with their pad value.
+_STATE_LENGTH_KEYS = {"start_logits": "min", "end_logits": "min", "kv_state_latent": 0.0}
+
+
+def _stack_item_results(per_item: List[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """Stack per-item ``forward_rhen`` results along the batch dimension."""
+    merged: List[Dict[str, Any]] = []
+    for j, first in enumerate(per_item[0]):
+        out = dict(first)
+        rows = [results[j] for results in per_item]
+        for key, value in first.items():
+            if isinstance(value, torch.Tensor):
+                tensors = [r[key] for r in rows]
+                if key in _STATE_LENGTH_KEYS and len({t.shape[1] for t in tensors}) > 1:
+                    width = max(t.shape[1] for t in tensors)
+                    pad = _STATE_LENGTH_KEYS[key]
+                    padded = []
+                    for t in tensors:
+                        fill = torch.finfo(t.dtype).min if pad == "min" else pad
+                        extra = t.new_full((t.shape[0], width - t.shape[1]) + tuple(t.shape[2:]), fill)
+                        padded.append(torch.cat([t, extra], dim=1))
+                    tensors = padded
+                    if key == "kv_state_latent":
+                        out["kv_state_mask"] = torch.stack([
+                            torch.arange(width, device=value.device) < r[key].shape[1] for r in rows
+                        ])
+                out[key] = torch.cat(tensors, dim=0)
+            elif key in ("q_layers", "opt_layers") and isinstance(value, list):
+                out[key] = [torch.cat([r[key][layer] for r in rows], dim=0) for layer in range(len(value))]
+        merged.append(out)
+    return merged
+
+
+def _masked_mean_cross_entropy(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    """Cross-entropy averaged over the targets that are not -100; 0 (not NaN) if there are none."""
+    total = F.cross_entropy(logits, targets, ignore_index=-100, reduction="sum")
+    n_valid = (targets != -100).sum().clamp_min(1)
+    return total / n_valid.to(total.dtype)
+
+
+# Modules whose ``reset_parameters`` holds an init that EOSModel's generic Linear/Embedding
+# init would otherwise overwrite (M-12).
+_CUSTOM_INIT_MODULES = (StepModulation, DynamicStepAdapter, EntropyGatedACTHalting, AdaptiveLoopRouter)
+
+
 class EOSModel(PreTrainedModel):
     """
     EOS with Rhen System One Decision Engine.
@@ -2548,9 +2720,25 @@ class EOSModel(PreTrainedModel):
         else:
             self.episodic_memory_bank = None
 
+        # Without the Rhen engine the decision API still needs a pointer head. Build one
+        # here so it is part of the model: trained with it, saved with it and the same on
+        # every call (a head built per call gives random, changing decisions; M-03).
+        if self._core_block.rhen is None:
+            self.fallback_pointer_head: Optional[MultiHeadRhenPointerHead] = MultiHeadRhenPointerHead(
+                config.hidden_size,
+                num_heads=config.rhen_num_heads,
+                rank=config.rhen_pointer_rank,
+                eps=config.rms_norm_eps,
+            )
+        else:
+            self.fallback_pointer_head = None
+
         self.post_init()
         if config.mup_enabled:
-            apply_mup_init(self, mup_config=create_mup_config(config))
+            apply_mup_init(self, base_std=config.initializer_range, mup_config=create_mup_config(config))
+        # Generic init (and muP) overwrite every Linear/Embedding; restore the module-specific
+        # inits (identity step modulation, -1 halting biases) afterwards (M-12).
+        self._apply_custom_inits()
         self._last_kv_cache = None
         self.auto_apply_moe_balance = True
         if self._checkpointing_at_init:
@@ -2596,6 +2784,20 @@ class EOSModel(PreTrainedModel):
         core = self.recurrent_core
         return core.core if isinstance(core, CheckpointedRecurrentCore) else core
 
+    def _validate_num_loops(self, num_loops: Any) -> int:
+        """Return ``num_loops`` as an int, or raise unless ``1 <= num_loops <= max_recurrent_loops``."""
+        max_allowed = int(self.config.max_recurrent_loops)
+        if isinstance(num_loops, bool) or not isinstance(num_loops, int):
+            if isinstance(num_loops, torch.Tensor) and num_loops.numel() == 1 and not num_loops.is_floating_point():
+                num_loops = int(num_loops.item())
+            else:
+                raise TypeError(f"num_loops must be an int, got {type(num_loops).__name__}")
+        if not 1 <= num_loops <= max_allowed:
+            raise ValueError(
+                f"num_loops must be between 1 and max_recurrent_loops={max_allowed}, got {num_loops}"
+            )
+        return int(num_loops)
+
     def loop_diagnostics(self) -> Dict[str, Any]:
         """Report the Rhen-1.0 loop controls for the most recent forward pass."""
         out: Dict[str, Any] = {
@@ -2633,6 +2835,17 @@ class EOSModel(PreTrainedModel):
                 module.bias.data.zero_()
         elif isinstance(module, RMSNorm):
             module.weight.data.fill_(1.0)
+        elif isinstance(module, _CUSTOM_INIT_MODULES):
+            # ``apply`` visits children first, so this runs after the generic init of the
+            # module's own Linear/Embedding children.
+            module.reset_parameters()
+
+    def _apply_custom_inits(self) -> None:
+        """Re-run ``reset_parameters`` of the modules with a module-specific init."""
+        with torch.no_grad():
+            for module in self.modules():
+                if isinstance(module, _CUSTOM_INIT_MODULES):
+                    module.reset_parameters()
 
     def get_input_embeddings(self):
         return self.embed_tokens
@@ -2769,6 +2982,8 @@ class EOSModel(PreTrainedModel):
         depth_ids: Optional[torch.Tensor] = None,
         decision_latent: Optional[torch.Tensor] = None,
     ) -> Union[Tuple, CausalLMOutputWithPast]:
+        if num_loops is not None:
+            num_loops = self._validate_num_loops(num_loops)
         if self.training and getattr(self, "auto_apply_moe_balance", True) and not _in_autograd_backward():
             # Step-mode MoE balancing: apply the update recorded by the previous training
             # forward if no trainer applied it explicitly. A no-op in the default "forward" mode.
@@ -3074,42 +3289,54 @@ class EOSModel(PreTrainedModel):
             if ce_loss is None:
                 shift_logits = logits[..., :-1, :].contiguous()
                 shift_labels = labels[..., 1:].contiguous()
-                ce_loss = F.cross_entropy(
-                    shift_logits.view(-1, self.config.vocab_size),
-                    shift_labels.view(-1),
-                    ignore_index=-100
+                ce_loss = _masked_mean_cross_entropy(
+                    shift_logits.view(-1, self.config.vocab_size), shift_labels.view(-1)
                 )
 
-            # Multi-Token Prediction Loss (t+2 prediction)
+            # Multi-Token Prediction Loss (t+2 prediction). Teacher forcing reads the real
+            # next tokens from input_ids (masked label positions are not token 0), and the
+            # mean over valid targets is 0, not NaN, when every t+2 target is ignored (M-09).
             if self.mtp_head is not None and hidden_states.shape[1] > 2:
                 trunk_slice = hidden_states[..., :-2, :].contiguous()
-                next_tokens = labels[..., 1:-1].clamp(min=0)
-                next_emb = self.embed_tokens(next_tokens)
+                if input_ids is not None:
+                    next_emb = self.embed_tokens(input_ids[..., 1:-1])
+                else:
+                    next_emb = inputs_embeds[..., 1:-1, :]
                 mtp_hidden = self.mtp_head(trunk_slice, next_emb, cos[:trunk_slice.shape[1]], sin[:trunk_slice.shape[1]])
                 mtp_logits = F.linear(mtp_hidden, head_weight)
                 if softcap > 0.0:
                     mtp_logits = softcap * torch.tanh(mtp_logits / softcap)
                 target_tokens = labels[..., 2:].contiguous()
-                mtp_loss = F.cross_entropy(
-                    mtp_logits.view(-1, self.config.vocab_size),
-                    target_tokens.view(-1),
-                    ignore_index=-100
+                mtp_loss = _masked_mean_cross_entropy(
+                    mtp_logits.view(-1, self.config.vocab_size), target_tokens.view(-1)
                 )
 
             ponder_loss = self.config.act_ponder_penalty * ponder_cost.mean()
             moe_loss = self.config.moe_aux_loss_coef * total_moe_aux_loss
 
             if self.config.enable_act and exit_step_probs:
-                stacked_probs = torch.stack(exit_step_probs, dim=-1)
-                num_steps = stacked_probs.shape[-1]
+                # PonderNet: the per-step halting probabilities lambda_n give the exit
+                # distribution p_n = lambda_n * prod_{j<n} (1 - lambda_j), with the remaining
+                # mass on the last step. The loss is KL(p || truncated geometric prior), per
+                # token, which is never negative (M-15).
+                lambdas = torch.stack(exit_step_probs, dim=-1).float().clamp(0.0, 1.0)  # [B, S, N]
+                num_steps = lambdas.shape[-1]
+                survive = torch.cumprod(1.0 - lambdas, dim=-1)
+                survive_before = torch.cat([torch.ones_like(survive[..., :1]), survive[..., :-1]], dim=-1)
+                exit_dist = lambdas * survive_before
+                exit_dist = torch.cat(
+                    [exit_dist[..., :-1], exit_dist[..., -1:] + survive[..., -1:]], dim=-1
+                )
+                exit_dist = exit_dist / exit_dist.sum(dim=-1, keepdim=True).clamp_min(1e-12)
                 steps = torch.arange(1, num_steps + 1, device=device).float()
                 geom_prior = (1.0 - self.config.act_prior_lambda) ** (steps - 1) * self.config.act_prior_lambda
                 geom_prior = geom_prior / geom_prior.sum()
-                act_prior = F.kl_div(
-                    torch.log(stacked_probs.mean(dim=(0, 1)) + 1e-9),
-                    geom_prior,
-                    reduction="batchmean"
-                )
+                kl = torch.where(
+                    exit_dist > 0,
+                    exit_dist * (torch.log(exit_dist.clamp_min(1e-12)) - torch.log(geom_prior)),
+                    torch.zeros_like(exit_dist),
+                ).sum(dim=-1)
+                act_prior = kl.mean().clamp_min(0.0).to(hidden_states.dtype)
                 prior_loss = 0.01 * act_prior
             else:
                 act_prior = hidden_states.new_zeros(())
@@ -3187,6 +3414,8 @@ class EOSModel(PreTrainedModel):
         Extracts multi-layer representations (shallow, middle, deep) and passes them to
         the MultiHeadRhenPointerHead to return differentiable probability and logit tensors.
         """
+        if num_loops is not None:
+            num_loops = self._validate_num_loops(num_loops)
         try:
             from rhen.rhen_packer import (
                 PackedRhenSequence,
@@ -3217,6 +3446,15 @@ class EOSModel(PreTrainedModel):
         attention_mask = packed.attention_mask.to(self.embed_tokens.weight.device)
         batch_size, seq_len = input_ids.shape
         device = input_ids.device
+
+        batch_state_lengths = _per_item_list(packed, "batch_state_lengths", packed.state_length, batch_size)
+        batch_branch_lengths = _per_item_list(packed, "batch_branch_lengths", packed.branch_lengths, batch_size)
+        if batch_size > 1 and _collated_layouts_differ(packed, batch_state_lengths, batch_branch_lengths):
+            # The batched path below reads one layout (item 0's) for every row, and padded
+            # rows would make it NaN. Run each item on its own and stack the results.
+            return self._forward_rhen_per_item(
+                packed, batch_state_lengths, batch_branch_lengths, tokenizer, num_loops
+            )
 
         # Option isolation mask & RoPE position reset (from packed or config override)
         position_ids = getattr(packed, "position_ids", None)
@@ -3260,8 +3498,6 @@ class EOSModel(PreTrainedModel):
             # Packs built without position_ids (hand-built or older packs): restart every
             # branch at its state length so a branch's RoPE distance to the state does not
             # depend on the branches packed before it.
-            batch_state_lengths = getattr(packed, "batch_state_lengths", None) or [packed.state_length] * batch_size
-            batch_branch_lengths = getattr(packed, "batch_branch_lengths", None) or [packed.branch_lengths] * batch_size
             rows = []
             for s_len, b_lens in zip(batch_state_lengths, batch_branch_lengths):
                 row = build_isolated_position_ids(
@@ -3276,11 +3512,8 @@ class EOSModel(PreTrainedModel):
 
         # Rhen slots read only the shared state prefix: every branch then gets the same
         # Rhen steering / KV gate, and no branch sees its siblings through Rhen (M-01).
-        batch_state_lengths = getattr(packed, "batch_state_lengths", None) or [packed.state_length] * batch_size
         state_len_t = torch.tensor([int(x) for x in batch_state_lengths], device=device).view(-1, 1)
         rhen_context_mask = torch.arange(seq_len, device=device).view(1, -1) < state_len_t
-        if rhen_context_mask.shape[0] != batch_size:
-            rhen_context_mask = rhen_context_mask[:1].expand(batch_size, -1)
 
         # The SSM highway pools by the packed mask (not a causal running mean, which would
         # carry earlier branches into later ones) whenever a full [S, S] mask is present.
@@ -3369,7 +3602,7 @@ class EOSModel(PreTrainedModel):
         h_shallow = hidden_states
 
         # Recurrent Core with 2D Block-Causal Masking -> Middle representation H_middle
-        max_loops = num_loops or self.config.max_recurrent_loops
+        max_loops = num_loops if num_loops is not None else self.config.max_recurrent_loops
         residual_scale = 1.0 / math.sqrt(max_loops)
         for loop_idx in range(1, max_loops + 1):
             hidden_states, _ = self.recurrent_core(
@@ -3395,7 +3628,7 @@ class EOSModel(PreTrainedModel):
 
         # Non-autoregressive decision extraction per branch using Hierarchical Multi-Layer Latent Fusion
         rhen_engine = self._core_block.rhen
-        pointer_head = rhen_engine.pointer_head if rhen_engine is not None else MultiHeadRhenPointerHead(self.config.hidden_size).to(device)
+        pointer_head = rhen_engine.pointer_head if rhen_engine is not None else self.fallback_pointer_head
 
         results = []
         state_len = packed.state_length
@@ -3608,6 +3841,42 @@ class EOSModel(PreTrainedModel):
             }
 
         return results
+
+    def _forward_rhen_per_item(
+        self,
+        packed: Any,
+        batch_state_lengths: List[int],
+        batch_branch_lengths: List[List[int]],
+        tokenizer,
+        num_loops: Optional[int],
+    ) -> List[Dict[str, Any]]:
+        """``forward_rhen`` over a collated batch whose items differ in layout, item by item.
+
+        Each item is cut back out of the padded batch and run alone, so its result equals
+        an unbatched call. Tensors are stacked along the batch dimension. Tensors whose
+        length follows the state (``start_logits``/``end_logits``, ``kv_state_latent``) are
+        right-padded: logits with the dtype minimum (zero probability) and the latent with
+        zeros, described by a ``kv_state_mask`` ``[B, S_state]`` bool tensor. Scalar fields
+        describe item 0, as in the batched path.
+        """
+        if getattr(packed, "is_speculative_tree", False):
+            raise ValueError(
+                "collated speculative-tree packs must share one layout; call forward_rhen per item"
+            )
+        batch_branches = getattr(packed, "batch_branches", None)
+        if batch_branches is None:
+            raise ValueError(
+                "a collated pack whose items differ in layout needs batch_branches "
+                "(build it with collate_packed_sequences)"
+            )
+        batch_size = int(packed.input_ids.shape[0])
+        items = [
+            _uncollate_packed_item(packed, b, batch_state_lengths, batch_branch_lengths, batch_branches)
+            for b in range(batch_size)
+        ]
+        _check_same_branch_structure([item.branches for item in items])
+        per_item = [self.forward_rhen(item, tokenizer=tokenizer, num_loops=num_loops) for item in items]
+        return _stack_item_results(per_item)
 
     @torch.no_grad()
     def evaluate_rhen(

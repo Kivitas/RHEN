@@ -245,22 +245,29 @@ def apply_mup_init(
 
 def create_mup_config(
     config,
-    base_hidden: int = 1024,
-    base_loops: int = 16,
-    lr_scale_factor: float = 1.0,
+    base_hidden: Optional[int] = None,
+    base_loops: Optional[int] = None,
+    lr_scale_factor: Optional[float] = None,
 ) -> RecurrentMuP:
     """
     Factory function to create mUP configuration from model config.
     
     Args:
         config: LoopedLLMConfig containing model configuration
-        base_hidden: Reference hidden size for scaling
-        base_loops: Reference loop count for scaling
-        lr_scale_factor: Additional LR scaling factor
+        base_hidden: Reference hidden size for scaling. Defaults to ``config.mup_base_hidden``
+            (1024 if the config has no such field).
+        base_loops: Reference loop count for scaling. Defaults to ``config.mup_base_loops`` (16).
+        lr_scale_factor: Additional LR scaling factor. Defaults to ``config.lr_scale_factor`` (1.0).
         
     Returns:
         RecurrentMuP configuration instance
     """
+    if base_hidden is None:
+        base_hidden = int(getattr(config, "mup_base_hidden", 1024))
+    if base_loops is None:
+        base_loops = int(getattr(config, "mup_base_loops", 16))
+    if lr_scale_factor is None:
+        lr_scale_factor = float(getattr(config, "lr_scale_factor", 1.0))
     return RecurrentMuP(
         hidden_size=config.hidden_size,
         base_hidden=base_hidden,
