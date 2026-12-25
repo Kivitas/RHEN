@@ -12,6 +12,11 @@ class GroupedGEMMWrapper(nn.Module):
     improves memory bandwidth utilization for MoE computations.
     
     Falls back to standard loop-based execution when grouped GEMM is not available.
+
+    Routing, the SwiGLU experts and the auxiliary loss match ``SparseMoESwiGLUFFN``: sigmoid
+    router scores, top-``top_k`` experts per token with weights renormalised over the chosen
+    experts, the load-balancing loss plus the router z-loss. Only the parameter layout
+    (``experts_gate`` / ``experts_up`` / ``experts_down``) differs.
     """
     
     def __init__(
@@ -20,12 +25,20 @@ class GroupedGEMMWrapper(nn.Module):
         hidden_size: int,
         intermediate_size: int,
         use_fused_swiglu: bool = True,
+        top_k: int = 2,
+        router_z_loss_coef: float = 0.0,
     ):
         super().__init__()
-        self.num_experts = num_experts
+        if int(num_experts) < 1:
+            raise ValueError(f"num_experts must be >= 1, got {num_experts}")
+        if int(top_k) < 1:
+            raise ValueError(f"top_k must be >= 1, got {top_k}")
+        self.num_experts = int(num_experts)
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
         self.use_fused_swiglu = use_fused_swiglu
+        self.top_k = min(int(top_k), self.num_experts)
+        self.router_z_loss_coef = float(router_z_loss_coef)
         
         # Two projections to intermediate: gate and up
         self.experts_gate = nn.ModuleList([
@@ -40,6 +53,8 @@ class GroupedGEMMWrapper(nn.Module):
             nn.Linear(intermediate_size, hidden_size, bias=False) 
             for _ in range(num_experts)
         ])
+        for down in self.experts_down:
+            down._residual_out = True  # residual-branch init scaling, as in SwiGLUFFN
         
         # Router for expert selection
         self.router = nn.Linear(hidden_size, num_experts, bias=False)
@@ -78,7 +93,8 @@ class GroupedGEMMWrapper(nn.Module):
             expert_input = x_flat[active_tokens]
 
             expert_output = self._forward_fused_swiglu_expert(expert_idx, expert_input)
-            output.index_add_(0, active_tokens, expert_output * active_weights)
+            # Under autocast the expert output is bf16/fp16 while the buffer is fp32.
+            output.index_add_(0, active_tokens, (expert_output * active_weights).to(output.dtype))
         
         # Load balancing aux loss
         with torch.no_grad():
@@ -105,8 +121,8 @@ class GroupedGEMMWrapper(nn.Module):
         return output, aux_loss
     
     def _fused_swiglu(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-        """Fused SwiGLU activation: gate * silu(up)"""
-        return gate * F.silu(up)
+        """SwiGLU activation: silu(gate) * up, as in SwiGLUFFN."""
+        return F.silu(gate) * up
 
     def _forward_fused_swiglu_expert(self, expert_idx: int, expert_input: torch.Tensor) -> torch.Tensor:
         """Compute forward for a single expert using fused SwiGLU."""
@@ -150,23 +166,29 @@ class GroupedGEMMWrapper(nn.Module):
             x_flat = x
         
         # If router_weights not provided, compute them from the router
+        router_z_loss = None
         if router_weights is None:
             router_logits = self.router(x_flat)
-            router_probs = F.softmax(router_logits, dim=-1)
-            
-            # Top-k routing
-            k = 2
-            weights, selected_experts = torch.topk(router_probs, k, dim=-1)
+            router_z_loss = (
+                torch.logsumexp(router_logits.float(), dim=-1).pow(2).mean() * self.router_z_loss_coef
+            )
+            router_probs = torch.sigmoid(router_logits)
+
+            # Top-k routing over sigmoid scores, renormalised over the chosen experts
+            weights, selected_experts = torch.topk(router_probs, self.top_k, dim=-1)
             weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-9)
         else:
             # Use provided weights
             weights = router_weights
             if selected_experts is None:
-                selected_experts = torch.topk(router_weights, 2, dim=-1)[1]
+                k = min(self.top_k, router_weights.shape[-1])
+                weights, selected_experts = torch.topk(router_weights, k, dim=-1)
         
         # Run fused forward
         # torch.compile is disabled on CPU; fall back to standard path
         output, aux_loss = self._fused_forward_cpu(x_flat, weights, selected_experts, router_probs)
+        if router_z_loss is not None:
+            aux_loss = aux_loss + router_z_loss
         
         # Reshape output to match input
         output = output.view(x.shape)
@@ -195,6 +217,8 @@ def create_grouped_gemm_moe(
     return GroupedGEMMWrapper(
         num_experts=config.num_experts,
         hidden_size=config.hidden_size,
-        intermediate_size=config.intermediate_size,
+        intermediate_size=getattr(config, "moe_intermediate_size", None) or config.intermediate_size,
         use_fused_swiglu=True,
+        top_k=config.num_experts_per_tok,
+        router_z_loss_coef=config.router_z_loss_coef,
     ).to(device=device, dtype=dtype)

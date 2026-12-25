@@ -57,7 +57,6 @@ def build_engine() -> RhenEngine:
         num_post_layers=1,
         max_recurrent_loops=1,
         num_attention_heads=2,
-        num_key_value_heads=2,
         max_position_embeddings=512,
     )
     return RhenEngine(config=config)

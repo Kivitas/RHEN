@@ -87,7 +87,6 @@ def _tiny_config(**overrides) -> EOSConfig:
         hidden_size=32,
         intermediate_size=64,
         num_attention_heads=4,
-        num_key_value_heads=2,
         enable_grouped_gemm=False,
     )
     kwargs.update(overrides)

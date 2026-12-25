@@ -18,13 +18,11 @@ except ImportError:
     from config import EOSConfig
     from eos_loop import FlashLoopUpdater, LoopCurriculum, StepSizeController
 from rhen.optim.grouped_gemm import GroupedGEMMWrapper
-from rhen.optim.quantized_kv import QuantizedMultiLatentAttention
 from rhen.optim.checkpoint import CheckpointedRecurrentCore
 from rhen.optim.mup import apply_mup_init, create_mup_config
 from rhen.optim.advanced_loops import (
     create_loop_bypass_router, create_cross_loop_attention, create_self_speculative_decoder
 )
-from rhen.optim.ring_mla import RingMLAAttention
 
 
 logger = logging.getLogger(__name__)
@@ -738,13 +736,19 @@ class MultiLatentAttention(nn.Module):
         return self.o_proj(output), new_kv_cache
 
 
+def _expert_intermediate_size(config: EOSConfig) -> int:
+    """FFN width of one MoE expert: ``moe_intermediate_size``, falling back to ``intermediate_size``."""
+    return int(getattr(config, "moe_intermediate_size", None) or config.intermediate_size)
+
+
 class SwiGLUFFN(nn.Module):
-    """SwiGLU Feed-Forward Network."""
-    def __init__(self, config: EOSConfig):
+    """SwiGLU Feed-Forward Network. ``intermediate_size`` defaults to ``config.intermediate_size``."""
+    def __init__(self, config: EOSConfig, intermediate_size: Optional[int] = None):
         super().__init__()
-        self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
-        self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
-        self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
+        width = int(intermediate_size) if intermediate_size is not None else config.intermediate_size
+        self.gate_proj = nn.Linear(config.hidden_size, width, bias=False)
+        self.up_proj = nn.Linear(config.hidden_size, width, bias=False)
+        self.down_proj = nn.Linear(width, config.hidden_size, bias=False)
         self.down_proj._residual_out = True
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -761,7 +765,7 @@ class SparseMoESwiGLUFFN(nn.Module):
 
         self.router = nn.Linear(config.hidden_size, self.num_experts, bias=False)
         self.experts = nn.ModuleList([
-            SwiGLUFFN(config) for _ in range(self.num_experts)
+            SwiGLUFFN(config, _expert_intermediate_size(config)) for _ in range(self.num_experts)
         ])
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -835,11 +839,11 @@ class SharedExpertFineGrainedMoE(nn.Module):
         self.balance_rate = float(config.aux_free_balance_rate)
 
         self.shared_experts = nn.ModuleList([
-            SwiGLUFFN(config) for _ in range(self.num_shared_experts)
+            SwiGLUFFN(config, _expert_intermediate_size(config)) for _ in range(self.num_shared_experts)
         ])
 
         self.routed_experts = nn.ModuleList([
-            SwiGLUFFN(config) for _ in range(self.num_routed_experts)
+            SwiGLUFFN(config, _expert_intermediate_size(config)) for _ in range(self.num_routed_experts)
         ])
 
         self.router = nn.Linear(config.hidden_size, self.num_routed_experts, bias=False)
@@ -1275,10 +1279,12 @@ class TransformerLayer(nn.Module):
         self.layer_idx = layer_idx
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         
+        # fuse_multiloop_attn (Ring-MLA) is rejected by EOSConfig validation.
         if config.quantized_kv_cache:
-            self.self_attn = QuantizedMultiLatentAttention(config)
-        elif config.fuse_multiloop_attn:
-            self.self_attn = RingMLAAttention(config)
+            # Imported here: rhen.optim.quantized_kv subclasses MultiLatentAttention.
+            from rhen.optim.quantized_kv import QuantizedMultiLatentAttention
+
+            self.self_attn = QuantizedMultiLatentAttention(config, layer_idx=layer_idx)
         else:
             self.self_attn = MultiLatentAttention(config, layer_idx=layer_idx)
         
@@ -1291,8 +1297,10 @@ class TransformerLayer(nn.Module):
                 self.mlp = GroupedGEMMWrapper(
                     num_experts=config.num_experts,
                     hidden_size=config.hidden_size,
-                    intermediate_size=config.intermediate_size,
+                    intermediate_size=_expert_intermediate_size(config),
                     use_fused_swiglu=True,
+                    top_k=config.num_experts_per_tok,
+                    router_z_loss_coef=config.router_z_loss_coef,
                 )
             else:
                 self.mlp = SparseMoESwiGLUFFN(config)
@@ -1311,15 +1319,10 @@ class TransformerLayer(nn.Module):
         position_ids: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]], torch.Tensor]:
         normed_input = self.input_layernorm(hidden_states)
-        if position_ids is not None and isinstance(self.self_attn, MultiLatentAttention):
-            attn_out, new_kv_cache = self.self_attn(
-                normed_input, cos, sin, attention_mask=attention_mask, kv_cache=kv_cache,
-                kv_modulation=kv_modulation, position_ids=position_ids,
-            )
-        else:
-            attn_out, new_kv_cache = self.self_attn(
-                normed_input, cos, sin, attention_mask=attention_mask, kv_cache=kv_cache, kv_modulation=kv_modulation
-            )
+        attn_out, new_kv_cache = self.self_attn(
+            normed_input, cos, sin, attention_mask=attention_mask, kv_cache=kv_cache,
+            kv_modulation=kv_modulation, position_ids=position_ids,
+        )
         hidden_states = hidden_states + attn_out * residual_scale
 
         normed_attn = self.post_attention_layernorm(hidden_states)
@@ -1822,7 +1825,6 @@ class RhenLatentDecisionEngine(nn.Module):
         self.num_heads = config.rhen_num_heads
         self.num_slots = config.rhen_num_slots
         self.ortho_loss_coef = float(config.rhen_ortho_loss_coef)
-        self.halt_threshold = float(config.rhen_halt_confidence_threshold)
 
         # K learnable base latent decision slots (hypotheses bank)
         # D_base ∈ R^{1×K×d_rhen} with Frobenius orthogonality regularization
@@ -2100,7 +2102,7 @@ class RecurrentCoreBlock(nn.Module):
         self._last_rhen_conf = None
 
     def reset_special_parameters(self):
-        """Reset per-sequence state only (SSM memory, Titans memory, Rhen slots and trajectory).
+        """Reset per-sequence state only (SSM memory, Titans memory, cross-loop memory, Rhen slots and trajectory).
 
         No parameter is modified here.
         """
@@ -2108,6 +2110,8 @@ class RecurrentCoreBlock(nn.Module):
             self.ssm_highway.reset_state()
         if self.titans_memory is not None:
             self.titans_memory.reset_state()
+        if self.cross_loop_attn is not None:
+            self.cross_loop_attn.reset_memory()
         if self.rhen is not None:
             self.rhen.reset_state()
 
@@ -2146,6 +2150,8 @@ class RecurrentCoreBlock(nn.Module):
                 self.titans_memory.reset_state()
             if self.ssm_highway is not None:
                 self.ssm_highway.reset_state()
+            if self.cross_loop_attn is not None:
+                self.cross_loop_attn.reset_memory()
 
         if self.step_mod is not None:
             hidden_states = self.step_mod(hidden_states, step_idx)
@@ -2945,11 +2951,6 @@ class EOSModel(PreTrainedModel):
             reasons.append("depth_ids are given")
         if labels is not None:
             reasons.append("labels are given")
-        cfg = self.config
-        if cfg.quantized_kv_cache:
-            reasons.append("quantized_kv_cache uses a different attention module")
-        if cfg.fuse_multiloop_attn:
-            reasons.append("fuse_multiloop_attn uses a different attention module")
         core = self._core_block
         if core.titans_memory is not None:
             reasons.append("Titans memory is enabled")
@@ -3167,7 +3168,13 @@ class EOSModel(PreTrainedModel):
             total_moe_aux_loss = total_moe_aux_loss + aux_loss
 
             if bypass_mask is not None:
-                h_next = torch.where(bypass_mask, h_loop, h_next)
+                # bypass_mask is the router's exit probability [B, S]. Tokens above 0.5 skip
+                # this loop (keep h_loop); the straight-through gate keeps that hard choice in
+                # the forward pass and passes gradients to the router.
+                exit_prob = bypass_mask.to(h_next.dtype)
+                hard = (exit_prob > 0.5).to(h_next.dtype)
+                gate = (hard + exit_prob - exit_prob.detach()).unsqueeze(-1)
+                h_next = gate * h_loop + (1.0 - gate) * h_next
 
             # Rhen-1.0: hold frozen tokens and take a trust-region step.
             if flash_updater is not None:
@@ -4338,9 +4345,24 @@ class EOSModel(PreTrainedModel):
             problems = self.kv_cache_incompatibilities()
             if use_kv_cache and problems:
                 raise NotImplementedError("KV cache is not supported here: " + "; ".join(problems))
-            cached = bool(use_kv_cache) if use_kv_cache is not None else not problems
             if self.speculative_decoder is not None and self.config.enable_speculative_decoding:
-                cached = False  # the self-speculative decoder runs its own verification passes
+                # The self-speculative decoder runs its own draft and verification passes.
+                if use_kv_cache:
+                    raise NotImplementedError(
+                        "use_kv_cache=True is not supported with enable_speculative_decoding=True"
+                    )
+                return self.speculative_decoder(
+                    input_ids,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    repetition_penalty=repetition_penalty,
+                    eos_token_id=eos_token_id,
+                    num_loops=num_loops,
+                    decision_latent=decision_latent,
+                )
+            cached = bool(use_kv_cache) if use_kv_cache is not None else not problems
             generate_fn = self._generate_tokens_cached if cached else self._generate_tokens
             return generate_fn(
                 input_ids,
@@ -4366,6 +4388,24 @@ class EOSModel(PreTrainedModel):
         repetition_penalty: float,
     ) -> torch.Tensor:
         """Pick the next token from last-position logits ([B, V]); shared by both decoders."""
+        next_token_logits = self._process_next_token_logits(
+            next_token_logits, generated, temperature, top_p, top_k, repetition_penalty
+        )
+        if temperature < 1e-4:
+            return torch.argmax(next_token_logits, dim=-1, keepdim=True)
+        probs = F.softmax(next_token_logits, dim=-1)
+        return torch.multinomial(probs, num_samples=1)
+
+    def _process_next_token_logits(
+        self,
+        next_token_logits: torch.Tensor,
+        generated: torch.Tensor,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        repetition_penalty: float,
+    ) -> torch.Tensor:
+        """Logits [B, V] after temperature, repetition penalty, top-k and top-p (filtered entries are -inf)."""
         next_token_logits = next_token_logits / max(temperature, 1e-5)
 
         if repetition_penalty != 1.0:
@@ -4388,10 +4428,7 @@ class EOSModel(PreTrainedModel):
             indices_to_remove = sorted_indices_to_remove.scatter(1, sorted_indices, sorted_indices_to_remove)
             next_token_logits[indices_to_remove] = float('-inf')
 
-        if temperature < 1e-4:
-            return torch.argmax(next_token_logits, dim=-1, keepdim=True)
-        probs = F.softmax(next_token_logits, dim=-1)
-        return torch.multinomial(probs, num_samples=1)
+        return next_token_logits
 
     @torch.no_grad()
     def _generate_tokens_cached(
@@ -4459,14 +4496,6 @@ class EOSModel(PreTrainedModel):
         num_loops: Optional[int] = None,
         decision_latent: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, List[Dict]]:
-        if self.speculative_decoder is not None and self.config.enable_speculative_decoding:
-            generated = self.speculative_decoder(
-                input_ids,
-                max_new_tokens=max_new_tokens,
-                temperature=temperature,
-            )
-            return generated, [{"speculative_decoding": True}]
-
         generated = input_ids.clone()
         gen_stats: List[Dict] = []
 

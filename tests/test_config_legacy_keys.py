@@ -59,6 +59,10 @@ LEGACY = [
     (OrchestratorConfig, "use_fused_recurrent_kernels", False),
     (OrchestratorConfig, "checkpoint_policy", "mla,moera"),
     (OrchestratorConfig, "use_triton", True),
+    # Removed later (M-20): no code read them.
+    (AttentionMLAConfig, "num_key_value_heads", 2),
+    (MoEConfig, "router_type", "sigmoid"),
+    (RhenEngineConfig, "rhen_halt_confidence_threshold", 0.85),
 ]
 LEGACY_VALUES = {key: value for _cls, key, value in LEGACY}
 

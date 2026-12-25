@@ -3,12 +3,23 @@ import logging
 import torch
 from typing import Any
 from rhen.optim.grouped_gemm import GroupedGEMMWrapper, create_grouped_gemm_moe
-from rhen.optim.quantized_kv import QuantizedMultiLatentAttention, create_quantized_mla
 from rhen.optim.checkpoint import CheckpointedRecurrentCore
 from rhen.optim.mup import RecurrentMuP, create_mup_config, apply_mup_init
 from rhen.optim.fused_swiglu import FusedSwiGLUModule, create_fused_swiglu
 
 logger = logging.getLogger(__name__)
+
+# rhen.optim.quantized_kv subclasses rhen.model.MultiLatentAttention, and rhen.model imports
+# this package, so its names are resolved on first access instead of at import time.
+_LAZY_QUANTIZED_KV = ("QuantizedMultiLatentAttention", "create_quantized_mla")
+
+
+def __getattr__(name):
+    if name in _LAZY_QUANTIZED_KV:
+        from rhen.optim import quantized_kv
+
+        return getattr(quantized_kv, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class AdvancedOptimizations:
@@ -57,6 +68,8 @@ class AdvancedOptimizations:
         
         # 3. Quantized KV Cache (for inference)
         if self.config.quantized_kv_cache:
+            from rhen.optim.quantized_kv import create_quantized_mla
+
             self.quantized_mla = create_quantized_mla(
                 config=self.config,
                 dtype=dtype,
