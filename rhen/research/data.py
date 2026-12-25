@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import numbers
 import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
@@ -190,8 +191,9 @@ class DecisionQuestion:
             if not self.options:
                 raise ValueError("multichoice needs at least one option")
             threshold = self.metadata.get("threshold", 0.5)
-            if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
-                raise ValueError(f"multichoice threshold must be a number, got {threshold!r}")
+            # None means "use the model's learned threshold".
+            if threshold is not None and (isinstance(threshold, bool) or not isinstance(threshold, numbers.Real)):
+                raise ValueError(f"multichoice threshold must be a number or null, got {threshold!r}")
             if not isinstance(self.label, list) or any(not 0 <= int(i) < len(self.options) for i in self.label):
                 raise ValueError("multichoice labels are lists of option indices")
             self.label = [int(i) for i in self.label]

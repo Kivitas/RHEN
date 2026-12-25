@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 
+import numpy as np
 import pytest
 import torch
 
@@ -15,6 +16,7 @@ from rhen.config import EOSConfig
 from rhen.model import EOSModel
 from rhen.research import evaluate as research_evaluate
 from rhen.research.calibration import DecisionCalibration
+from rhen.research.data import DecisionExample, DecisionQuestion
 from rhen.research.presets import preset_config
 
 STATE = '{"amount": 5000, "flagged": false}'
@@ -525,3 +527,23 @@ def test_lm_data_still_evaluates(checkpoint, tmp_path):
                             "--lm-data", _corpus(tmp_path / "lm", tokens=64)])
     with open(os.path.join(checkpoint, "eval_report.json"), encoding="utf-8") as fh:
         assert json.load(fh)["lm"]["lm_eval_tokens"] > 0
+
+
+@pytest.mark.parametrize("threshold", [None, np.float32(0.4), np.int64(1), 0.7])
+def test_multichoice_thresholds_training_accepted_still_load(threshold):
+    example = DecisionExample.from_dict({"state": "s", "questions": [{
+        "question": "q", "primitive": "multichoice", "options": ["a"], "label": [0],
+        "metadata": {"threshold": threshold},
+    }]})
+    assert example.questions[0].metadata["threshold"] is threshold
+
+
+def test_null_threshold_row_evaluates(tmp_path):
+    path = tmp_path / "f.jsonl"
+    path.write_text(_row(primitive="multichoice", label=[0], metadata={"threshold": None}), encoding="utf-8")
+    assert rhen_eval.run(["--val", str(path), "--device", "cpu", "-q", "-o", str(tmp_path / "r.json")]) == 0
+
+
+def test_boolean_threshold_is_refused():
+    with pytest.raises(ValueError, match="threshold"):
+        DecisionQuestion("q", ["a"], "multichoice", [0], {"threshold": True})
