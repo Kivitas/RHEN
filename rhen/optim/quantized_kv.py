@@ -113,7 +113,7 @@ class QuantizedKVCache(nn.Module):
         Returns:
             Dequantized tensor in target_dtype
         """
-        if self.quant_dtype == "fp8" and self.fp8_supported or self.quant_dtype == "int8" and self.int8_supported:
+        if (self.quant_dtype == "fp8" and self.fp8_supported) or (self.quant_dtype == "int8" and self.int8_supported):
             return (quantized.to(target_dtype) * scale).to(target_dtype)
         else:
             return quantized.to(target_dtype)
@@ -178,7 +178,7 @@ class QuantizedKVCache(nn.Module):
         quantized_k, quantized_v = quantized_cache
         k_scale, v_scale = scales
         
-        if self.quant_dtype == "fp8" and self.fp8_supported or self.quant_dtype == "int8" and self.int8_supported:
+        if (self.quant_dtype == "fp8" and self.fp8_supported) or (self.quant_dtype == "int8" and self.int8_supported):
             k = (quantized_k.to(target_dtype) * k_scale).to(target_dtype)
             v = (quantized_v.to(target_dtype) * v_scale).to(target_dtype)
         else:

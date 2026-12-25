@@ -17,7 +17,6 @@ Core Primitives:
 
 __version__ = "1.0.0"
 
-# 1. Primitives & Results & High-Level APIs
 from .rhen import (
     ABSTAIN,
     ANSWER,
@@ -53,8 +52,6 @@ from .rhen import (
     get_default_engine,
     reset_default_engine,
 )
-
-# 2. Sequence Packing & Masks
 from .rhen_packer import (
     PackedRhenSequence,
     RhenPacker,
@@ -65,10 +62,7 @@ from .rhen_packer import (
 
 RhenSequencePacker = RhenPacker
 
-# 3. Model & Architecture
 from .adapter import HuggingFaceEncoderAdapter, MockEncoder, RhenEncoderAdapter
-
-# 5. Agent Tools & Cryptographic Action Cards
 from .agent_tools import (
     ActionCard,
     ActionStagingEngine,
@@ -80,23 +74,17 @@ from .agent_tools import (
     canonical_payload_json,
 )
 from .config import EOSConfig, RhenConfig, RhenEngineConfig
-
-# 4. Context Building
 from .context_builder import ContextBuilder
 from .decision_pipeline import (
     DecisionPolicy,
     FeedbackLedger,
     ForecastAwareDecider,
 )
-
-# 13. Predictive Layer & Forecast-Aware Decisions
 from .forecasting import (
     Forecast,
     NaiveQuantileForecaster,
     TimesFMForecaster,
 )
-
-# 6. Conformal Calibration & Meta-Cognition
 from .meta_cognitive_monitor import (
     AdaptiveConformalEngine,
     ConformalPredictionEngine,
@@ -116,8 +104,6 @@ from .model import (
     RhenModel,
     SchemaMutationHead,
 )
-
-# 10. Chunking & Long Context
 from .rhen_chunker import (
     ChunkedRhenState,
     ChunkedSpanPointer,
@@ -125,8 +111,6 @@ from .rhen_chunker import (
     SemanticBoundaryChunker,
     evidential_logsumexp_fuse,
 )
-
-# 9. Cognition Extensions
 from .rhen_cognition import (
     DurationThresholdingHead,
     EvidenceVerificationLattice,
@@ -135,8 +119,6 @@ from .rhen_cognition import (
     OODRegressionGuard,
     RLCDOptimizer,
 )
-
-# 11. Credit Assignment
 from .rhen_credit import (
     CascadeSearch,
     SchemaContrastiveAdvantage,
@@ -144,11 +126,7 @@ from .rhen_credit import (
     TrajectoryGraph,
     search_vs_rl,
 )
-
-# 8. Pillars & Orchestration
 from .rhen_pillars import PillarStack, RhenPillarConfig
-
-# 7. Verification & Out-of-Band Audit
 from .rhen_verify import (
     CheapVerifier,
     GeometrySelectiveClassifier,
@@ -157,8 +135,6 @@ from .rhen_verify import (
     serve_audit_socket,
     verify_sealed_records,
 )
-
-# 12. Tokenizer
 from .tokenizer import (
     RHEN_SPECIAL_TOKENS,
     EOSTokenizer,
