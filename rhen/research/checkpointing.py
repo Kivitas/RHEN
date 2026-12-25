@@ -335,13 +335,16 @@ def load_checkpoint(
 
 def load_model_from_checkpoint(path: str, device: Optional[torch.device] = None):
     """Rebuild an ``EOSModel`` from a checkpoint directory (for evaluation and inference)."""
-    from config import EOSConfig
+    from config import EOSConfig, _pop_removed_legacy_keys
     from model import EOSModel
 
     with open(os.path.join(path, "model_config.json"), encoding="utf-8") as fh:
         cfg_dict = json.load(fh)
     for key in ("model_type", "transformers_version", "architectures"):
         cfg_dict.pop(key, None)
+    # Older checkpoints may carry removed no-op keys; drop them here with checkpoint
+    # wording, so EOSConfig does not tell the user to edit code they did not write.
+    _pop_removed_legacy_keys("EOSConfig", cfg_dict, saved_at=path)
     config = EOSConfig(**cfg_dict)
     model = EOSModel(config)
     load_model_weights(model, path)
