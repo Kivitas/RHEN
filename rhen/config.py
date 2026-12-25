@@ -51,8 +51,8 @@ except ImportError:
 # checkpoints written earlier may still carry them, so every constructor below accepts them,
 # drops them, and emits one FutureWarning per call that names the keys. FutureWarning is
 # shown under Python's default warning filters, unlike DeprecationWarning, which is hidden
-# for library callers. Reading these attributes directly (e.g. cfg.use_triton) raises
-# AttributeError.
+# for library callers. Reading the 21 attributes (e.g. cfg.use_triton) raises AttributeError;
+# the last three stay readable for one more release with a FutureWarning.
 # ---------------------------------------------------------------------------
 _REMOVED_LEGACY_KEYS = (
     # RecurrentLoopConfig
