@@ -330,6 +330,7 @@ def _check_max_card_age(value: Any) -> Optional[float]:
 #     "conformal_set": dict | None,       # e.g. {"is_singleton", "set_size", "calibrated",
 #                                         #       "prediction_set", ...}
 #     "free_energy": float | None,
+#     "risk_tier_inferred": bool,         # set by the engine at staging, never by the caller
 #     ...                                 # further canonical-JSON keys from the caller
 #   }
 #
@@ -389,11 +390,12 @@ def _derive_decision_certificate(decision_result: Any, metadata: Dict[str, Any])
     if decision_result is not None and not isinstance(decision_result, (int, float, str, bytes)):
         try:
             flag = _field(decision_result, "should_abstain")
-        except Exception as exc:  # the result's own gate failed: fail closed
+            flagged = flag is not None and bool(flag)
+        except Exception as exc:  # the gate failed or the flag is not a truth value: fail closed
             abstained = True
             reasons.append(f"abstention status could not be determined: {type(exc).__name__}")
         else:
-            if flag is not None and bool(flag):
+            if flagged:
                 abstained = True
 
     if free_energy is None:
@@ -1150,13 +1152,19 @@ class ActionStagingEngine:
         already staged. Raises TypeError for a payload or certificate that is not canonical
         JSON data.
         """
+        if isinstance(decision_result, ActionCard):
+            with self._lock:
+                return self._stage_existing_card(decision_result, decision_certificate)
+        # Build and sign the card WITHOUT the engine lock: reading the decision result (e.g.
+        # its ``should_abstain`` property) may run model-side code. Only the commit is locked.
+        card = self._build_new_card(
+            decision_result, action_type, payload, title, persona, risk_tier,
+            required_permissions, metadata, decision_certificate,
+        )
         with self._lock:
-            return self._stage_locked(
-                decision_result, action_type, payload, title, persona, risk_tier,
-                required_permissions, metadata, decision_certificate,
-            )
+            return self._commit_new_card(card)
 
-    def _stage_locked(
+    def _build_new_card(
         self,
         decision_result: Any,
         action_type: str,
@@ -1168,9 +1176,6 @@ class ActionStagingEngine:
         metadata: Optional[Dict[str, Any]],
         decision_certificate: Optional[Dict[str, Any]],
     ) -> ActionCard:
-        if isinstance(decision_result, ActionCard):
-            return self._stage_existing_card(decision_result, decision_certificate)
-
         if action_type not in ACTION_TYPES:
             raise ValueError(f"action_type must be one of {ACTION_TYPES} (case-sensitive), got {action_type!r}")
         if risk_tier is not None and risk_tier not in RISK_TIERS:
@@ -1205,7 +1210,10 @@ class ActionStagingEngine:
         if not isinstance(title, str):
             raise TypeError("title must be a string")
 
-        # Infer risk tier based on action_type and confidence if not specified
+        # Infer risk tier based on action_type and confidence if not specified. Whether the
+        # tier was inferred is signed into the certificate (it gates the ENG-43 exemption);
+        # the engine sets it, never the caller.
+        certificate["risk_tier_inferred"] = risk_tier is None
         if risk_tier is None:
             if action_type in ("notify", "query", "stage"):
                 risk_tier = "low"
@@ -1235,7 +1243,7 @@ class ActionStagingEngine:
             decision_certificate=certificate,
         )
         self.sign_action(card)
-        return self._commit_new_card(card)
+        return card
 
     def _check_new_id(self, card_id: Any) -> None:
         if not isinstance(card_id, str) or not card_id:
@@ -1275,6 +1283,7 @@ class ActionStagingEngine:
                     raise ValueError("card already carries a decision certificate; do not pass another")
                 explicit = card.decision_certificate
             card.decision_certificate = build_decision_certificate(None, card.metadata, explicit)
+            card.decision_certificate["risk_tier_inferred"] = False  # the caller chose the tier
             self.sign_action(card)
         card.status = "staged"
         card.execution_result = None
@@ -1305,8 +1314,9 @@ class ActionStagingEngine:
 
         Every card must be fresh (see ``max_card_age_s``), not already executed, and its
         signed decision certificate must not record an abstention ("Decision Abstention
-        Gate"; ``escalate`` cards are exempt, since escalating is the right response to an
-        abstention). ``escalate`` cards below the critical tier are not confidence-gated.
+        Gate", whatever the action type). ``escalate`` cards whose tier ``stage_action``
+        inferred (recorded as ``risk_tier_inferred`` in the signed certificate) are not
+        confidence-gated; an explicitly requested tier keeps its floor.
 
         Critical cards also need dual custody, a BFT quorum, confidence >= 0.95 and a signed
         (v3) decision certificate whose conformal set is a singleton and is not marked
@@ -1359,8 +1369,15 @@ class ActionStagingEngine:
 
         # 2. Confidence threshold for the tier. An unknown tier has no floor and fails.
         threshold = self.RISK_CONFIDENCE_THRESHOLDS.get(card.risk_tier)
-        # Escalation below the critical tier is exempt: low confidence is the reason to escalate.
-        escalation_exempt = card.action_type == "escalate" and card.risk_tier in ("low", "medium", "high")
+        # ENG-43: an escalation whose tier the engine INFERRED (signed in the certificate) is
+        # exempt: low confidence is the reason to escalate. A caller-requested tier keeps its floor.
+        certificate = card.decision_certificate
+        escalation_exempt = (
+            card.action_type == "escalate"
+            and card.risk_tier in ("low", "medium", "high")
+            and isinstance(certificate, dict)
+            and certificate.get("risk_tier_inferred") is True
+        )
         confidence_finite = _is_number(card.confidence) and math.isfinite(card.confidence)
         confidence_ok = (
             threshold is not None
@@ -1373,8 +1390,8 @@ class ActionStagingEngine:
             confidence_msg = "Confidence is not numeric"
         elif confidence_ok and escalation_exempt:
             confidence_msg = (
-                f"Escalation at confidence {card.confidence*100:.1f}% is not confidence-gated "
-                f"below the critical tier"
+                f"Escalation at confidence {card.confidence*100:.1f}% with an inferred tier "
+                f"is not confidence-gated"
             )
         elif confidence_ok:
             confidence_msg = f"Confidence {card.confidence*100:.1f}% meets threshold {threshold*100:.1f}%"
@@ -1506,8 +1523,6 @@ class ActionStagingEngine:
             return True, "Decision did not abstain"
         reasons = certificate.get("abstention_reasons")
         detail = f" ({', '.join(map(str, reasons))})" if isinstance(reasons, list) and reasons else ""
-        if card.action_type == "escalate":
-            return True, f"Decision abstained{detail}; escalation is the permitted response"
         if abstained is True:
             return False, f"Decision abstained{detail}; an abstained decision cannot be executed"
         return False, "Decision certificate has no valid abstention marker"
@@ -1689,7 +1704,9 @@ class ActionStagingEngine:
 
         Preflight verification is re-run on every execution, so a card changed after approval
         is refused. ``bypass_verification=True`` skips that re-run and is recorded in the card's
-        metadata. ``granted_permissions`` narrows the grant for this card (as in
+        metadata; it also skips every preflight check, including the freshness and abstention
+        gates (replay is still enforced: an already executed id is refused regardless).
+        ``granted_permissions`` narrows the grant for this card (as in
         ``preflight_verification``; an earlier narrowed grant always applies).
         ``require_approval=True`` raises PermissionError, leaving the card staged, unless the
         card passed preflight for its current signature.
