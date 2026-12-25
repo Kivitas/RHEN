@@ -39,7 +39,6 @@ def _tiny(**overrides) -> EOSConfig:
         hidden_size=32,
         intermediate_size=64,
         num_attention_heads=4,
-        num_key_value_heads=2,
         head_dim=8,
         kv_lora_rank=8,
         q_lora_rank=16,

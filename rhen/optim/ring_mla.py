@@ -196,11 +196,8 @@ class RingMLA(nn.Module):
         """
         Compute attention with ring-distributed KV latents.
         
-        Implements the full Ring-MLA pattern:
-        1. Gather compressed latents from all ranks
-        2. Decompress locally
-        3. Apply KV_b projection
-        4. Compute attention with all gathered context
+        Only the single-process path (``world_size == 1``) is implemented; with more ranks
+        this raises ``NotImplementedError``.
         
         Args:
             q: Query tensor [B, H, S, D]
@@ -230,45 +227,21 @@ class RingMLA(nn.Module):
             q, k_rope = apply_rotary_pos_emb(q, k_rope, cos, sin)
             k = k_unrope + k_rope
             
-            # Standard SDPA
+            # Standard SDPA. An explicit (packed) mask already carries the causal structure;
+            # SDPA refuses attn_mask together with is_causal=True.
             attn_out = F.scaled_dot_product_attention(
-                q, k, v, attn_mask=attention_mask, dropout_p=0.0, is_causal=True
+                q, k, v, attn_mask=attention_mask, dropout_p=0.0, is_causal=attention_mask is None
             )
             return attn_out.transpose(1, 2).contiguous().view(B, S, H * D)
-        
-        # Multi-GPU: gather latents from all ranks
-        all_latents = self.gather_kv_latents(kv_latents)
-        
-        # Concatenate all latents along sequence dimension
-        # [world_size, B, S, kv_lora_rank] -> [B, world_size * S, kv_lora_rank]
-        all_latents = all_latents.permute(1, 0, 2, 3).reshape(B, -1, self.kv_lora_rank)
-        
-        # Apply KV_b projection on all gathered latents
-        kv_expanded = kv_b_proj(all_latents).view(
-            B, -1, self.num_heads, self.head_dim * 2
+
+        # The multi-process path was not correct: it attended without a causal mask (future
+        # tokens leaked), reused the local k_rope and RoPE table for every rank's keys, and
+        # routed the local latents through an untrained compress/decompress bottleneck. It
+        # fails closed until a real implementation exists.
+        raise NotImplementedError(
+            "Ring-MLA across multiple processes is not implemented correctly (no causal mask, "
+            "wrong RoPE for remote chunks); run with world_size == 1"
         )
-        k_unrope, v = torch.chunk(kv_expanded, 2, dim=-1)
-        k_unrope = k_unrope.transpose(1, 2)
-        v = v.transpose(1, 2)
-        
-        # Expand k_rope to match new sequence length
-        k_rope_expanded = k_rope.repeat(1, 1, self.world_size, 1)
-        
-        # Apply RoPE
-        from rhen.optim.quantized_kv import apply_rotary_pos_emb
-        cos_expanded = cos.repeat(1, 1, self.world_size, 1) if cos.ndim == 4 else cos.repeat(self.world_size, 1)
-        sin_expanded = sin.repeat(1, 1, self.world_size, 1) if sin.ndim == 4 else sin.repeat(self.world_size, 1)
-        q, k_rope = apply_rotary_pos_emb(q, k_rope_expanded, cos_expanded, sin_expanded)
-        k = k_unrope + k_rope
-        
-        # Causal attention over the full gathered sequence
-        attn_out = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=attention_mask, dropout_p=0.0, is_causal=False
-        )
-        
-        # Take only the local portion of output
-        attn_out = attn_out[:, :, :S, :]
-        return attn_out.transpose(1, 2).contiguous().view(B, S, H * D)
 
 
 class RingMLAAttention(nn.Module):
@@ -323,8 +296,24 @@ class RingMLAAttention(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
+        kv_cache=None,
+        kv_modulation: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Forward pass with Ring-MLA attention."""
+        """Forward pass with Ring-MLA attention.
+
+        Accepts the ``MultiLatentAttention`` keywords so a caller gets a clear error instead
+        of a TypeError; a KV cache, Rhen KV modulation and packed position ids are not
+        supported. ``EOSConfig`` rejects ``fuse_multiloop_attn=True``, so the model never
+        builds this module.
+        """
+        unsupported = [
+            name for name, value in (
+                ("kv_cache", kv_cache), ("kv_modulation", kv_modulation), ("position_ids", position_ids)
+            ) if value is not None
+        ]
+        if unsupported:
+            raise NotImplementedError(f"RingMLAAttention does not support {', '.join(unsupported)}")
         batch_size, seq_len, _ = hidden_states.shape
         
         # Query computation

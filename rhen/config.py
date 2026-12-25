@@ -45,12 +45,14 @@ except ImportError:
 
 
 # ---------------------------------------------------------------------------
-# Removed no-op keys. These 21 knobs were DEPRECATED no-ops that no code read, and they
-# were removed in the release after 1.0.0. Configs and saved checkpoints written earlier
-# may still carry them, so every constructor below accepts them, drops them, and emits one
-# FutureWarning per call that names the keys. FutureWarning is shown under Python's default
-# warning filters, unlike DeprecationWarning, which is hidden for library callers.
-# Reading these attributes directly (e.g. cfg.use_triton) raises AttributeError.
+# Removed no-op keys. The first 21 knobs were DEPRECATED no-ops that no code read, and they
+# were removed in the release after 1.0.0; the last three (num_key_value_heads, router_type,
+# rhen_halt_confidence_threshold) were removed later for the same reason. Configs and saved
+# checkpoints written earlier may still carry them, so every constructor below accepts them,
+# drops them, and emits one FutureWarning per call that names the keys. FutureWarning is
+# shown under Python's default warning filters, unlike DeprecationWarning, which is hidden
+# for library callers. Reading these attributes directly (e.g. cfg.use_triton) raises
+# AttributeError.
 # ---------------------------------------------------------------------------
 _REMOVED_LEGACY_KEYS = (
     # RecurrentLoopConfig
@@ -79,6 +81,11 @@ _REMOVED_LEGACY_KEYS = (
     "use_fused_recurrent_kernels",
     "checkpoint_policy",
     "use_triton",
+    # Removed later: MLA has no grouped KV heads, the MoE routers are sigmoid-only, and no
+    # code read the Rhen halt threshold.
+    "num_key_value_heads",          # AttentionMLAConfig
+    "router_type",                  # MoEConfig
+    "rhen_halt_confidence_threshold",  # RhenEngineConfig
 )
 
 
@@ -122,7 +129,7 @@ class RecurrentLoopConfig:
     enable_ssm_highway: bool = True   # 1D state-space memory channel across loops
     ssm_state_dim: int = 64
     use_step_modulation: bool = True  # FiLM step modulation per loop iteration
-    fuse_multiloop_attn: bool = False
+    fuse_multiloop_attn: bool = False  # Ring-MLA; rejected by EOSConfig (needs torch.distributed)
     enable_cross_loop_attention: bool = False
     cross_loop_memory_dim: int = 32
     enable_loop_bypass: bool = False
@@ -139,7 +146,6 @@ class MoEConfig:
     num_experts: int = 4              # 4 SwiGLU FFN experts (legacy mode)
     num_experts_per_tok: int = 2      # Top-2 routing per token
     moe_aux_loss_coef: float = 0.01
-    router_type: str = "sigmoid"
     router_z_loss_coef: float = 0.001
     use_shared_expert_moe: bool = True   # invariant shared expert + fine-grained routed
     num_shared_experts: int = 1
@@ -147,8 +153,8 @@ class MoEConfig:
     num_active_routed: int = 2        # active routed experts per token (Top-2 of 8)
     use_aux_free_balancing: bool = True  # aux-loss-free congestion-bias balancing
     aux_free_balance_rate: float = 0.001
-    moe_intermediate_size: Optional[int] = None  # falls back to intermediate_size
-    enable_grouped_gemm: bool = True
+    moe_intermediate_size: Optional[int] = None  # per-expert FFN width; falls back to intermediate_size
+    enable_grouped_gemm: bool = True  # only used with use_moe=True and use_shared_expert_moe=False
 
 
 @dataclass
@@ -156,7 +162,6 @@ class AttentionMLAConfig:
     """Multi-Latent / differential attention and attention kernels."""
 
     num_attention_heads: int = 8
-    num_key_value_heads: int = 2      # GQA/MLA head ratio
     head_dim: Optional[int] = None    # falls back to hidden_size // num_attention_heads
     kv_lora_rank: int = 140           # MLA latent KV compression rank
     q_lora_rank: int = 280            # MLA latent query compression rank
@@ -170,8 +175,8 @@ class AttentionMLAConfig:
     # Dual subspace noise-canceling attention. None follows use_diff_mla; an explicit bool wins.
     use_differential_attention: Optional[bool] = None
     diff_attn_learnable_lambda: bool = True
-    quantized_kv_cache: bool = False
-    kv_quant_dtype: str = "fp8"
+    quantized_kv_cache: bool = False  # store the decoding cache's latents as int8/fp8
+    kv_quant_dtype: str = "fp8"       # "fp8" or "int8"
     ring_size: int = 2
     use_qkv_bias: bool = True
     interleave_swa: bool = True
@@ -224,7 +229,6 @@ class RhenEngineConfig:
     rhen_hidden_dim: int = 256
     rhen_pointer_rank: int = 128
     rhen_ortho_loss_coef: float = 0.01
-    rhen_halt_confidence_threshold: float = 0.85
     rhen_enable_kv_modulation: bool = True
     rhen_enable_meta_cognitive: bool = True          # live: gates MetaCognitiveMonitor self-correction flags
     isolate_branch_options: bool = False             # isolate intra-branch options via attention mask & RoPE reset
@@ -273,8 +277,8 @@ class OrchestratorConfig:
     mup_base_hidden: int = 1024
     mup_base_loops: int = 16
     enable_speculative_decoding: bool = False
-    draft_loops: int = 2
-    max_draft_tokens: int = 4
+    draft_loops: int = 2                # loops of the draft pass
+    max_draft_tokens: int = 4           # tokens drafted per verification pass
     lr_scale_factor: float = 1.0
 
 
@@ -293,6 +297,9 @@ for _group_cls in (
 del _group_cls
 
 
+#: Storage dtypes accepted for ``kv_quant_dtype`` (with ``quantized_kv_cache=True``).
+KV_QUANT_DTYPES = ("fp8", "int8")
+
 #: Supported reasoning effort levels for fast vs. deep thinking configs.
 EFFORT_LEVELS = ("low", "medium", "high")
 
@@ -309,7 +316,6 @@ _EFFORT_PRESETS = {
         thinking_budget_min_loops=1,
         thinking_budget_max_loops=1,
         num_attention_heads=4,
-        num_key_value_heads=2,
         kv_lora_rank=32,
         q_lora_rank=64,
         rhen_hidden_dim=64,
@@ -329,7 +335,6 @@ _EFFORT_PRESETS = {
         thinking_budget_min_loops=2,
         thinking_budget_max_loops=4,
         num_attention_heads=4,
-        num_key_value_heads=2,
         kv_lora_rank=64,
         q_lora_rank=128,
         rhen_hidden_dim=128,
@@ -430,7 +435,6 @@ class EOSConfig(PretrainedConfig):
         num_post_layers: Optional[int] = None,
         max_recurrent_loops: Optional[int] = None,  # Effective Depth: 1 + (4 * 12) + 1 = 50 layers!
         num_attention_heads: Optional[int] = None,
-        num_key_value_heads: Optional[int] = None,   # GQA/MLA head ratio
         head_dim: Optional[int] = None,
         kv_lora_rank: Optional[int] = None,          # MLA Latent KV compression rank
         q_lora_rank: Optional[int] = None,           # MLA Latent Query compression rank
@@ -493,7 +497,6 @@ class EOSConfig(PretrainedConfig):
         # Sequence parallelism & execution
         ring_size: Optional[int] = None,
         max_draft_tokens: Optional[int] = None,
-        router_type: Optional[str] = None,
         lr_scale_factor: Optional[float] = None,
 
         # Architectural enhancements
@@ -569,7 +572,6 @@ class EOSConfig(PretrainedConfig):
         rhen_hidden_dim: Optional[int] = None,
         rhen_pointer_rank: Optional[int] = None,
         rhen_ortho_loss_coef: Optional[float] = None,
-        rhen_halt_confidence_threshold: Optional[float] = None,
         rhen_enable_kv_modulation: Optional[bool] = None,
         rhen_enable_meta_cognitive: Optional[bool] = None,
 
@@ -626,7 +628,6 @@ class EOSConfig(PretrainedConfig):
             num_experts=num_experts,
             num_experts_per_tok=num_experts_per_tok,
             moe_aux_loss_coef=moe_aux_loss_coef,
-            router_type=router_type,
             router_z_loss_coef=router_z_loss_coef,
             use_shared_expert_moe=use_shared_expert_moe,
             num_shared_experts=num_shared_experts,
@@ -639,7 +640,6 @@ class EOSConfig(PretrainedConfig):
         )))
         attention_g = AttentionMLAConfig(**_merge_group(attention_g, dict(
             num_attention_heads=num_attention_heads,
-            num_key_value_heads=num_key_value_heads,
             head_dim=head_dim,
             kv_lora_rank=kv_lora_rank,
             q_lora_rank=q_lora_rank,
@@ -693,7 +693,6 @@ class EOSConfig(PretrainedConfig):
             rhen_hidden_dim=rhen_hidden_dim,
             rhen_pointer_rank=rhen_pointer_rank,
             rhen_ortho_loss_coef=rhen_ortho_loss_coef,
-            rhen_halt_confidence_threshold=rhen_halt_confidence_threshold,
             rhen_enable_kv_modulation=rhen_enable_kv_modulation,
             rhen_enable_meta_cognitive=rhen_enable_meta_cognitive,
             isolate_branch_options=isolate_branch_options,
@@ -775,7 +774,6 @@ class EOSConfig(PretrainedConfig):
         self.num_experts = moe_g.num_experts
         self.num_experts_per_tok = min(moe_g.num_experts_per_tok, moe_g.num_experts)
         self.moe_aux_loss_coef = moe_g.moe_aux_loss_coef
-        self.router_type = moe_g.router_type
         self.router_z_loss_coef = moe_g.router_z_loss_coef
         self.use_shared_expert_moe = moe_g.use_shared_expert_moe
         self.num_shared_experts = moe_g.num_shared_experts
@@ -788,7 +786,6 @@ class EOSConfig(PretrainedConfig):
 
         # ---- Flatten: AttentionMLAConfig ------------------------------------
         self.num_attention_heads = attention_g.num_attention_heads
-        self.num_key_value_heads = attention_g.num_key_value_heads
         self.head_dim = attention_g.head_dim or (hidden_size // attention_g.num_attention_heads)
         self.kv_lora_rank = attention_g.kv_lora_rank
         self.q_lora_rank = attention_g.q_lora_rank
@@ -889,8 +886,42 @@ class EOSConfig(PretrainedConfig):
         self.max_draft_tokens = orchestrator_g.max_draft_tokens
         self.lr_scale_factor = orchestrator_g.lr_scale_factor
 
+        self._validate_experimental_flags()
+
         if hasattr(super(), "__init__"):
             super().__init__(**kwargs)
+
+    def _validate_experimental_flags(self) -> None:
+        """Reject flags that cannot run correctly, and invalid values of the knobs they use.
+
+        Every optional feature either runs end to end on CPU (construct, forward, backward,
+        ``evaluate_rhen``, ``generate``) or is refused here with a clear error.
+        """
+        if self.fuse_multiloop_attn:
+            raise ValueError(
+                "fuse_multiloop_attn=True (Ring-MLA attention) is not supported: its multi-GPU "
+                "path needs torch.distributed and is not causal, and its single-process path "
+                "is plain MLA without the differential attention, sliding window, Rhen KV "
+                "modulation and KV cache of MultiLatentAttention. Leave fuse_multiloop_attn=False."
+            )
+        if self.quantized_kv_cache and self.kv_quant_dtype not in KV_QUANT_DTYPES:
+            raise ValueError(
+                f"kv_quant_dtype must be one of {KV_QUANT_DTYPES} when quantized_kv_cache=True, "
+                f"got {self.kv_quant_dtype!r}"
+            )
+        if self.enable_speculative_decoding:
+            for name in ("draft_loops", "max_draft_tokens"):
+                value = getattr(self, name)
+                if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                    raise ValueError(
+                        f"{name} must be an int >= 1 when enable_speculative_decoding=True, got {value!r}"
+                    )
+        if self.use_moe and not self.use_shared_expert_moe:
+            if self.num_experts < 1 or self.num_experts_per_tok < 1:
+                raise ValueError(
+                    "use_moe=True needs num_experts >= 1 and num_experts_per_tok >= 1, got "
+                    f"num_experts={self.num_experts}, num_experts_per_tok={self.num_experts_per_tok}"
+                )
 
     # -------------------------------------------------------------------------
     # Read-only group snapshots. These are properties (never instance state)

@@ -46,7 +46,6 @@ def _historical_flat_defaults() -> dict:
         "num_post_layers": 1,
         "max_recurrent_loops": 12,
         "num_attention_heads": 8,
-        "num_key_value_heads": 2,
         "head_dim": 70,
         "kv_lora_rank": 140,
         "q_lora_rank": 280,
@@ -98,7 +97,6 @@ def _historical_flat_defaults() -> dict:
         "fuse_multiloop_attn": False,
         "ring_size": 2,
         "max_draft_tokens": 4,
-        "router_type": "sigmoid",
         "lr_scale_factor": 1.0,
         "attn_logit_softcapping": 0.0,  # B1: 0.0 keeps the fast SDPA path
         "final_logit_softcapping": 30.0,
@@ -156,7 +154,6 @@ def _historical_flat_defaults() -> dict:
         "rhen_hidden_dim": 256,
         "rhen_pointer_rank": 128,
         "rhen_ortho_loss_coef": 0.01,
-        "rhen_halt_confidence_threshold": 0.85,
         "rhen_enable_kv_modulation": True,
         "rhen_enable_meta_cognitive": True,
     }

@@ -1,9 +1,11 @@
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-from typing import Optional, Tuple, Union
-import math
+from typing import Optional, Tuple
 import warnings
+
+# Imported at module level: rhen.model imports this module lazily (in TransformerLayer), and
+# rhen.optim exports QuantizedMultiLatentAttention lazily, so there is no import cycle.
+from rhen.model import MultiLatentAttention
 
 class QuantizedKVCache(nn.Module):
     """
@@ -40,8 +42,10 @@ class QuantizedKVCache(nn.Module):
         self.register_buffer("v_scale", torch.tensor(1.0, device=self.device))
         
         # Check quantization support
-        self.fp8_supported = hasattr(torch, 'float8_e4m3fn') and torch.cuda.is_available()
-        self.int8_supported = torch.cuda.is_available()  # INT8 is widely supported
+        # int8 tensors and float8_e4m3fn casts both work on CPU; only a torch without the
+        # float8 dtype lacks fp8.
+        self.fp8_supported = hasattr(torch, 'float8_e4m3fn')
+        self.int8_supported = True
         
         if quant_dtype == "fp8" and not self.fp8_supported:
             warnings.warn(
@@ -186,182 +190,100 @@ class QuantizedKVCache(nn.Module):
         return k, v
 
 
-class QuantizedMultiLatentAttention(nn.Module):
+def _quant_max(quant_dtype: str) -> float:
+    return 448.0 if quant_dtype == "fp8" else 127.0
+
+
+def _storage_dtype(quant_dtype: str) -> torch.dtype:
+    if quant_dtype == "fp8":
+        return torch.float8_e4m3fn
+    return torch.int8
+
+
+def quantize_per_token(x: torch.Tensor, quant_dtype: str) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Quantize ``x`` [..., D] with one scale per row (per cached position).
+
+    Returns ``(values, scale)`` with ``values`` in int8 / float8_e4m3fn and ``scale``
+    [..., 1] in float32. Rows are independent, so positions cached earlier are never
+    re-quantized when new ones are appended.
     """
-    Multi-Latent Attention with quantized KV cache support.
-    
-    Extends the standard MLA with optional FP8/INT8 KV cache quantization
-    for inference memory savings.
+    if quant_dtype not in ("fp8", "int8"):
+        raise ValueError(f"quant_dtype must be 'fp8' or 'int8', got {quant_dtype!r}")
+    x32 = x.detach().to(torch.float32)
+    scale = (x32.abs().amax(dim=-1, keepdim=True) / _quant_max(quant_dtype)).clamp(min=1e-8)
+    scaled = x32 / scale
+    if quant_dtype == "int8":
+        values = torch.round(scaled).clamp(-127, 127).to(torch.int8)
+    else:
+        values = scaled.clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return values, scale
+
+
+def dequantize_per_token(values: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Inverse of ``quantize_per_token``."""
+    return (values.to(torch.float32) * scale).to(dtype)
+
+
+class QuantizedMultiLatentAttention(MultiLatentAttention):
+    """``MultiLatentAttention`` whose decoding cache is stored quantized (int8 or fp8).
+
+    Parameters, training and uncached forward passes are exactly those of
+    ``MultiLatentAttention`` (differential attention, sliding window, Rhen KV modulation,
+    packed position ids), so checkpoints load into either class. Only the KV cache differs:
+    each cached ``kv_latent`` and ``k_rope`` row is stored as int8 / float8_e4m3fn with one
+    float32 scale per position, which cuts the cache to about a quarter of its fp32 size.
+    The tokens of the current call attend to their own keys at full precision; earlier
+    positions are read back dequantized.
+
+    A cache entry is ``(latent_values, latent_scale, rope_values, rope_scale)``; the empty
+    entry ``(None, None)`` that ``EOSKVCache`` starts with is accepted.
     """
-    
-    def __init__(self, config):
-        super().__init__()
-        self.config = config
-        self.hidden_size = config.hidden_size
-        self.num_heads = config.num_attention_heads
-        self.head_dim = config.head_dim
-        self.kv_lora_rank = config.kv_lora_rank
-        self.q_lora_rank = config.q_lora_rank
-        
-        # Projections
-        self.q_a_proj = nn.Linear(self.hidden_size, self.q_lora_rank, bias=False)
-        self.q_a_layernorm = RMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
-        self.q_b_proj = nn.Linear(self.q_lora_rank, self.num_heads * self.head_dim, bias=False)
-        
-        self.kv_a_proj_with_mqa = nn.Linear(
-            self.hidden_size, 
-            self.kv_lora_rank + self.head_dim, 
-            bias=False
-        )
-        self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, eps=config.rms_norm_eps)
-        self.kv_b_proj = nn.Linear(
-            self.kv_lora_rank, 
-            self.num_heads * (self.head_dim + self.head_dim), 
-            bias=False
-        )
-        
-        self.o_proj = nn.Linear(self.num_heads * self.head_dim, self.hidden_size, bias=False)
-        self.o_proj._residual_out = True
-        
-        self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps) if config.use_qk_norm else None
-        self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps) if config.use_qk_norm else None
-        
-        # Quantized KV cache
-        self.use_quantized_kv = config.quantized_kv_cache
-        if self.use_quantized_kv:
-            self.kv_quantizer = QuantizedKVCache(
-                kv_lora_rank=config.kv_lora_rank,
-                num_heads=config.num_attention_heads,
-                head_dim=config.head_dim,
-                quant_dtype=config.kv_quant_dtype,
+
+    def __init__(self, config, layer_idx: int = 0):
+        super().__init__(config, layer_idx=layer_idx)
+        self.quant_dtype = str(getattr(config, "kv_quant_dtype", "fp8"))
+        if self.quant_dtype not in ("fp8", "int8"):
+            raise ValueError(f"kv_quant_dtype must be 'fp8' or 'int8', got {self.quant_dtype!r}")
+
+    def _dequantize_entry(self, entry, dtype: torch.dtype):
+        if entry is None or entry[0] is None:
+            return entry, None
+        if len(entry) != 4:
+            raise ValueError(
+                "QuantizedMultiLatentAttention expects a quantized cache entry "
+                f"(latent, latent_scale, rope, rope_scale), got {len(entry)} items"
             )
-        else:
-            self.kv_quantizer = None
-    
-    def _attention(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        attention_mask: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """Standard attention computation with optional SDPA."""
-        target_dtype = q.dtype
-        if k.dtype != target_dtype:
-            k = k.to(target_dtype)
-        if v.dtype != target_dtype:
-            v = v.to(target_dtype)
-        
-        can_sdpa = (
-            self.config.use_sdpa
-            and attention_mask is None
-            and q.shape[2] == k.shape[2]
-        )
-        
-        if can_sdpa:
-            return F.scaled_dot_product_attention(
-                q, k, v, attn_mask=None, dropout_p=0.0, is_causal=True
-            )
-        
-        scores = torch.matmul(q, k.transpose(-1, -2)) / math.sqrt(self.head_dim)
-        seq_len = q.shape[2]
-        kv_len = k.shape[2]
-        
-        if attention_mask is None:
-            causal = torch.full((seq_len, kv_len), float("-inf"), device=q.device)
-            causal = torch.triu(causal, diagonal=kv_len - seq_len + 1)
-            attention_mask = causal.unsqueeze(0).unsqueeze(0)
-        
-        scores = scores + attention_mask
-        attn_weights = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
-        return torch.matmul(attn_weights, v)
-    
+        lat_q, lat_s, rope_q, rope_s = entry
+        plain = (dequantize_per_token(lat_q, lat_s, dtype), dequantize_per_token(rope_q, rope_s, dtype))
+        return plain, entry
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
-        kv_cache: Optional[Union[
-            Tuple[torch.Tensor, torch.Tensor],  # Standard cache
-            Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]  # Quantized cache
-        ]] = None,
-        is_inference: bool = False,
-    ) -> Tuple[torch.Tensor, Optional[Union[
-        Tuple[torch.Tensor, torch.Tensor],
-        Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]
-    ]]]:
-        batch_size, seq_len, _ = hidden_states.shape
-        
-        # Query computation
-        q_latent = self.q_a_layernorm(self.q_a_proj(hidden_states))
-        q = self.q_b_proj(q_latent).view(
-            batch_size, seq_len, self.num_heads, self.head_dim
-        ).transpose(1, 2)
-        
-        # Key-Value computation (compressed)
-        kv_compressed = self.kv_a_proj_with_mqa(hidden_states)
-        kv_latent, k_rope = torch.split(
-            kv_compressed, 
-            [self.kv_lora_rank, self.head_dim], 
-            dim=-1
+        kv_cache=None,
+        kv_modulation: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.Tensor] = None,
+    ):
+        seq_len = hidden_states.shape[1]
+        plain_cache, stored = self._dequantize_entry(kv_cache, hidden_states.dtype)
+        output, new_cache = super().forward(
+            hidden_states, cos, sin, attention_mask=attention_mask, kv_cache=plain_cache,
+            kv_modulation=kv_modulation, position_ids=position_ids,
         )
-        kv_latent = self.kv_a_layernorm(kv_latent)
-        
-        kv_expanded = self.kv_b_proj(kv_latent).view(
-            batch_size, seq_len, self.num_heads, self.head_dim * 2
-        )
-        k_unrope, v = torch.chunk(kv_expanded, 2, dim=-1)
-        
-        k_unrope = k_unrope.transpose(1, 2)
-        v = v.transpose(1, 2)
-        k_rope = k_rope.unsqueeze(1).repeat(1, self.num_heads, 1, 1)
-        
-        if self.q_norm is not None:
-            q = self.q_norm(q)
-            k_unrope = self.k_norm(k_unrope)
-        
-        # Apply rotary embeddings
-        q, k_rope = apply_rotary_pos_emb(q, k_rope, cos, sin)
-        k = k_unrope + k_rope
-        
-        # Handle KV cache (quantized or standard)
-        new_kv_cache = None
-        if kv_cache is not None:
-            if self.use_quantized_kv and is_inference and isinstance(kv_cache[0], tuple):
-                # Dequantize cached KV
-                (prev_k, prev_v), (k_scale, v_scale) = kv_cache
-                prev_k, prev_v = self.kv_quantizer.dequantize_kv_cache(
-                    (prev_k, prev_v), (k_scale, v_scale), target_dtype=q.dtype
-                )
-                k = torch.cat([prev_k, k], dim=2)
-                v = torch.cat([prev_v, v], dim=2)
-                
-                # Re-quantize for next step if inference
-                if is_inference:
-                    quantized_cache, scales = self.kv_quantizer.quantize_kv_cache(k, v)
-                    new_kv_cache = (quantized_cache, scales)
-            else:
-                # Standard cache
-                prev_k, prev_v = kv_cache
-                k = torch.cat([prev_k, k], dim=2)
-                v = torch.cat([prev_v, v], dim=2)
-                
-                if is_inference and self.use_quantized_kv:
-                    quantized_cache, scales = self.kv_quantizer.quantize_kv_cache(k, v)
-                    new_kv_cache = (quantized_cache, scales)
-        else:
-            if is_inference and self.use_quantized_kv:
-                quantized_cache, scales = self.kv_quantizer.quantize_kv_cache(k, v)
-                new_kv_cache = (quantized_cache, scales)
-        
-        # Standard attention
-        output = self._attention(q, k, v, attention_mask)
-        
-        output = output.transpose(1, 2).contiguous().view(
-            batch_size, seq_len, self.num_heads * self.head_dim
-        )
-        return self.o_proj(output), new_kv_cache
+        if new_cache is None:
+            return output, None
+        latent, rope = new_cache
+        lat_q, lat_s = quantize_per_token(latent[:, -seq_len:], self.quant_dtype)
+        rope_q, rope_s = quantize_per_token(rope[:, -seq_len:], self.quant_dtype)
+        if stored is not None:
+            lat_q = torch.cat([stored[0], lat_q], dim=1)
+            lat_s = torch.cat([stored[1], lat_s], dim=1)
+            rope_q = torch.cat([stored[2], rope_q], dim=1)
+            rope_s = torch.cat([stored[3], rope_s], dim=1)
+        return output, (lat_q, lat_s, rope_q, rope_s)
 
 
 def apply_rotary_pos_emb(

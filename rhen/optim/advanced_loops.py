@@ -73,9 +73,11 @@ class LoopBypassRouter(nn.Module):
             loop_weights: Weight for each token to continue/stop [B, S]
             router_loss: Regularization loss for load balancing
         """
-        batch_size, seq_len, _ = hidden_states.shape
-        _ = (batch_size, seq_len)
-        
+        if not 1 <= int(step_idx) <= self.max_loops:
+            raise ValueError(
+                f"step_idx must be between 1 and max_loops={self.max_loops}, got {step_idx}"
+            )
+
         if self.router_type == "sigmoid":
             # Predict exit probability at each loop
             logits = self.loop_head(hidden_states)  # [B, S, max_loops]
@@ -188,20 +190,15 @@ class CrossLoopAttention(nn.Module):
             self.loop_pos_emb = nn.Embedding(max_loops + 1, memory_dim)
             nn.init.normal_(self.loop_pos_emb.weight, std=0.02)
         
-        # Memory buffer for storing compressed states
-        self.register_buffer("memory_buffer", torch.zeros(0))
-        self.register_buffer("memory_valid", torch.zeros(0, dtype=torch.bool))
-    
-    def init_memory(self, batch_size: int, seq_len: int, device: torch.device):
-        """Initialize memory buffer for new sequence."""
-        self.memory_buffer = torch.zeros(
-            batch_size, self.max_loops, seq_len, self.memory_dim,
-            device=device, dtype=torch.float32
-        )
-        self.memory_valid = torch.zeros(
-            batch_size, self.max_loops, dtype=torch.bool, device=device
-        )
-    
+        # Compressed states of the earlier loops of the current forward pass, keyed by loop
+        # index. A plain dict (not a buffer): it holds graph tensors, never enters the
+        # state_dict, and is cleared at loop 1 of every forward pass.
+        self._memory: Dict[int, torch.Tensor] = {}
+
+    def reset_memory(self) -> None:
+        """Forget the stored loop states (called at the first loop of each forward pass)."""
+        self._memory = {}
+
     def store_memory(
         self,
         hidden_states: torch.Tensor,
@@ -214,23 +211,18 @@ class CrossLoopAttention(nn.Module):
             hidden_states: Hidden states [B, S, H]
             loop_idx: Loop index (1-indexed)
         """
-        if self.memory_buffer.numel() == 0:
-            self.init_memory(hidden_states.shape[0], hidden_states.shape[1], hidden_states.device)
-            
         if self.use_compression:
-            compressed = self.memory_compress(hidden_states.to(torch.float32))
+            compressed = self.memory_compress(hidden_states)
         else:
-            compressed = hidden_states.to(torch.float32)
-        
+            compressed = hidden_states
+
         # Add loop positional encoding
         if self.use_loop_pos:
-            pos_emb = self.loop_pos_emb(
-                torch.tensor([loop_idx - 1], device=compressed.device)
-            )
+            index = min(int(loop_idx) - 1, self.loop_pos_emb.num_embeddings - 1)
+            pos_emb = self.loop_pos_emb.weight[index].to(compressed.dtype)
             compressed = compressed + pos_emb
-        
-        self.memory_buffer[:, loop_idx - 1] = compressed
-        self.memory_valid[:, loop_idx - 1] = True
+
+        self._memory[int(loop_idx)] = compressed
     
     def forward(
         self,
@@ -240,55 +232,48 @@ class CrossLoopAttention(nn.Module):
     ) -> torch.Tensor:
         """
         Cross-loop attention: attend to past loop memories.
+
+        Query position ``i`` reads position ``j`` of an earlier loop only where the sequence
+        mask lets ``i`` attend to ``j`` (causal by default, the packed branch mask on the
+        decision path), so cross-loop attention never sees tokens that self-attention hides.
         
         Args:
             hidden_states: Current loop hidden states [B, S, H]
             current_loop: Current loop index (1-indexed)
-            attention_mask: Optional mask for memory attention
+            attention_mask: Optional additive sequence mask [B or 1, 1, S, S]; ``None``
+                means causal
             
         Returns:
             Enhanced hidden states with cross-loop context
         """
-        batch_size, seq_len, _ = hidden_states.shape
-        device = hidden_states.device
-        
-        # Initialize memory if not done
-        if self.memory_buffer.numel() == 0:
-            self.init_memory(batch_size, seq_len, device)
-        
-        # Build memory keys/values from valid past loops
-        valid_loops = self.memory_valid[:, :current_loop - 1].any()
-        if not valid_loops:
-            return hidden_states  # No past memory yet
-        
-        # Get valid memory states
-        memory_states = self.memory_buffer[:, :current_loop - 1]  # [B, L-1, S, M]
-        valid_mask = self.memory_valid[:, :current_loop - 1]  # [B, L-1]
-        
-        # Flatten memory for attention
-        B, L, S, M = memory_states.shape
-        memory_flat = memory_states.view(B, L * S, M)
-        
-        # Build valid mask for attention
-        memory_mask = valid_mask.unsqueeze(-1).expand(-1, -1, S).reshape(B, L * S)
-        
-        # Project queries from current hidden states
+        B, S, _ = hidden_states.shape
+        past = [self._memory[k] for k in sorted(self._memory) if k < int(current_loop)]
+        if not past or past[0].shape[:2] != (B, S):
+            return hidden_states  # No past memory for this sequence yet
+
+        L = len(past)
+        memory = torch.stack(past, dim=1)  # [B, L, S, M]
+        M = memory.shape[-1]
+        memory_flat = memory.reshape(B, L * S, M)
+
         q = self.q_proj(hidden_states).view(B, S, self.num_heads, self.head_dim).transpose(1, 2)
-        
-        # Project keys/values from memory
         k = self.k_proj(memory_flat).view(B, L * S, self.num_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(memory_flat).view(B, L * S, self.num_heads, self.head_dim).transpose(1, 2)
-        
-        # Cross-attention
-        scores = torch.matmul(q, k.transpose(-1, -2)) / math.sqrt(self.head_dim)
-        
-        if memory_mask is not None:
-            memory_mask_exp = memory_mask.unsqueeze(1).unsqueeze(2)  # [B, 1, 1, L*S]
-            scores = scores.masked_fill(~memory_mask_exp, float("-inf"))
-            
-        if attention_mask is not None:
-            # Combine with sequence attention mask
-            scores = scores + attention_mask
+
+        scores = torch.matmul(q, k.transpose(-1, -2)) / math.sqrt(self.head_dim)  # [B, H, S, L*S]
+
+        if attention_mask is None:
+            seq_mask = torch.full((S, S), float("-inf"), device=hidden_states.device, dtype=scores.dtype)
+            seq_mask = torch.triu(seq_mask, diagonal=1).view(1, 1, S, S)
+        else:
+            if attention_mask.dim() != 4 or attention_mask.shape[-2:] != (S, S):
+                raise ValueError(
+                    f"cross-loop attention needs a [B, 1, {S}, {S}] mask, got {tuple(attention_mask.shape)}"
+                )
+            seq_mask = attention_mask.to(scores.dtype)
+        # The same sequence mask applies to every stored loop.
+        scores = scores.view(B, self.num_heads, S, L, S) + seq_mask.unsqueeze(3)
+        scores = scores.view(B, self.num_heads, S, L * S)
 
         attn_weights = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
         attn_out = torch.matmul(attn_weights, v)
@@ -304,174 +289,189 @@ class CrossLoopAttention(nn.Module):
 class SelfSpeculativeDecoder(nn.Module):
     """
     Self-Speculative Decoding via Loop-Truncation.
-    
-    Implements a draft-verify mechanism where:
-    - Draft phase: Run with fewer loops (e.g., 2 loops) for fast generation
-    - Verify phase: Run with full loops (e.g., 12 loops) and accept/reject
-    
-    This provides faster inference with maintained quality by accepting
-    the draft prefix that matches the full verification.
-    
-    Key features:
-    - Greedy top-k draft (no tree search for simplicity)
-    - Parallel verification of multiple tokens
-    - Acceptance based on token match
-    - Configurable draft vs verify loop counts
+
+    Each round drafts up to ``max_draft_tokens`` tokens with ``draft_loops`` recurrent loops,
+    then scores the whole draft with one forward pass at the full loop count and keeps the
+    longest prefix the full model agrees with, plus one token from the full model (the
+    correction at the first disagreement, or a bonus token when every draft token is kept).
+    Rounds repeat until ``max_new_tokens`` tokens are produced or every row emits
+    ``eos_token_id``.
+
+    - Greedy decoding (``temperature < 1e-4``) keeps a draft token when it equals the full
+      model's argmax, so the output equals plain greedy decoding at the full loop count
+      whenever the forward pass is causal (no ACT early stop or thinking budget, which look
+      at every position) and the sequence fits in ``max_position_embeddings``.
+    - Sampling uses speculative rejection sampling: a draft token ``x`` drawn from the draft
+      distribution ``q`` is kept with probability ``min(1, p(x) / q(x))`` and otherwise
+      replaced by a sample from ``max(0, p - q)``, so tokens follow the full model's
+      distribution ``p`` (after temperature, top-k, top-p and repetition penalty).
+
+    The decoder keeps a plain reference to its model, not a registered submodule: the model
+    owns the decoder, and registering the model back would make the module tree cyclic.
     """
-    
+
     def __init__(
         self,
         model: nn.Module,
         draft_loops: int = 2,
-        verify_loops: int = 12,
+        verify_loops: Optional[int] = None,
         max_draft_tokens: int = 4,
     ):
         super().__init__()
+        if isinstance(draft_loops, bool) or int(draft_loops) < 1:
+            raise ValueError(f"draft_loops must be >= 1, got {draft_loops!r}")
+        if isinstance(max_draft_tokens, bool) or int(max_draft_tokens) < 1:
+            raise ValueError(f"max_draft_tokens must be >= 1, got {max_draft_tokens!r}")
         self.model = model
-        self.draft_loops = draft_loops
-        self.verify_loops = verify_loops
-        self.max_draft_tokens = max_draft_tokens
-    
-    def generate_draft(
-        self,
-        input_ids: torch.Tensor,
-        num_tokens: int,
-        **generation_kwargs,
-    ) -> Tuple[torch.Tensor, List[Dict]]:
-        """
-        Generate draft tokens using reduced loop count.
-        
-        Args:
-            input_ids: Input sequence
-            num_tokens: Number of tokens to draft
-            
-        Returns:
-            Draft tokens and loop stats
-        """
-        # Temporarily reduce loop count for draft
-        original_loops = self.model.config.max_recurrent_loops
-        self.model.config.max_recurrent_loops = self.draft_loops
-        
-        try:
-            draft_tokens, draft_stats = self.model.generate(
-                input_ids,
-                max_new_tokens=num_tokens,
-                num_loops=self.draft_loops,
-                **generation_kwargs,
-            )
-        finally:
-            # Restore original loop count
-            self.model.config.max_recurrent_loops = original_loops
-        
-        return draft_tokens, draft_stats
-    
-    def verify_draft(
-        self,
-        draft_tokens: torch.Tensor,
-        input_ids: torch.Tensor,
-        **generation_kwargs,
-    ) -> Tuple[torch.Tensor, List[Dict]]:
-        """
-        Verify draft tokens using full loop count.
-        
-        Args:
-            draft_tokens: Draft generated tokens
-            input_ids: Original input
-            
-        Returns:
-            Verified tokens and loop stats
-        """
-        # Run full verification
-        verified_tokens, verify_stats = self.model.generate(
-            input_ids,
-            max_new_tokens=draft_tokens.shape[1] - input_ids.shape[1],
-            num_loops=self.verify_loops,
-            **generation_kwargs,
-        )
-        
-        return verified_tokens, verify_stats
-    
-    def accept_prefix(
-        self,
-        draft: torch.Tensor,
-        verify: torch.Tensor,
-    ) -> torch.Tensor:
-        """
-        Accept the matching prefix between draft and verify.
-        
-        Args:
-            draft: Draft tokens [B, S]
-            verify: Verified tokens [B, S]
-            
-        Returns:
-            Accepted tokens (matching prefix)
-        """
-        # Compare only up to min length
-        min_len = min(draft.shape[1], verify.shape[1])
-        matches = (draft[:, :min_len] == verify[:, :min_len])
-        
-        # Find minimum match length across batches
-        min_match_len = min_len
-        for b in range(draft.shape[0]):
-            mismatch_pos = torch.where(~matches[b])[0]
-            if len(mismatch_pos) > 0:
-                min_match_len = min(min_match_len, mismatch_pos[0].item())
-        
-        return verify[:, :min_match_len]
-    
+        self.draft_loops = int(draft_loops)
+        self.verify_loops = None if verify_loops is None else int(verify_loops)
+        self.max_draft_tokens = int(max_draft_tokens)
+
+    def __setattr__(self, name, value):
+        if name == "model":
+            # Bypass nn.Module.__setattr__, which would register the model as a child.
+            object.__setattr__(self, "_model", value)
+        else:
+            super().__setattr__(name, value)
+
+    @property
+    def model(self) -> nn.Module:
+        return self.__dict__["_model"]
+
+    def _loop_counts(self, num_loops: Optional[int]) -> Tuple[int, int]:
+        model = self.model
+        max_loops = int(model.config.max_recurrent_loops)
+        if num_loops is not None:
+            verify = model._validate_num_loops(num_loops)
+        else:
+            verify = min(self.verify_loops or max_loops, max_loops)
+        return min(self.draft_loops, verify), verify
+
+    def _logits(self, ids: torch.Tensor, num_loops: int, decision_latent) -> torch.Tensor:
+        model = self.model
+        window = ids[:, -int(model.config.max_position_embeddings):]
+        return model(window, num_loops=num_loops, decision_latent=decision_latent, return_dict=True).logits
+
+    @torch.no_grad()
     def forward(
         self,
         input_ids: torch.Tensor,
-        **generation_kwargs,
+        max_new_tokens: int = 32,
+        temperature: float = 0.7,
+        top_p: float = 0.9,
+        top_k: int = 50,
+        repetition_penalty: float = 1.1,
+        eos_token_id: Optional[int] = None,
+        num_loops: Optional[int] = None,
+        decision_latent: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, List[Dict]]:
-        """
-        Full speculative decoding forward pass.
-        
-        Args:
-            input_ids: Input sequence
-            
-        Returns:
-            Final tokens and combined stats
-        """
-        # Generate draft
-        draft_tokens, draft_stats = self.generate_draft(
-            input_ids, self.max_draft_tokens, **generation_kwargs
-        )
-        
-        # Verify
-        verify_tokens, verify_stats = self.verify_draft(
-            draft_tokens, input_ids, **generation_kwargs
-        )
-        
-        # Accept matching prefix
-        accepted = self.accept_prefix(draft_tokens, verify_tokens)
-        
-        combined_stats = draft_stats + verify_stats
-        return accepted, combined_stats
+        """Generate up to ``max_new_tokens`` tokens; returns ``(sequences, per-round stats)``."""
+        model = self.model
+        draft_loops, verify_loops = self._loop_counts(num_loops)
+        greedy = temperature < 1e-4
+        max_pos = int(model.config.max_position_embeddings)
+        sampling = dict(temperature=temperature, top_p=top_p, top_k=top_k, repetition_penalty=repetition_penalty)
+
+        def process(logits: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
+            return model._process_next_token_logits(logits.clone(), context, **sampling)
+
+        generated = input_ids.clone()
+        stats: List[Dict] = []
+        produced = 0
+        finished = False
+        while produced < max_new_tokens and not finished:
+            k = max(1, min(self.max_draft_tokens, max_new_tokens - produced, max_pos - 1))
+            prefix_len = generated.shape[1]
+
+            # Draft k tokens with the truncated loop count.
+            draft = generated
+            draft_dists: List[torch.Tensor] = []
+            for _ in range(k):
+                proc = process(self._logits(draft, draft_loops, decision_latent)[:, -1, :], draft)
+                if greedy:
+                    token = torch.argmax(proc, dim=-1, keepdim=True)
+                else:
+                    dist = F.softmax(proc.float(), dim=-1)
+                    token = torch.multinomial(dist, num_samples=1)
+                    draft_dists.append(dist)
+                draft = torch.cat([draft, token], dim=-1)
+
+            # Score every draft position (and one bonus position) with the full loop count.
+            target_logits = self._logits(draft, verify_loops, decision_latent)[:, -(k + 1):, :]
+
+            new_tokens: List[torch.Tensor] = []
+            for j in range(k + 1):
+                proc = process(target_logits[:, j, :], draft[:, :prefix_len + j])
+                if j == k:  # every draft token was kept: take the full model's next token
+                    if greedy:
+                        new_tokens.append(torch.argmax(proc, dim=-1, keepdim=True))
+                    else:
+                        new_tokens.append(torch.multinomial(F.softmax(proc.float(), dim=-1), 1))
+                    break
+                drafted = draft[:, prefix_len + j:prefix_len + j + 1]
+                if greedy:
+                    target = torch.argmax(proc, dim=-1, keepdim=True)
+                    if bool((target == drafted).all()):
+                        new_tokens.append(drafted)
+                        continue
+                    new_tokens.append(target)
+                    break
+                p = F.softmax(proc.float(), dim=-1)
+                q = draft_dists[j]
+                p_x = p.gather(-1, drafted)
+                q_x = q.gather(-1, drafted).clamp_min(1e-12)
+                keep = torch.rand_like(p_x) < (p_x / q_x).clamp(max=1.0)
+                if bool(keep.all()):
+                    new_tokens.append(drafted)
+                    continue
+                residual = (p - q).clamp_min(0.0)
+                mass = residual.sum(dim=-1, keepdim=True)
+                residual = torch.where(mass > 0, residual / mass.clamp_min(1e-12), p)
+                resampled = torch.multinomial(residual, 1)
+                new_tokens.append(torch.where(keep, drafted, resampled))
+                break
+
+            accepted = len(new_tokens) - 1
+            stats.append({
+                "speculative_decoding": True,
+                "drafted": k,
+                "accepted": accepted,
+                "draft_loops": draft_loops,
+                "verify_loops": verify_loops,
+            })
+            for token in new_tokens:
+                generated = torch.cat([generated, token], dim=-1)
+                produced += 1
+                if eos_token_id is not None and bool((token == eos_token_id).all()):
+                    finished = True
+                    break
+                if produced >= max_new_tokens:
+                    break
+
+        return generated, stats
 
 
 def create_loop_bypass_router(
     config,
     device: Optional[torch.device] = None,
 ) -> LoopBypassRouter:
-    """Factory for LoopBypassRouter."""
-    device = device if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return LoopBypassRouter(
+    """Factory for LoopBypassRouter (kept on CPU unless ``device`` is given)."""
+    router = LoopBypassRouter(
         hidden_size=config.hidden_size,
         max_loops=config.max_recurrent_loops,
         min_loops=config.min_recurrent_loops,
         router_type="sigmoid",
         ponder_lambda=config.act_prior_lambda,
-    ).to(device)
+    )
+    return router.to(device) if device is not None else router
 
 
 def create_cross_loop_attention(
     config,
     device: Optional[torch.device] = None,
 ) -> CrossLoopAttention:
-    """Factory for CrossLoopAttention."""
-    device = device if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return CrossLoopAttention(
+    """Factory for CrossLoopAttention (kept on CPU unless ``device`` is given)."""
+    attn = CrossLoopAttention(
         hidden_size=config.hidden_size,
         num_heads=config.num_attention_heads,
         head_dim=config.head_dim,
@@ -479,7 +479,8 @@ def create_cross_loop_attention(
         memory_dim=config.cross_loop_memory_dim,
         use_compression=True,
         use_loop_pos=True,
-    ).to(device)
+    )
+    return attn.to(device) if device is not None else attn
 
 
 def create_self_speculative_decoder(
@@ -492,5 +493,5 @@ def create_self_speculative_decoder(
         model=model,
         draft_loops=config.draft_loops,
         verify_loops=config.max_recurrent_loops,
-        max_draft_tokens=4,
+        max_draft_tokens=config.max_draft_tokens,
     )
