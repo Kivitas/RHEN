@@ -1,8 +1,12 @@
+import logging
+import math
+from typing import Optional, Tuple, List, Dict
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Optional, Tuple, List, Dict
-import math
+
+logger = logging.getLogger(__name__)
 
 class LoopBypassRouter(nn.Module):
     """
@@ -298,9 +302,14 @@ class SelfSpeculativeDecoder(nn.Module):
     ``eos_token_id``.
 
     - Greedy decoding (``temperature < 1e-4``) keeps a draft token when it equals the full
-      model's argmax, so the output equals plain greedy decoding at the full loop count
-      whenever the forward pass is causal (no ACT early stop or thinking budget, which look
-      at every position) and the sequence fits in ``max_position_embeddings``.
+      model's argmax, so the output equals plain greedy decoding.
+    - Speculation is exact only when the forward pass is causal and the verified sequence
+      fits in the context window. Otherwise the decoder falls back to the model's plain
+      uncached decoder (``_generate_tokens``) and logs the reason once at INFO: when
+      ``num_loops`` is None and the thinking budget is on (plain decoding picks the loop
+      count per step from the whole sequence), when ACT early stop is on (it stops the loop
+      once every position has halted), and, from that point on, when the prefix plus the
+      draft would exceed ``max_position_embeddings``.
     - Sampling uses speculative rejection sampling: a draft token ``x`` drawn from the draft
       distribution ``q`` is kept with probability ``min(1, p(x) / q(x))`` and otherwise
       replaced by a sample from ``max(0, p - q)``, so tokens follow the full model's
@@ -326,6 +335,7 @@ class SelfSpeculativeDecoder(nn.Module):
         self.draft_loops = int(draft_loops)
         self.verify_loops = None if verify_loops is None else int(verify_loops)
         self.max_draft_tokens = int(max_draft_tokens)
+        self._logged_fallbacks = set()
 
     def __setattr__(self, name, value):
         if name == "model":
@@ -347,6 +357,20 @@ class SelfSpeculativeDecoder(nn.Module):
             verify = min(self.verify_loops or max_loops, max_loops)
         return min(self.draft_loops, verify), verify
 
+    def _fallback_reason(self, num_loops: Optional[int]) -> Optional[str]:
+        model = self.model
+        cfg = model.config
+        if num_loops is None and getattr(model, "thinking_controller", None) is not None:
+            return "the thinking budget picks the loop count per step (pass num_loops to speculate)"
+        if cfg.enable_act and cfg.act_early_stop and getattr(model, "act_halting", None) is not None:
+            return "ACT early stop depends on every position of the sequence"
+        return None
+
+    def _log_fallback(self, reason: str) -> None:
+        if reason not in self._logged_fallbacks:
+            self._logged_fallbacks.add(reason)
+            logger.info("self-speculative decoding falls back to plain decoding: %s", reason)
+
     def _logits(self, ids: torch.Tensor, num_loops: int, decision_latent) -> torch.Tensor:
         model = self.model
         window = ids[:, -int(model.config.max_position_embeddings):]
@@ -367,6 +391,15 @@ class SelfSpeculativeDecoder(nn.Module):
     ) -> Tuple[torch.Tensor, List[Dict]]:
         """Generate up to ``max_new_tokens`` tokens; returns ``(sequences, per-round stats)``."""
         model = self.model
+        plain_kwargs = dict(
+            temperature=temperature, top_p=top_p, top_k=top_k, repetition_penalty=repetition_penalty,
+            eos_token_id=eos_token_id, num_loops=num_loops, decision_latent=decision_latent,
+        )
+        reason = self._fallback_reason(num_loops)
+        if reason is not None:
+            self._log_fallback(reason)
+            return model._generate_tokens(input_ids, max_new_tokens=max_new_tokens, **plain_kwargs)
+
         draft_loops, verify_loops = self._loop_counts(num_loops)
         greedy = temperature < 1e-4
         max_pos = int(model.config.max_position_embeddings)
@@ -380,8 +413,16 @@ class SelfSpeculativeDecoder(nn.Module):
         produced = 0
         finished = False
         while produced < max_new_tokens and not finished:
-            k = max(1, min(self.max_draft_tokens, max_new_tokens - produced, max_pos - 1))
+            k = max(1, min(self.max_draft_tokens, max_new_tokens - produced))
             prefix_len = generated.shape[1]
+            if prefix_len + k > max_pos:
+                # The verify pass would crop the draft to the window, which plain decoding
+                # does per token; finish with the plain decoder.
+                self._log_fallback("the prefix plus the draft exceeds max_position_embeddings")
+                rest, rest_stats = model._generate_tokens(
+                    generated, max_new_tokens=max_new_tokens - produced, **plain_kwargs
+                )
+                return rest, stats + rest_stats
 
             # Draft k tokens with the truncated loop count.
             draft = generated

@@ -181,8 +181,12 @@ class GroupedGEMMWrapper(nn.Module):
             # Use provided weights
             weights = router_weights
             if selected_experts is None:
+                # Full per-expert scores: pick the top-k and renormalise, as the internal path does.
                 k = min(self.top_k, router_weights.shape[-1])
+                if router_probs is None:
+                    router_probs = router_weights
                 weights, selected_experts = torch.topk(router_weights, k, dim=-1)
+                weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-9)
         
         # Run fused forward
         # torch.compile is disabled on CPU; fall back to standard path

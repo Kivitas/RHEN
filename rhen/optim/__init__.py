@@ -14,11 +14,22 @@ logger = logging.getLogger(__name__)
 _LAZY_QUANTIZED_KV = ("QuantizedMultiLatentAttention", "create_quantized_mla")
 
 
+_SUBMODULES = (
+    "advanced_loops", "checkpoint", "fused_swiglu", "grouped_gemm", "mup",
+    "quantized_kv", "rhen_mask", "ring_mla",
+)
+
+
 def __getattr__(name):
     if name in _LAZY_QUANTIZED_KV:
         from rhen.optim import quantized_kv
 
         return getattr(quantized_kv, name)
+    if name in _SUBMODULES:
+        # Submodules this package no longer imports eagerly stay reachable as attributes.
+        import importlib
+
+        return importlib.import_module(f"{__name__}.{name}")
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

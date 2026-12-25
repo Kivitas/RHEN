@@ -177,7 +177,7 @@ class AttentionMLAConfig:
     diff_attn_learnable_lambda: bool = True
     quantized_kv_cache: bool = False  # store the decoding cache's latents as int8/fp8
     kv_quant_dtype: str = "fp8"       # "fp8" or "int8"
-    ring_size: int = 2
+    ring_size: int = 2                # unused: only Ring-MLA read it, and fuse_multiloop_attn is rejected
     use_qkv_bias: bool = True
     interleave_swa: bool = True
     swa_window_size: int = 512
@@ -904,6 +904,13 @@ class EOSConfig(PretrainedConfig):
                 "is plain MLA without the differential attention, sliding window, Rhen KV "
                 "modulation and KV cache of MultiLatentAttention. Leave fuse_multiloop_attn=False."
             )
+        if self.ring_size != AttentionMLAConfig.ring_size:
+            warnings.warn(
+                f"ring_size={self.ring_size!r} has no effect: only Ring-MLA attention read it, and "
+                "fuse_multiloop_attn=True is rejected",
+                UserWarning,
+                stacklevel=3,
+            )
         if self.quantized_kv_cache and self.kv_quant_dtype not in KV_QUANT_DTYPES:
             raise ValueError(
                 f"kv_quant_dtype must be one of {KV_QUANT_DTYPES} when quantized_kv_cache=True, "
@@ -922,6 +929,30 @@ class EOSConfig(PretrainedConfig):
                     "use_moe=True needs num_experts >= 1 and num_experts_per_tok >= 1, got "
                     f"num_experts={self.num_experts}, num_experts_per_tok={self.num_experts_per_tok}"
                 )
+
+    # -------------------------------------------------------------------------
+    # Read-only deprecation properties for knobs removed after 1.0.0 (M-20), kept for one
+    # release. Each read warns and returns the 1.0.0 default; none of them is instance state,
+    # so they never appear in __dict__, to_dict() or saved configs.
+    # -------------------------------------------------------------------------
+
+    def _removed_knob(name: str, default):
+        def getter(self):
+            warnings.warn(
+                f"EOSConfig.{name} was removed and had no effect; it returns the 1.0.0 default "
+                f"{default!r} for one more release. Delete it from your code.",
+                FutureWarning,
+                stacklevel=2,
+            )
+            return default
+
+        getter.__name__ = name
+        return property(getter, doc=f"Removed no-op knob; reading it warns and returns {default!r}.")
+
+    num_key_value_heads = _removed_knob("num_key_value_heads", 2)
+    router_type = _removed_knob("router_type", "sigmoid")
+    rhen_halt_confidence_threshold = _removed_knob("rhen_halt_confidence_threshold", 0.85)
+    del _removed_knob
 
     # -------------------------------------------------------------------------
     # Read-only group snapshots. These are properties (never instance state)
