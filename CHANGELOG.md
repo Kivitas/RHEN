@@ -39,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Action cards are signed as `eos-action-v3`** (ENG-08). New cards carry a signed `decision_certificate` (abstention verdict, conformal set, free energy). Legacy `eos-action-v2` cards still verify for the low, medium and high tiers; the critical tier now needs a v3 certificate whose conformal set is a calibrated singleton. `metadata["conformal_set"]` is read only at staging. Cards older than `max_card_age_s` (default 86400 s) or more than 300 s in the future fail preflight ("Card Freshness"). An executor that raises now also consumes the card id.
 
+- **Static cascades are one batched forward** (ENG-15). `cascade()` with primitive stages and `Cascade` questions inside `evaluate` add their stages to the parent batch (no dummy "Cascade" branch) and receive `effort`/`num_loops`; `cascade()` takes both as new optional arguments. Static stages never saw each other's answers, so the numbers equal one call per stage (measured max difference 6e-8, with and without option isolation). An empty cascade raises `ValueError`.
+
 ### Removed
 - **BREAKING for code that reads these attributes directly.** The 21 deprecated no-op config fields below were removed in the release after 1.0.0. No code read them. Passing them as keywords or in a config dict still works, with the `FutureWarning` above. Reading them as attributes (for example `cfg.use_triton`) now raises `AttributeError`.
   - `RecurrentLoopConfig`: `enable_symplectic_loop`
@@ -48,6 +50,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `OrchestratorConfig`: `use_fused_recurrent_kernels`, `checkpoint_policy`, `use_triton`
 
 ### Fixed
+- **Engine thread safety** (ENG-05, ENG-28). Model calls in `RhenEngine` hold a re-entrant lock keyed to the model, shared by every engine on that model, so concurrent calls on one engine match sequential results. `get_default_engine` builds a single engine under concurrency.
+- **Abstention gate fails closed** (ENG-07, ENG-18). Non-finite probabilities, a non-finite hull distance and a failing hull solver abstain; mismatched latent shapes raise `ValueError`. An empty extract abstains, and an extract needs confidence of at least `(1 + min_margin) / 2`. MultiChoice labels are tested by their distance to the threshold instead of a top-2 margin. Inside an engine the gate uses `ood_detector.ood_threshold` unless it has an explicit `free_energy_threshold`.
+- **Packed-state and result-count checks** (ENG-16). A packed state must hold exactly the requested questions in order, and the model must return one result per question; otherwise `ValueError`.
+- **`speculative_cascade` agrees with `evaluate`** (ENG-17). Both build results with the same per-primitive builders, so every branch carries the engine's verdict and the same confidence.
+- **Latent inference paths** (ENG-29, M-08). `latent_search`, the beam search's latent scoring and the rollout run under the model lock, without autograd and in eval mode (the caller's mode is restored), and reach the Rhen module through the checkpoint wrapper. `AdvancedRhenEngine.latent_search` does one forward instead of two.
+- **Latent-search bound** (ENG-19). The bound uses `NormalDist().inv_cdf(1 - alpha)`, so it is monotone in alpha; alpha outside (0, 1) raises `ValueError`. It is documented as a Gaussian bound, not a conformal one.
+- **Engine input validation** (ENG-30, ENG-31). `num_loops < 1` raises `ValueError` and a non-integer `num_loops` raises `TypeError`; duplicate `Choice`/`MultiChoice` options raise `ValueError`.
+- **`decide()`** (ENG-32). A single raw `(question, options)` tuple is one question; `on_abstain` now applies to raw-tuple results; a `JointChoice` no longer changes the state text its sibling questions see.
+- **Latent beam search** (ENG-33). Length normalisation divides by the hypothesis depth (the mean per-step log-probability), and the first beam is cut to `beam_width`.
+- **Strict JSON results** (ENG-42). `to_json` writes non-finite floats as `"Infinity"`, `"-Infinity"` or `"NaN"` strings, and `from_json` restores them in numeric fields.
 - Chunker (P5): an oversized line or a sparse-boundary document no longer leaves the rest in one chunk, and overlap is measured backwards from each cut; only a single line or fenced block can exceed `max_chunk_tokens`.
 - Credit (P20-P22): `TrajectoryGraph` averages terminal rewards; `step_level_advantage` is now relative to the all-step baseline (0 for identical rewards); `fit_boptr` accepts a base curve shorter than the RL curve and documents the model it fits.
 - Evaluation and policy (P23, P24): `PreRegistration.summary` is `inconclusive` without `min_examples` measurements; NaN confidence abstains; non-finite thresholds and a NaN `max_forecast_uncertainty` raise `ValueError`.

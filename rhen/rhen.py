@@ -20,6 +20,11 @@ import inspect
 import json
 import logging
 import math
+import numbers
+import statistics
+import threading
+import weakref
+from contextlib import contextmanager
 
 import torch
 
@@ -31,6 +36,99 @@ except ImportError:
     from rhen_packer import PackedRhenSequence, get_rhen_packer
 
 logger = logging.getLogger(__name__)
+
+
+# --------------------------------------------------------------------------------------
+# Per-model inference lock
+# --------------------------------------------------------------------------------------
+
+# The model keeps per-request state on its modules (primed Rhen slots, trajectory
+# buffer, train/eval mode), so two forwards on one model must not overlap. The lock
+# is keyed to the model object, not the engine, so engines that share a model share
+# the lock. It lives in a weak map rather than on the module so that pickling or
+# deep-copying the model keeps working (an RLock cannot be pickled).
+_MODEL_LOCKS_GUARD = threading.Lock()
+_MODEL_LOCKS: "weakref.WeakKeyDictionary[Any, threading.RLock]" = weakref.WeakKeyDictionary()
+_UNKEYABLE_MODEL_LOCK = threading.RLock()
+
+
+def _model_inference_lock(model: Any) -> "threading.RLock":
+    """Return the re-entrant inference lock of ``model``, creating it once."""
+    try:
+        lock = _MODEL_LOCKS.get(model)
+    except TypeError:
+        return _UNKEYABLE_MODEL_LOCK
+    if lock is not None:
+        return lock
+    with _MODEL_LOCKS_GUARD:
+        try:
+            return _MODEL_LOCKS.setdefault(model, threading.RLock())
+        except TypeError:
+            # Not weak-referenceable (for example None): one shared fallback lock.
+            return _UNKEYABLE_MODEL_LOCK
+
+
+#: String stand-ins for non-finite floats in strict JSON output.
+_NONFINITE_TO_JSON = {math.inf: "Infinity", -math.inf: "-Infinity"}
+_JSON_TO_NONFINITE = {"Infinity": math.inf, "-Infinity": -math.inf, "NaN": math.nan}
+
+
+def _json_safe(val: Any) -> Any:
+    """Replace non-finite floats with strings so ``json.dumps(allow_nan=False)`` succeeds."""
+    if isinstance(val, float) and not math.isfinite(val):
+        return "NaN" if math.isnan(val) else _NONFINITE_TO_JSON[val]
+    if isinstance(val, dict):
+        return {k: _json_safe(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_json_safe(v) for v in val]
+    return val
+
+
+def _strict_json_dumps(data: Any, indent: Optional[int] = None) -> str:
+    return json.dumps(_json_safe(data), indent=indent, allow_nan=False)
+
+
+def _leaf_value_types(tp: Any) -> List[Any]:
+    """Leaf types a value of annotation ``tp`` can hold (dict keys excluded)."""
+    origin = getattr(tp, "__origin__", None)
+    args = getattr(tp, "__args__", None) or ()
+    if origin in (dict, Dict) and len(args) == 2:
+        return _leaf_value_types(args[1])
+    if origin is not None and args:
+        out: List[Any] = []
+        for a in args:
+            out.extend(_leaf_value_types(a))
+        return out
+    return [tp]
+
+
+def _is_numeric_field(f: Any) -> bool:
+    """Whether a dataclass field holds only numbers (so a sentinel string must be a float)."""
+    leaves = _leaf_value_types(f.type)
+    return float in leaves and all(t in (float, int, bool, type(None)) for t in leaves)
+
+
+def _restore_nonfinite(val: Any) -> Any:
+    if isinstance(val, str) and val in _JSON_TO_NONFINITE:
+        return _JSON_TO_NONFINITE[val]
+    if isinstance(val, list):
+        return [_restore_nonfinite(v) for v in val]
+    if isinstance(val, dict):
+        return {k: _restore_nonfinite(v) for k, v in val.items()}
+    return val
+
+
+def _restore_nonfinite_fields(cls: Any, data: Dict[str, Any]) -> Dict[str, Any]:
+    """Undo :func:`_json_safe` for the numeric fields of dataclass ``cls``.
+
+    Only fields annotated as numbers are restored, so text such as an extracted
+    value of ``"NaN"`` stays text.
+    """
+    out = dict(data)
+    for f in fields(cls):
+        if f.name in out and _is_numeric_field(f):
+            out[f.name] = _restore_nonfinite(out[f.name])
+    return out
 
 
 def _robust_serialize_value(val: Any) -> Any:
@@ -101,13 +199,13 @@ class ResultBase:
         return d
 
     def to_json(self, indent: Optional[int] = None) -> str:
-        """Serialize result to JSON string."""
-        return json.dumps(self.to_dict(), indent=indent)
+        """Serialize result to strict JSON (non-finite floats become ``"Infinity"``/``"NaN"`` strings)."""
+        return _strict_json_dumps(self.to_dict(), indent=indent)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> Any:
         """Reconstruct result from dictionary."""
-        kwargs = dict(data)
+        kwargs = _restore_nonfinite_fields(cls, data)
         if "schema_mutation" in kwargs and isinstance(kwargs["schema_mutation"], dict):
             kwargs["schema_mutation"] = SchemaMutation.from_dict(kwargs["schema_mutation"])
         if "abstention_verdict" in kwargs and isinstance(kwargs["abstention_verdict"], dict):
@@ -162,10 +260,11 @@ class SchemaMutation:
         }
 
     def to_json(self, indent: Optional[int] = None) -> str:
-        return json.dumps(self.to_dict(), indent=indent)
+        return _strict_json_dumps(self.to_dict(), indent=indent)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "SchemaMutation":
+        data = _restore_nonfinite_fields(cls, data)
         return cls(
             parent_question=data["parent_question"],
             mutation_type=data["mutation_type"],
@@ -200,6 +299,10 @@ class LatentSearchResult:
     heuristic (each one is also logged). ``source`` is ``"heuristic"`` when no
     user callable produced a value, ``"callable"`` when every user-callable call
     succeeded, and ``"mixed"`` when some calls fell back and some succeeded.
+
+    ``conformal_bound`` is a one-sided Gaussian lower bound on the prospective
+    value, ``V - z_{1-alpha} * sqrt(Var)`` with ``z`` the standard normal
+    quantile. Despite the name it is not a conformal (distribution-free) bound.
     """
     best_trajectory: List[Any]
     best_action_sequence: List[Union[str, int]]
@@ -210,6 +313,19 @@ class LatentSearchResult:
     epistemic_variance: Optional[float] = None
     fallbacks: int = 0
     source: str = "heuristic"
+
+
+def _require_unique_options(kind: str, options: Sequence[Any]) -> None:
+    """Duplicate labels would collapse in the label -> probability dict, so reject them."""
+    seen = set()
+    dupes = []
+    for opt in options:
+        key = str(opt)
+        if key in seen and key not in dupes:
+            dupes.append(key)
+        seen.add(key)
+    if dupes:
+        raise ValueError(f"{kind} options must be unique; duplicated: {dupes}")
 
 
 @dataclass
@@ -252,6 +368,7 @@ class Choice:
     def __post_init__(self):
         if not self.options or len(self.options) == 0:
             raise ValueError("Choice requires at least one option")
+        _require_unique_options("Choice", self.options)
 
     def to_tuple(self) -> Tuple[str, List[str]]:
         return (self.question, self.options)
@@ -357,6 +474,7 @@ class MultiChoice:
     def __post_init__(self):
         if not self.options or len(self.options) == 0:
             raise ValueError("Choice requires at least one option")
+        _require_unique_options("MultiChoice", self.options)
 
     def to_tuple(self):
         return (self.question, self.options, "multichoice", {"threshold": self.threshold})
@@ -517,7 +635,7 @@ class CascadeResult(ResultBase):
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "CascadeResult":
-        kwargs = dict(data)
+        kwargs = _restore_nonfinite_fields(cls, data)
         if "stages" in kwargs and isinstance(kwargs["stages"], list):
             reconstructed_stages = []
             for s in kwargs["stages"]:
@@ -603,11 +721,12 @@ class AbstentionVerdict:
         }
 
     def to_json(self, indent: Optional[int] = None) -> str:
-        return json.dumps(self.to_dict(), indent=indent)
+        return _strict_json_dumps(self.to_dict(), indent=indent)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "AbstentionVerdict":
         valid_fields = {f.name for f in fields(cls)}
+        data = _restore_nonfinite_fields(cls, data)
         return cls(**{k: v for k, v in data.items() if k in valid_fields})
 
     @classmethod
@@ -709,19 +828,60 @@ class GeometricAbstentionGate:
         min_margin: Below this probability margin the top two options are
             treated as indistinguishable, which warrants clarification rather
             than abstention.
+
+    The energy threshold has a single source. A gate built without an explicit
+    ``free_energy_threshold`` uses :data:`DEFAULT_FREE_ENERGY_THRESHOLD` when it
+    is used on its own, and the engine's ``ood_detector.ood_threshold`` when a
+    :class:`RhenEngine` evaluates through it. An explicit value (constructor or
+    attribute assignment) always wins.
+
+    The gate fails closed: non-finite probabilities, a non-finite hull distance
+    and a failing hull solver all abstain. Mismatched latent shapes are a caller
+    error and raise ``ValueError``.
+
+    Margin modes (keyword ``margin_mode`` of :meth:`evaluate`):
+
+    * ``"top2"``: the two most probable options must differ by ``min_margin``
+      (mutually exclusive options: Noul, Choice, Score).
+    * ``"threshold"``: every label must lie at least ``min_margin / 2`` from the
+      selection ``threshold`` (independent labels: MultiChoice). For a binary
+      Noul this is the same rule as ``"top2"``.
+    * ``"confidence"``: ``probabilities`` is ``[c]``, a single confidence that the
+      answer is right (Extract); the gate abstains unless ``c - (1 - c) >=
+      min_margin``.
     """
+
+    #: Energy cut-off of a gate used on its own (no engine, no explicit value).
+    DEFAULT_FREE_ENERGY_THRESHOLD = 4.5
+
+    _MARGIN_MODES = ("top2", "threshold", "confidence")
 
     def __init__(
         self,
-        free_energy_threshold: float = 4.5,
+        free_energy_threshold: Optional[float] = None,
         max_conformal_set_size: int = 0,
         hull_distance_threshold: float = 1e-3,
         min_margin: float = 0.10,
     ) -> None:
-        self.free_energy_threshold = float(free_energy_threshold)
+        self.free_energy_threshold = free_energy_threshold
         self.max_conformal_set_size = int(max_conformal_set_size)
         self.hull_distance_threshold = float(hull_distance_threshold)
         self.min_margin = float(min_margin)
+
+    @property
+    def free_energy_threshold(self) -> float:
+        """Energy above which a state is off-manifold (see the class docstring)."""
+        explicit = getattr(self, "_free_energy_threshold", None)
+        return self.DEFAULT_FREE_ENERGY_THRESHOLD if explicit is None else explicit
+
+    @free_energy_threshold.setter
+    def free_energy_threshold(self, value: Optional[float]) -> None:
+        self._free_energy_threshold = None if value is None else float(value)
+
+    @property
+    def has_explicit_free_energy_threshold(self) -> bool:
+        """Whether the energy threshold was set explicitly rather than defaulted."""
+        return getattr(self, "_free_energy_threshold", None) is not None
 
     @staticmethod
     def _as_matrix(latents: Sequence[Sequence[float]]) -> torch.Tensor:
@@ -749,15 +909,26 @@ class GeometricAbstentionGate:
             query_latent: ``[D]`` query / state latent.
 
         Returns:
-            Negative inside the hull, positive outside.
+            Negative inside the hull, positive outside, ``nan`` when either input
+            is not finite.
+
+        Raises:
+            ValueError: ``option_latents`` is not a non-empty ``[K, D]`` matrix, or
+                the query's dimension differs from ``D``.
         """
         opts = self._as_matrix(option_latents)
-        if opts.ndim != 2 or opts.shape[0] == 0:
-            return 0.0
+        if opts.ndim != 2 or opts.shape[0] == 0 or opts.shape[1] == 0:
+            raise ValueError(
+                f"option_latents must be a non-empty [K, D] matrix, got shape {tuple(opts.shape)}"
+            )
 
         q = torch.as_tensor(query_latent, dtype=torch.float64).reshape(-1)
         if q.numel() != opts.shape[1]:
-            return 0.0
+            raise ValueError(
+                f"query_latent has dimension {q.numel()} but option latents have dimension {opts.shape[1]}"
+            )
+        if not (bool(torch.isfinite(opts).all()) and bool(torch.isfinite(q).all())):
+            return float("nan")
 
         best = float(torch.linalg.vector_norm(_min_norm_point(opts - q)))
 
@@ -772,6 +943,10 @@ class GeometricAbstentionGate:
         conformal_set: Optional[Dict[str, Any]] = None,
         option_latents: Optional[Sequence[Sequence[float]]] = None,
         query_latent: Optional[Sequence[float]] = None,
+        *,
+        margin_mode: str = "top2",
+        threshold: float = 0.5,
+        free_energy_threshold: Optional[float] = None,
     ) -> AbstentionVerdict:
         """Run all applicable detectors and return the combined verdict.
 
@@ -782,10 +957,21 @@ class GeometricAbstentionGate:
                 :class:`ConformalPredictionEngine`.
             option_latents: ``[K, D]`` candidate option latents.
             query_latent: ``[D]`` query / state latent.
+            margin_mode: ``"top2"``, ``"threshold"`` or ``"confidence"`` (see the
+                class docstring).
+            threshold: Selection threshold for ``margin_mode="threshold"``.
+            free_energy_threshold: Energy cut-off for this call. Used only when the
+                gate has no explicit threshold of its own; the engine passes its
+                OOD detector's threshold here.
 
         Returns:
             An :class:`AbstentionVerdict`.
+
+        Raises:
+            ValueError: unknown ``margin_mode``, or mismatched latent shapes.
         """
+        if margin_mode not in self._MARGIN_MODES:
+            raise ValueError(f"margin_mode must be one of {self._MARGIN_MODES}, got {margin_mode!r}")
         reasons: List[str] = []
 
         # Normalize probabilities to a list.
@@ -796,11 +982,18 @@ class GeometricAbstentionGate:
         else:
             probs = [float(p) for p in probabilities]
 
-        max_prob = max(probs) if probs else None
-        margin = None
-        if len(probs) >= 2:
-            ordered = sorted(probs, reverse=True)
-            margin = ordered[0] - ordered[1]
+        # A non-finite probability is a model failure, not a confident answer.
+        probs_fired = any(not math.isfinite(p) for p in probs)
+        if probs_fired:
+            reasons.append("non-finite probabilities")
+            max_prob = None
+        else:
+            max_prob = max(probs) if probs else None
+
+        if self.has_explicit_free_energy_threshold or free_energy_threshold is None:
+            energy_threshold = self.free_energy_threshold
+        else:
+            energy_threshold = float(free_energy_threshold)
 
         # Detector 1: free energy (off-manifold state).
         energy_fired = False
@@ -810,9 +1003,9 @@ class GeometricAbstentionGate:
                 f = float(free_energy)
                 energy_value = f
                 # NaN energy is a detector failure, not a low-energy state.
-                energy_fired = math.isnan(f) or f > self.free_energy_threshold
+                energy_fired = math.isnan(f) or f > energy_threshold
                 if energy_fired:
-                    reasons.append(f"free_energy {f:.3f} > {self.free_energy_threshold}")
+                    reasons.append(f"free_energy {f:.3f} > {energy_threshold}")
             except (TypeError, ValueError):
                 energy_fired = False
 
@@ -836,27 +1029,61 @@ class GeometricAbstentionGate:
                 if conformal_fired:
                     reasons.append(f"empty conformal set |C(S)|={conformal_size}")
 
-        # Detector 3: latent convex hull geometry.
+        # Detector 3: latent convex hull geometry. Shape errors propagate; a
+        # non-finite distance or a solver failure abstains.
         hull_distance: Optional[float] = None
         hull_fired = False
         if option_latents is not None and query_latent is not None:
             try:
                 hull_distance = self.convex_hull_distance(option_latents, query_latent)
-                hull_fired = hull_distance > self.hull_distance_threshold
-                if hull_fired:
-                    reasons.append(f"query outside option convex hull (d={hull_distance:.4f})")
-            except (RuntimeError, ValueError, IndexError):
-                hull_distance = None
+            except (RuntimeError, IndexError) as exc:
+                hull_fired = True
+                reasons.append(f"hull detector failed ({type(exc).__name__})")
+            else:
+                if not math.isfinite(hull_distance):
+                    hull_fired = True
+                    reasons.append("non-finite hull distance")
+                    hull_distance = None
+                else:
+                    hull_fired = hull_distance > self.hull_distance_threshold
+                    if hull_fired:
+                        reasons.append(f"query outside option convex hull (d={hull_distance:.4f})")
 
-        # Aggregation. A structurally unanswerable state (off-manifold, or with
-        # no admissible candidate at all) is an Abstain. A state that is
-        # on-manifold and has candidates, but where the top two are
-        # indistinguishable, is a NeedClarification -- the answer probably
+        # Margin / confidence test for the answer itself.
+        clarify = False
+        low_confidence = False
+        if not probs_fired and probs:
+            if margin_mode == "top2" and len(probs) >= 2:
+                ordered = sorted(probs, reverse=True)
+                margin = ordered[0] - ordered[1]
+                if margin < self.min_margin:
+                    clarify = True
+                    reasons.append(f"top-2 margin {margin:.4f} < {self.min_margin}")
+            elif margin_mode == "threshold":
+                t = float(threshold)
+                labels = list(probabilities.keys()) if isinstance(probabilities, dict) else list(range(len(probs)))
+                distances = [abs(p - t) for p in probs]
+                i_min = min(range(len(probs)), key=lambda i: distances[i])
+                if distances[i_min] < self.min_margin / 2.0:
+                    clarify = True
+                    reasons.append(
+                        f"label {labels[i_min]!r} p={probs[i_min]:.4f} within "
+                        f"{self.min_margin / 2.0} of threshold {t}"
+                    )
+            elif margin_mode == "confidence":
+                c = probs[0]
+                if c - (1.0 - c) < self.min_margin:
+                    low_confidence = True
+                    reasons.append(f"confidence {c:.4f} < {(1.0 + self.min_margin) / 2.0:.4f}")
+
+        # Aggregation. A structurally unanswerable state (off-manifold, with no
+        # admissible candidate at all, or with a failed detector) is an Abstain.
+        # A state that is on-manifold and has candidates, but where the top two
+        # are indistinguishable, is a NeedClarification -- the answer probably
         # exists, the question is just under-specified.
-        if energy_fired or hull_fired or conformal_fired:
+        if probs_fired or energy_fired or hull_fired or conformal_fired or low_confidence:
             decision = ABSTAIN
-        elif margin is not None and margin < self.min_margin:
-            reasons.append(f"top-2 margin {margin:.4f} < {self.min_margin}")
+        elif clarify:
             decision = NEED_CLARIFICATION
         else:
             decision = ANSWER
@@ -878,7 +1105,9 @@ class LatentSearchEngine(torch.nn.Module):
     Performs multi-step non-autoregressive beam search directly in continuous latent space:
     At depth d, expands candidates z_{d+1} = T_theta(z_d, a), evaluates prospective value V(z_{d+1})
     and epistemic variance U(z_{d+1}). Prunes to top beam_width trajectories at each depth.
-    Integrates step-wise Process Reward (PRM) scoring and conformal risk bounds.
+    Integrates step-wise Process Reward (PRM) scoring and a one-sided Gaussian
+    lower bound ``V - z_{1-alpha} * sqrt(Var)`` (kept under the name
+    ``conformal_bound``; it is not a conformal guarantee).
     """
 
     def __init__(
@@ -1053,8 +1282,13 @@ class LatentSearchEngine(torch.nn.Module):
         b_width = max(1, int(beam_width if beam_width is not None else self.beam_width))
         m_depth = max(1, int(max_depth if max_depth is not None else self.max_depth))
         c_alpha = float(conformal_alpha if conformal_alpha is not None else self.conformal_alpha)
+        if not (0.0 < c_alpha < 1.0):
+            raise ValueError(f"conformal_alpha must be in (0, 1), got {c_alpha!r}")
 
-        q_conformal = 1.645 if abs(c_alpha - 0.05) < 1e-4 else math.sqrt(max(0.1, -2.0 * math.log(c_alpha)))
+        # One-sided Gaussian lower bound V - z_{1-alpha} * sqrt(Var): the value head's
+        # variance is treated as Gaussian. This is not a conformal guarantee (nothing is
+        # calibrated here); the name is kept for compatibility.
+        q_conformal = statistics.NormalDist().inv_cdf(1.0 - c_alpha)
 
         init_val, init_var = self._evaluate_value_and_variance(z_init, val_head)
         init_conf_bound = init_val - q_conformal * math.sqrt(init_var)
@@ -1186,6 +1420,447 @@ class LatentSearchEngine(torch.nn.Module):
         )
 
 
+# --------------------------------------------------------------------------------------
+# Per-primitive result builders
+# --------------------------------------------------------------------------------------
+# One builder per primitive turns a raw model branch dict into a typed result with its
+# abstention verdict. ``RhenEngine.evaluate`` and ``RhenEngine.speculative_cascade`` both
+# use them, so the same branch output always yields the same result and verdict.
+
+
+class _ResultContext:
+    """Engine hooks a builder needs; keeps the builders free of ``self``.
+
+    Attributes:
+        conformal_and_energy: ``(raw, probabilities, scores, temperature) -> (set, energy)``.
+        schema_mutation: ``(raw, question_text) -> Optional[SchemaMutation]``.
+        verdict: keyword arguments of ``GeometricAbstentionGate.evaluate`` -> verdict.
+        state_text: The state as text, used to locate an extracted span.
+    """
+
+    __slots__ = ("conformal_and_energy", "schema_mutation", "verdict", "state_text")
+
+    def __init__(self, conformal_and_energy, schema_mutation, verdict, state_text: str = "") -> None:
+        self.conformal_and_energy = conformal_and_energy
+        self.schema_mutation = schema_mutation
+        self.verdict = verdict
+        self.state_text = state_text
+
+
+def _raw_temperature(raw: Dict[str, Any]) -> float:
+    return float(raw.get("temperature", 1.0))
+
+
+def _raw_probabilities(raw: Dict[str, Any], what: str) -> List[float]:
+    probs = raw.get("probabilities")
+    if probs is None:
+        raise ValueError(f"{what}: the model returned no probabilities")
+    if isinstance(probs, torch.Tensor):
+        probs = probs.detach().cpu().reshape(-1).tolist()
+    return [float(p) for p in probs]
+
+
+def _build_noul_result(q: "Noul", raw: Dict[str, Any], ctx: _ResultContext) -> "NoulResult":
+    p_true = _raw_probabilities(raw, f"Noul {q.proposition!r}")[0]
+    noul_probs = {"Yes": p_true, "No": 1.0 - p_true}
+    temperature = _raw_temperature(raw)
+    conf_set, energy = ctx.conformal_and_energy(raw, noul_probs, raw.get("scores"), temperature)
+    return NoulResult(
+        proposition=q.proposition,
+        p_true=p_true,
+        decision=bool(p_true >= 0.5),
+        confidence=abs(p_true - 0.5) * 2.0,
+        temperature=temperature,
+        conformal_set=conf_set,
+        free_energy=energy,
+        schema_mutation=ctx.schema_mutation(raw, q.proposition),
+        abstention_verdict=ctx.verdict(probabilities=noul_probs, free_energy=energy, conformal_set=conf_set),
+    )
+
+
+def _build_choice_result(q: "Choice", raw: Dict[str, Any], ctx: _ResultContext) -> "ChoiceResult":
+    probs = _raw_probabilities(raw, f"Choice {q.question!r}")
+    prob_dict = {opt: p for opt, p in zip(q.options, probs)}
+    chosen_index = raw.get("chosen_index")
+    if chosen_index is None:
+        chosen_index = max(range(len(probs)), key=lambda i: probs[i]) if probs else 0
+    chosen_index = int(chosen_index)
+    chosen_label = raw.get("chosen_option")
+    if chosen_label is None:
+        chosen_label = q.options[chosen_index] if 0 <= chosen_index < len(q.options) else ""
+    typesafe_conf = raw.get("typesafe_confidence", None)
+    if typesafe_conf is None:
+        k = max(len(q.options), 2)
+        p_max = float(raw.get("confidence", max(probs) if probs else 0.0))
+        typesafe_conf = max(0.0, min(1.0, (p_max - 1.0 / k) / (1.0 - 1.0 / k)))
+    temperature = _raw_temperature(raw)
+    conf_set, energy = ctx.conformal_and_energy(raw, prob_dict, raw.get("scores"), temperature)
+    return ChoiceResult(
+        question=q.question,
+        choice_index=chosen_index,
+        choice_label=chosen_label,
+        probabilities=prob_dict,
+        raw_probabilities=probs,
+        confidence=float(typesafe_conf),
+        temperature=temperature,
+        conformal_set=conf_set,
+        free_energy=energy,
+        schema_mutation=ctx.schema_mutation(raw, q.question),
+        abstention_verdict=ctx.verdict(probabilities=prob_dict, free_energy=energy, conformal_set=conf_set),
+    )
+
+
+def _build_score_result(q: "Score", raw: Dict[str, Any], ctx: _ResultContext) -> "ScoreResult":
+    probs = _raw_probabilities(raw, f"Score {q.question!r}")
+    num_levels = len(probs)
+    norm_weights = [i / max(num_levels - 1, 1) for i in range(num_levels)]
+    expected_norm = sum(p * w for p, w in zip(probs, norm_weights))
+    expected_score = q.min_score + expected_norm * (q.max_score - q.min_score)
+
+    # Modal ordinal dispersion confidence
+    k_mode = int(max(range(num_levels), key=lambda i: probs[i])) if probs else 0
+    disp_mode = sum(p * abs(k - k_mode) for k, p in enumerate(probs))
+    disp_uniform = sum(abs(k - k_mode) for k in range(num_levels)) / max(num_levels, 1)
+    score_conf = max(0.0, min(1.0, 1.0 - (disp_mode / max(disp_uniform, 1e-6))))
+
+    level_dict = {f"Level {k}": p for k, p in enumerate(probs)}
+    temperature = _raw_temperature(raw)
+    conf_set, energy = ctx.conformal_and_energy(raw, level_dict, raw.get("scores"), temperature)
+    return ScoreResult(
+        question=q.question,
+        score=expected_score,
+        min_score=q.min_score,
+        max_score=q.max_score,
+        level_probabilities=probs,
+        confidence=score_conf,
+        temperature=temperature,
+        conformal_set=conf_set,
+        free_energy=energy,
+        schema_mutation=ctx.schema_mutation(raw, q.question),
+        abstention_verdict=ctx.verdict(probabilities=level_dict, free_energy=energy, conformal_set=conf_set),
+    )
+
+
+def _build_multichoice_result(q: "MultiChoice", raw: Dict[str, Any], ctx: _ResultContext) -> "MultiChoiceResult":
+    raw_probs = raw.get("probabilities", []) or []
+    if isinstance(raw_probs, torch.Tensor):
+        raw_probs = raw_probs.detach().cpu().reshape(-1).tolist()
+    raw_probs = [float(p) for p in raw_probs]
+    prob_dict = {opt: p for opt, p in zip(q.options, raw_probs)}
+    selected_indices = raw.get("selected_indices", [i for i, p in enumerate(raw_probs) if p >= q.threshold])
+    selected_options = raw.get(
+        "selected_options", [q.options[i] for i in selected_indices if i < len(q.options)]
+    )
+    conf = raw.get("confidence")
+    if conf is None:
+        conf = max(raw_probs) if raw_probs else 0.0
+    temperature = _raw_temperature(raw)
+    conf_set, energy = ctx.conformal_and_energy(raw, prob_dict, raw.get("scores"), temperature)
+    # Labels are independent, so the margin is each label's distance to the threshold.
+    verdict = ctx.verdict(
+        probabilities=prob_dict, free_energy=energy, conformal_set=conf_set,
+        margin_mode="threshold", threshold=float(q.threshold),
+    )
+    return MultiChoiceResult(
+        question=q.question,
+        selected_indices=selected_indices,
+        selected_options=selected_options,
+        probabilities=prob_dict,
+        raw_probabilities=raw_probs,
+        confidence=float(conf),
+        temperature=temperature,
+        threshold=q.threshold,
+        conformal_set=conf_set,
+        free_energy=energy,
+        schema_mutation=ctx.schema_mutation(raw, q.question),
+        abstention_verdict=verdict,
+    )
+
+
+def _build_range_result(q: "Range", raw: Dict[str, Any], ctx: _ResultContext) -> "RangeResult":
+    probs = raw.get("probabilities", [0.5, 0.5])
+    if len(probs) >= 2 and sum(probs[:2]) > 0:
+        p_high = probs[1] / sum(probs[:2])
+    else:
+        p_high = 0.5
+    default_expected = q.min_val + p_high * (q.max_val - q.min_val)
+    expected_val = float(raw.get("expected_value", default_expected))
+    conf = float(raw.get("confidence", abs(p_high - 0.5) * 2.0))
+    ci = float(raw.get("confidence_interval", 0.95))
+    span = q.max_val - q.min_val
+    half_w = span * (1.0 - conf) * 0.5 * ci
+    int_low = float(raw.get("interval_low", max(q.min_val, expected_val - half_w)))
+    int_high = float(raw.get("interval_high", min(q.max_val, expected_val + half_w)))
+
+    # A range has no categorical distribution, so no conformal set or energy is
+    # derived from synthetic probabilities or expected values: only the model's
+    # own values are used, and the free energy is None unless the model gives one.
+    conf_set = raw.get("conformal_set")
+    energy = raw.get("free_energy")
+    energy = None if energy is None else float(energy)
+    verdict = ctx.verdict(probabilities=None, free_energy=energy, conformal_set=conf_set)
+    return RangeResult(
+        question=q.question,
+        expected_value=expected_val,
+        interval_low=int_low,
+        interval_high=int_high,
+        confidence_interval=ci,
+        min_val=q.min_val,
+        max_val=q.max_val,
+        confidence=conf,
+        temperature=_raw_temperature(raw),
+        conformal_set=conf_set,
+        free_energy=energy,
+        schema_mutation=ctx.schema_mutation(raw, q.question),
+        abstention_verdict=verdict,
+    )
+
+
+def _build_extract_result(q: "Extract", raw: Dict[str, Any], ctx: _ResultContext) -> "ExtractResult":
+    extracted_val = raw.get("extracted_value", None)
+    start_i = raw.get("start_idx", None)
+    end_i = raw.get("end_idx", None)
+    conf = raw.get("confidence", None)
+
+    empty = not extracted_val
+    if empty:
+        # The model returned no value: report an empty value with zero confidence.
+        # No regex or structured-state lookup stands in for the model.
+        extracted_val = ""
+        start_i = 0
+        end_i = 0
+        conf = 0.0
+    elif conf is None:
+        conf = 0.0
+
+    if start_i is None or end_i is None:
+        start_i = ctx.state_text.find(extracted_val)
+        if start_i == -1:
+            start_i = 0
+        end_i = start_i + len(extracted_val)
+
+    conf = float(conf)
+    temperature = _raw_temperature(raw)
+    extract_probs = [conf, max(0.0, 1.0 - conf)]
+    conf_set, energy = ctx.conformal_and_energy(raw, extract_probs, raw.get("scores"), temperature)
+    # The confidence is the probability that the extracted span is right: test it
+    # on its own, not as a margin against its complement (which would let a
+    # confidence of 0.02 answer).
+    verdict = ctx.verdict(
+        probabilities=[conf], free_energy=energy, conformal_set=conf_set, margin_mode="confidence",
+    )
+    if empty:
+        verdict = AbstentionVerdict(
+            decision=ABSTAIN,
+            reasons=["no value extracted"] + [r for r in verdict.reasons if not r.startswith("confidence ")],
+            free_energy=verdict.free_energy,
+            conformal_size=verdict.conformal_size,
+            hull_distance=verdict.hull_distance,
+            max_probability=verdict.max_probability,
+        )
+    return ExtractResult(
+        slot_name=q.slot_name,
+        extracted_value=extracted_val,
+        start_idx=int(start_i),
+        end_idx=int(end_i),
+        confidence=conf,
+        temperature=temperature,
+        conformal_set=conf_set,
+        free_energy=energy,
+        schema_mutation=ctx.schema_mutation(raw, q.slot_name),
+        abstention_verdict=verdict,
+    )
+
+
+_RESULT_BUILDERS: Dict[str, Callable[[Any, Dict[str, Any], _ResultContext], Any]] = {
+    "noul": _build_noul_result,
+    "choice": _build_choice_result,
+    "score": _build_score_result,
+    "multichoice": _build_multichoice_result,
+    "range": _build_range_result,
+    "extract": _build_extract_result,
+}
+
+#: Leaf primitive classes and their builder keys, in dispatch order.
+_LEAF_PRIMITIVES: Tuple[Tuple[type, str], ...] = (
+    (Noul, "noul"),
+    (Choice, "choice"),
+    (Score, "score"),
+    (MultiChoice, "multichoice"),
+    (Range, "range"),
+    (Extract, "extract"),
+)
+
+
+def _build_result(kind: str, question: Any, raw: Any, ctx: _ResultContext) -> Any:
+    """Typed result for one branch; raw tuples return the model's dict unchanged."""
+    if kind == "raw":
+        return raw
+    if not isinstance(raw, dict):
+        # A bare value carries no probabilities or confidence; inventing them would
+        # report certainty the model never expressed.
+        raise TypeError(f"branch for {kind} returned {type(raw).__name__}, expected a dict")
+    return _RESULT_BUILDERS[kind](question, raw, ctx)
+
+
+def _stage_context_value(res: Any) -> Tuple[Optional[str], Any]:
+    """``(key, value)`` a finished stage contributes to a cascade's decisions."""
+    if isinstance(res, NoulResult):
+        return res.proposition, res.decision
+    if isinstance(res, ChoiceResult):
+        return res.question, res.choice_label
+    if isinstance(res, ScoreResult):
+        return res.question, res.score
+    if isinstance(res, MultiChoiceResult):
+        return res.question, res.selected_options
+    if isinstance(res, RangeResult):
+        return res.question, res.expected_value
+    if isinstance(res, ExtractResult):
+        return res.slot_name, res.extracted_value
+    return None, None
+
+
+def _assemble_cascade_result(cascade: "Cascade", stage_results: List[Any]) -> "CascadeResult":
+    """Aggregate finished stage results into a :class:`CascadeResult`."""
+    context: Dict[str, Any] = {}
+    for res in stage_results:
+        key, value = _stage_context_value(res)
+        if key is not None:
+            context[key] = value
+
+    confidences = [res.confidence for res in stage_results if hasattr(res, "confidence")]
+    temperatures = [res.temperature for res in stage_results if hasattr(res, "temperature")]
+    confidence = sum(confidences) / len(confidences) if confidences else 0.0
+    temperature = sum(temperatures) / len(temperatures) if temperatures else 0.0
+
+    stage_energies = [getattr(s, "free_energy", None) for s in stage_results if getattr(s, "free_energy", None) is not None]
+    free_energy = max(stage_energies) if stage_energies else None
+
+    stage_mutations = [getattr(s, "schema_mutation", None) for s in stage_results if getattr(s, "schema_mutation", None) is not None]
+    schema_mutation = stage_mutations[-1] if stage_mutations else None
+
+    stage_conformal = [getattr(s, "conformal_set", None) for s in stage_results if getattr(s, "conformal_set", None) is not None]
+    if stage_conformal:
+        is_ambiguous = any(c.get("is_ambiguous", False) for c in stage_conformal)
+        is_empty = any(c.get("is_empty", False) for c in stage_conformal)
+        conformal_set = {
+            "is_ambiguous": is_ambiguous,
+            "is_singleton": not is_ambiguous and not is_empty,
+            "is_empty": is_empty,
+            "stage_conformal_sets": stage_conformal,
+        }
+    else:
+        conformal_set = None
+
+    any_abstained = any(getattr(s, "should_abstain", False) for s in stage_results)
+    reasons = [
+        f"stage {idx}: {r}"
+        for idx, s in enumerate(stage_results)
+        if hasattr(s, "abstention_verdict") and s.abstention_verdict
+        for r in s.abstention_verdict.reasons
+    ]
+    cascade_verdict = AbstentionVerdict(
+        decision=ABSTAIN if any_abstained else ANSWER,
+        reasons=reasons,
+        free_energy=free_energy,
+    )
+
+    return CascadeResult(
+        id=cascade.id,
+        stages=stage_results,
+        decisions=context,
+        confidence=confidence,
+        temperature=temperature,
+        conformal_set=conformal_set,
+        free_energy=free_energy,
+        schema_mutation=schema_mutation,
+        abstention_verdict=cascade_verdict,
+    )
+
+
+def _flatten_questions(questions: Sequence[Any]) -> Tuple[List[Tuple[str, Any]], List[Any]]:
+    """Flatten questions, expanding cascades into their stages.
+
+    Returns ``(leaves, plan)``: ``leaves`` is the ``(kind, question)`` list sent to the
+    model as branches, in order; ``plan`` has one entry per input question, either a
+    leaf index or ``("cascade", cascade, sub_plan)``.
+    """
+    leaves: List[Tuple[str, Any]] = []
+
+    def visit(q: Any) -> Any:
+        if isinstance(q, Cascade):
+            if not q.stages:
+                raise ValueError("Cascade requires at least one stage")
+            return ("cascade", q, [visit(stage) for stage in q.stages])
+        for cls, kind in _LEAF_PRIMITIVES:
+            if isinstance(q, cls):
+                leaves.append((kind, q))
+                return len(leaves) - 1
+        if isinstance(q, tuple):
+            leaves.append(("raw", q))
+            return len(leaves) - 1
+        if isinstance(q, JointChoice):
+            raise TypeError("JointChoice is only supported as a top-level question, not inside a Cascade")
+        raise TypeError(f"Unsupported question specification: {type(q)}")
+
+    plan = [visit(q) for q in questions]
+    return leaves, plan
+
+
+def _assemble_plan(entry: Any, leaf_results: List[Any]) -> Any:
+    if isinstance(entry, int):
+        return leaf_results[entry]
+    _, cascade, sub_plan = entry
+    return _assemble_cascade_result(cascade, [_assemble_plan(sub, leaf_results) for sub in sub_plan])
+
+
+def _check_packed_matches(packed: "PackedRhenSequence", tuples: List[Any]) -> None:
+    """A packed state must hold exactly the requested questions, in order."""
+    branches = list(getattr(packed, "branches", []) or [])
+    if len(branches) != len(tuples):
+        raise ValueError(
+            f"packed state has {len(branches)} branches but {len(tuples)} questions were asked"
+        )
+    for idx, (branch, tup) in enumerate(zip(branches, tuples)):
+        question = str(tup[0]) if len(tup) > 0 else ""
+        options = [str(o) for o in tup[1]] if len(tup) > 1 and isinstance(tup[1], (list, tuple)) else None
+        got_q = str(getattr(branch, "question_text", ""))
+        got_o = [str(o) for o in (getattr(branch, "options", None) or [])]
+        if got_q != question or (options is not None and got_o != options):
+            raise ValueError(
+                f"packed branch {idx} is {got_q!r} {got_o} but question {idx} is {question!r} {options}"
+            )
+
+
+def _primitive_from_branch(branch: Any) -> Tuple[str, Any]:
+    """Rebuild the primitive a packed branch was built from (for speculative trees)."""
+    prim = str(getattr(branch, "primitive_type", "choice") or "choice").lower()
+    meta = getattr(branch, "metadata", None) or {}
+    text = str(getattr(branch, "question_text", ""))
+    options = [str(o) for o in (getattr(branch, "options", None) or [])]
+    if prim == "noul":
+        return "noul", Noul(proposition=text)
+    if prim == "score":
+        kw: Dict[str, Any] = {"min_score": float(meta.get("min_score", 0.0)), "max_score": float(meta.get("max_score", 10.0))}
+        if options:
+            kw["levels"] = options
+        return "score", Score(question=text, **kw)
+    if prim == "multichoice":
+        return "multichoice", MultiChoice(question=text, options=options, threshold=float(meta.get("threshold", 0.5)))
+    if prim == "range":
+        return "range", Range(question=text, min_val=float(meta.get("min_val", 0.0)), max_val=float(meta.get("max_val", 100.0)))
+    if prim == "extract":
+        return "extract", Extract(slot_name=str(meta.get("slot_name", text)), query=text)
+    return "choice", Choice(question=text, options=options)
+
+
+def _primitive_kind(q: Any) -> Optional[str]:
+    for cls, kind in _LEAF_PRIMITIVES:
+        if isinstance(q, cls):
+            return kind
+    return None
+
+
 class RhenEngine:
     """
     Rhen Parallel Decision Engine.
@@ -1283,8 +1958,17 @@ class RhenEngine:
         effort: Optional[str] = None,
         num_loops: Optional[int] = None,
     ) -> Optional[int]:
-        """Resolve per-call recurrent loop budget from ``effort`` and/or ``num_loops``."""
+        """Resolve per-call recurrent loop budget from ``effort`` and/or ``num_loops``.
+
+        Raises:
+            TypeError: ``num_loops`` is not an integer (``bool`` included).
+            ValueError: ``num_loops < 1`` or an unknown ``effort``.
+        """
         if num_loops is not None:
+            if isinstance(num_loops, bool) or not isinstance(num_loops, numbers.Integral):
+                raise TypeError(f"num_loops must be an integer >= 1, got {num_loops!r}")
+            if num_loops < 1:
+                raise ValueError(f"num_loops must be >= 1, got {num_loops}")
             return int(num_loops)
         if effort is None:
             return None
@@ -1311,6 +1995,9 @@ class RhenEngine:
         conformal_set: Optional[Dict[str, Any]] = None,
         option_latents: Optional[Sequence[Sequence[float]]] = None,
         query_latent: Optional[Sequence[float]] = None,
+        *,
+        margin_mode: str = "top2",
+        threshold: float = 0.5,
     ) -> "AbstentionVerdict":
         """Decide whether to answer, abstain, or ask for clarification.
 
@@ -1329,13 +2016,69 @@ class RhenEngine:
         ``NeedClarification`` is separated from ``Abstain`` because they call for
         different behaviour: an abstain means "no answer exists here", while a
         clarification means "an answer may exist but the question is ambiguous".
+
+        The energy cut-off is the engine's ``ood_detector.ood_threshold`` unless the
+        gate was given an explicit ``free_energy_threshold``. ``margin_mode`` and
+        ``threshold`` are passed to :meth:`GeometricAbstentionGate.evaluate`.
         """
-        return self.abstention_gate.evaluate(
+        gate = getattr(self, "abstention_gate", None)
+        if gate is None:
+            gate = GeometricAbstentionGate()
+        gate_kwargs: Dict[str, Any] = {}
+        if margin_mode != "top2":
+            gate_kwargs["margin_mode"] = margin_mode
+            gate_kwargs["threshold"] = threshold
+        if isinstance(gate, GeometricAbstentionGate):
+            detector = getattr(self, "ood_detector", None)
+            ood_threshold = getattr(detector, "ood_threshold", None)
+            if ood_threshold is not None:
+                gate_kwargs["free_energy_threshold"] = float(ood_threshold)
+        return gate.evaluate(
             probabilities=probabilities,
             free_energy=free_energy,
             conformal_set=conformal_set,
             option_latents=option_latents,
             query_latent=query_latent,
+            **gate_kwargs,
+        )
+
+    # ---------------------------------------------------------------------------------
+    # Inference plumbing
+    # ---------------------------------------------------------------------------------
+
+    def _inference_lock(self) -> "threading.RLock":
+        """The model's inference lock (shared by every engine on the same model)."""
+        return _model_inference_lock(getattr(self, "model", None))
+
+    @contextmanager
+    def _inference_context(self):
+        """Hold the model lock, disable autograd and run the model in eval mode.
+
+        The caller's train/eval mode is restored on exit. ``no_grad`` is used rather
+        than ``inference_mode`` because latents produced here are handed to user
+        callables, which may combine them with tensors that require grad.
+        """
+        model = getattr(self, "model", None)
+        with self._inference_lock():
+            was_training = bool(getattr(model, "training", False))
+            if was_training:
+                model.eval()
+            try:
+                with torch.no_grad():
+                    yield
+            finally:
+                if was_training:
+                    model.train(True)
+
+    def _result_context(self, state: Any = "") -> _ResultContext:
+        """Bind the engine's hooks for the shared result builders."""
+        return _ResultContext(
+            conformal_and_energy=lambda raw, probs, scores, temperature: self._extract_conformal_and_energy(
+                raw, probabilities=probs, scores=scores, temperature=temperature
+            ),
+            schema_mutation=self._extract_schema_mutation,
+            verdict=self.abstention_verdict,
+            state_text=str(state),
         )
 
     # ---------------------------------------------------------------------------------
@@ -1523,7 +2266,8 @@ class RhenEngine:
             options: Candidate actions to search over.
             beam_width: Number of hypotheses kept at each depth.
             horizon: Number of latent steps to expand.
-            length_norm: Depth divisor for length normalisation (0 disables it).
+            length_norm: When truthy, divide each score by the hypothesis depth
+                (the mean per-step log-probability); 0 disables it.
             max_expansions: Hard cap on total expanded hypotheses, bounding cost.
 
         Returns:
@@ -1556,10 +2300,12 @@ class RhenEngine:
 
         # Beam expansion. Each hypothesis accumulates a per-step log-probability;
         # a wider beam is a strictly larger search, never a different one.
-        beam: List[Dict[str, Any]] = [
-            {"option": o, "logp": s, "sequence": [o], "steps": 0}
-            for o, s in base.items()
-        ]
+        width = max(1, int(beam_width))
+        beam: List[Dict[str, Any]] = sorted(
+            ({"option": o, "logp": s, "sequence": [o], "steps": 0} for o, s in base.items()),
+            key=lambda h: h["logp"],
+            reverse=True,
+        )[:width]
         expansions = 0
 
         # Time the *expansion* separately from scoring the options. The < 5 ms
@@ -1592,13 +2338,14 @@ class RhenEngine:
             if not candidates:
                 break
             candidates.sort(key=lambda h: h["logp"], reverse=True)
-            beam = candidates[: max(1, int(beam_width))]
+            beam = candidates[:width]
 
         expand_ms = (_time.perf_counter() - expand_started) * 1000.0
 
         hypotheses = []
         for hyp in beam:
-            denom = hyp["steps"] if (length_norm and hyp["steps"] > 0) else 1
+            # A hypothesis of depth h sums h per-step log-probabilities.
+            denom = (hyp["steps"] + 1) if length_norm else 1
             hypotheses.append(
                 {
                     "sequence": list(hyp["sequence"]),
@@ -1654,20 +2401,16 @@ class RhenEngine:
         if not isinstance(packed, PackedRhenSequence):
             return None
 
-        details = self.model.forward_rhen(packed)[0]
-        opt_layers = details.get("opt_layers", None)
-        if not opt_layers:
-            return None
+        with self._inference_context():
+            details = self.model.forward_rhen(packed)[0]
+            opts = self._fused_option_latents(details)
+            if opts is None:
+                return None
+            z_init = opts.mean(dim=1)          # [B, D] pooled state latent
 
-        pointer_head = self.model.recurrent_core.rhen.pointer_head
-        opts = pointer_head.fuse_layers(
-            [o if o.ndim == 3 else o.unsqueeze(0) for o in opt_layers]
-        )
-        z_init = opts.mean(dim=1)          # [B, D] pooled state latent
-
-        out = self.model.simulate_latent_rollout(
-            state_repr=z_init, option_reprs=opts[0], horizon=max(1, int(horizon))
-        )
+            out = self.model.simulate_latent_rollout(
+                state_repr=z_init, option_reprs=opts[0], horizon=max(1, int(horizon))
+            )
         values = out.get("prospective_values", None)
         if values is None:
             return None
@@ -1678,6 +2421,42 @@ class RhenEngine:
         # the whole graph for a value we only ever read).
         row = row.detach().reshape(-1).tolist()
         return {opt: float(row[i]) for i, opt in enumerate(options) if i < len(row)}
+
+    def _rhen_module(self) -> Any:
+        """The model's Rhen decision module, looking through the checkpoint wrapper."""
+        core = getattr(self.model, "_core_block", None)
+        if core is None:
+            core = getattr(self.model, "recurrent_core", None)
+        return getattr(core, "rhen", None) if core is not None else None
+
+    def _fused_option_latents(self, details: Dict[str, Any]) -> Optional[torch.Tensor]:
+        """Fuse a branch's per-layer option latents into ``[B, K, D]`` (None if unavailable)."""
+        opt_layers = details.get("opt_layers", None)
+        if not opt_layers:
+            return None
+        rhen_mod = self._rhen_module()
+        pointer_head = getattr(rhen_mod, "pointer_head", None)
+        if pointer_head is None:
+            return None
+        return pointer_head.fuse_layers([o if o.ndim == 3 else o.unsqueeze(0) for o in opt_layers])
+
+    def _latent_state_details(
+        self, state: Any, root_question: Any, candidate_branches: Sequence[Union[str, int]]
+    ) -> Tuple[Optional[torch.Tensor], Optional[Dict[str, Any]]]:
+        """One locked, gradient-free forward: ``(pooled state latent, branch details)``."""
+        if not hasattr(self.model, "forward_rhen"):
+            return None, None
+        packer = self.packer or get_rhen_packer(self.tokenizer)
+        packed = packer.pack(
+            state=state,
+            questions_and_options=[(str(root_question), [str(c) for c in candidate_branches])],
+            device=self.device,
+        )
+        with self._inference_context():
+            details = self.model.forward_rhen(packed)[0]
+            opts = self._fused_option_latents(details)
+            state_repr = opts.mean(dim=1) if opts is not None else None
+        return state_repr, details
 
     def _extract_conformal_and_energy(
         self,
@@ -1852,27 +2631,34 @@ class RhenEngine:
 
         Extracts continuous state representations via model packing/forward passes or latent
         projections, expands candidates in pure latent space, scores step-wise Process Rewards (PRM),
-        and computes calibrated conformal risk bounds.
+        and computes a one-sided Gaussian lower bound on each value (see ``LatentSearchResult``).
+        The model forward runs under the model lock, without autograd and in eval mode.
         """
-        state_repr = None
         if isinstance(state, torch.Tensor):
             state_repr = state
-        elif hasattr(self.model, "forward_rhen"):
-            packer = self.packer or get_rhen_packer(self.tokenizer)
-            packed = packer.pack(
-                state=state,
-                questions_and_options=[(str(root_question), [str(c) for c in candidate_branches])],
-                device=self.device,
-            )
-            details = self.model.forward_rhen(packed)[0]
-            opt_layers = details.get("opt_layers", None)
-            if opt_layers:
-                rec_core = getattr(self.model, "recurrent_core", None)
-                rhen_mod = getattr(rec_core, "rhen", None) if rec_core is not None else None
-                if rhen_mod is not None and hasattr(rhen_mod, "pointer_head"):
-                    opts = rhen_mod.pointer_head.fuse_layers([o if o.ndim == 3 else o.unsqueeze(0) for o in opt_layers])
-                    state_repr = opts.mean(dim=1)
+        else:
+            state_repr, _ = self._latent_state_details(state, root_question, candidate_branches)
+        return self._latent_search_from_repr(
+            state, root_question, candidate_branches, state_repr,
+            beam_width=beam_width, max_depth=max_depth, transition_operator=transition_operator,
+            prospective_value_head=prospective_value_head, prm_scorer=prm_scorer,
+            conformal_alpha=conformal_alpha,
+        )
 
+    def _latent_search_from_repr(
+        self,
+        state: Any,
+        root_question: Any,
+        candidate_branches: Sequence[Union[str, int]],
+        state_repr: Optional[torch.Tensor],
+        beam_width: int = 3,
+        max_depth: int = 3,
+        transition_operator: Optional[Callable] = None,
+        prospective_value_head: Optional[Callable] = None,
+        prm_scorer: Optional[Callable] = None,
+        conformal_alpha: float = 0.05,
+    ) -> LatentSearchResult:
+        """Run the latent beam search from an already computed state latent."""
         if state_repr is None:
             # No latent for this state: use a deterministic pseudo-latent (sha256 seed).
             g = torch.Generator(device="cpu").manual_seed(_stable_seed("state", str(state), str(root_question)))
@@ -1896,6 +2682,31 @@ class RhenEngine:
             max_depth=max_depth,
         )
 
+    @staticmethod
+    def _speculative_branch_questions(
+        packed: Any, root_question: Any, speculative_branches: Dict[Any, List[Any]]
+    ) -> List[Any]:
+        """The caller's question object behind each packed branch (None when unknown).
+
+        Branch 0 is the root; every later branch names its parent option in
+        ``condition_option_idx`` and appears in the order of that option's list.
+        """
+        out: List[Any] = [root_question]
+        used: Dict[Any, int] = {}
+        for meta in list(packed.branches)[1:]:
+            key = getattr(meta, "condition_option_idx", None)
+            children = speculative_branches.get(key)
+            if children is None and key is not None:
+                for alt in (str(key),) + ((int(key),) if str(key).lstrip("-").isdigit() else ()):
+                    children = speculative_branches.get(alt)
+                    if children is not None:
+                        key = alt
+                        break
+            n = used.get(key, 0)
+            used[key] = n + 1
+            out.append(children[n] if children is not None and n < len(children) else None)
+        return out
+
     def speculative_cascade(
         self,
         state: Any,
@@ -1913,26 +2724,27 @@ class RhenEngine:
         """
         packer = getattr(self, "packer", None) or get_rhen_packer(self.tokenizer)
 
-        packed = packer.build_speculative_tree_pack(
-            state=state,
-            root_question=root_question,
-            speculative_branches=speculative_branches,
-            latent_tensors=latent_tensors,
-            device=self.device,
-        )
+        with self._inference_lock():
+            packed = packer.build_speculative_tree_pack(
+                state=state,
+                root_question=root_question,
+                speculative_branches=speculative_branches,
+                latent_tensors=latent_tensors,
+                device=self.device,
+            )
 
-        if hasattr(self.model, "evaluate_rhen"):
-            raw_results = self.model.evaluate_rhen(
-                packed_or_state=packed,
-                tokenizer=self.tokenizer,
-            )
-        elif hasattr(self.model, "forward_rhen"):
-            raw_results = self.model.forward_rhen(
-                packed_or_state=packed,
-                tokenizer=self.tokenizer,
-            )
-        else:
-            raise NotImplementedError("Model does not expose evaluate_rhen or forward_rhen for packed sequences.")
+            if hasattr(self.model, "evaluate_rhen"):
+                raw_results = self.model.evaluate_rhen(
+                    packed_or_state=packed,
+                    tokenizer=self.tokenizer,
+                )
+            elif hasattr(self.model, "forward_rhen"):
+                raw_results = self.model.forward_rhen(
+                    packed_or_state=packed,
+                    tokenizer=self.tokenizer,
+                )
+            else:
+                raise NotImplementedError("Model does not expose evaluate_rhen or forward_rhen for packed sequences.")
 
         if isinstance(raw_results, dict):
             if "all_results" in raw_results:
@@ -1945,151 +2757,31 @@ class RhenEngine:
         elif not isinstance(raw_results, list):
             raw_results = [raw_results]
 
-        unpacked_results: List[Any] = []
-        for b_idx, (branch_meta, raw_res) in enumerate(zip(packed.branches, raw_results)):
+        for b_idx, raw_res in enumerate(raw_results):
             if not isinstance(raw_res, dict):
                 # A bare value carries no probabilities or confidence; inventing them would
                 # report certainty the model never expressed.
                 raise TypeError(
                     f"speculative_cascade branch {b_idx} returned {type(raw_res).__name__}, expected a dict"
                 )
-            prim = getattr(branch_meta, "primitive_type", "choice")
-            meta = getattr(branch_meta, "metadata", None) or {}
-            sm = self._extract_schema_mutation(raw_res, branch_meta.question_text)
+        if len(raw_results) != len(packed.branches):
+            raise ValueError(
+                f"speculative_cascade: the model returned {len(raw_results)} results for "
+                f"{len(packed.branches)} packed branches"
+            )
 
-            if prim == "noul":
-                p_true = raw_res["probabilities"][0] if "probabilities" in raw_res else 0.5
-                noul_probs = {"Yes": p_true, "No": 1.0 - p_true}
-                conf_set, energy = self._extract_conformal_and_energy(
-                    raw_res, probabilities=noul_probs, scores=raw_res.get("scores"), temperature=raw_res.get("temperature", 1.0)
-                )
-                res_obj = NoulResult(
-                    proposition=branch_meta.question_text,
-                    p_true=p_true,
-                    decision=bool(p_true >= 0.5),
-                    confidence=abs(p_true - 0.5) * 2.0,
-                    temperature=raw_res.get("temperature", 1.0),
-                    conformal_set=conf_set,
-                    free_energy=energy,
-                    schema_mutation=sm,
-                )
-            elif prim == "score":
-                probs = raw_res.get("probabilities", [0.2] * 5)
-                num_levels = len(probs)
-                min_s = float(meta.get("min_score", 0.0))
-                max_s = float(meta.get("max_score", 10.0))
-                norm_weights = [i / max(num_levels - 1, 1) for i in range(num_levels)]
-                expected_norm = sum(p * w for p, w in zip(probs, norm_weights))
-                expected_score = min_s + expected_norm * (max_s - min_s)
-                conf = float(raw_res.get("confidence", 0.5))
-                level_dict = {f"Level {k}": p for k, p in enumerate(probs)}
-                conf_set, energy = self._extract_conformal_and_energy(
-                    raw_res, probabilities=level_dict, scores=raw_res.get("scores"), temperature=raw_res.get("temperature", 1.0)
-                )
-                res_obj = ScoreResult(
-                    question=branch_meta.question_text,
-                    score=expected_score,
-                    min_score=min_s,
-                    max_score=max_s,
-                    level_probabilities=probs,
-                    confidence=conf,
-                    temperature=raw_res.get("temperature", 1.0),
-                    conformal_set=conf_set,
-                    free_energy=energy,
-                    schema_mutation=sm,
-                )
-            elif prim == "multichoice":
-                raw_probs = raw_res.get("probabilities", [])
-                prob_dict = {opt: p for opt, p in zip(branch_meta.options, raw_probs)}
-                thresh = float(meta.get("threshold", 0.5))
-                selected_indices = raw_res.get("selected_indices", [i for i, p in enumerate(raw_probs) if p >= thresh])
-                selected_options = raw_res.get("selected_options", [branch_meta.options[i] for i in selected_indices if i < len(branch_meta.options)])
-                conf = float(raw_res.get("confidence", max(raw_probs) if raw_probs else 0.5))
-                conf_set, energy = self._extract_conformal_and_energy(
-                    raw_res, probabilities=prob_dict, scores=raw_res.get("scores"), temperature=float(raw_res.get("temperature", 1.0))
-                )
-                res_obj = MultiChoiceResult(
-                    question=branch_meta.question_text,
-                    selected_indices=selected_indices,
-                    selected_options=selected_options,
-                    probabilities=prob_dict,
-                    raw_probabilities=raw_probs,
-                    confidence=conf,
-                    temperature=float(raw_res.get("temperature", 1.0)),
-                    threshold=thresh,
-                    conformal_set=conf_set,
-                    free_energy=energy,
-                    schema_mutation=sm,
-                )
-            elif prim == "range":
-                expected_val = float(raw_res.get("expected_value", 50.0))
-                int_low = float(raw_res.get("interval_low", 40.0))
-                int_high = float(raw_res.get("interval_high", 60.0))
-                min_v = float(meta.get("min_val", 0.0))
-                max_v = float(meta.get("max_val", 100.0))
-                conf = float(raw_res.get("confidence", 0.5))
-                # A range has no categorical distribution, so no conformal set or energy is
-                # derived from synthetic probabilities: only the model's own values are used.
-                conf_set = raw_res.get("conformal_set")
-                energy = raw_res.get("free_energy")
-                energy = None if energy is None else float(energy)
-                res_obj = RangeResult(
-                    question=branch_meta.question_text,
-                    expected_value=expected_val,
-                    interval_low=int_low,
-                    interval_high=int_high,
-                    confidence_interval=0.95,
-                    min_val=min_v,
-                    max_val=max_v,
-                    confidence=conf,
-                    temperature=float(raw_res.get("temperature", 1.0)),
-                    conformal_set=conf_set,
-                    free_energy=energy,
-                    schema_mutation=sm,
-                )
-            elif prim == "extract":
-                extracted_val = raw_res.get("extracted_value") or ""
-                # No extracted value means no evidence: empty value, zero confidence.
-                conf = float(raw_res.get("confidence", 0.0)) if extracted_val else 0.0
-                conf_set, energy = self._extract_conformal_and_energy(
-                    raw_res, probabilities=[conf, 1.0 - conf], scores=raw_res.get("scores"), temperature=float(raw_res.get("temperature", 1.0))
-                )
-                res_obj = ExtractResult(
-                    slot_name=meta.get("slot_name", branch_meta.question_text),
-                    extracted_value=extracted_val,
-                    start_idx=int(raw_res.get("start_idx", 0)),
-                    end_idx=int(raw_res.get("end_idx", 0)),
-                    confidence=conf,
-                    temperature=float(raw_res.get("temperature", 1.0)),
-                    conformal_set=conf_set,
-                    free_energy=energy,
-                    schema_mutation=sm,
-                )
-            else:
-                # Default ChoiceResult
-                probs_list = raw_res.get("probabilities", [])
-                prob_dict = {opt: p for opt, p in zip(branch_meta.options, probs_list)}
-                typesafe_conf = raw_res.get("typesafe_confidence", None)
-                if typesafe_conf is None:
-                    K = max(len(branch_meta.options), 2)
-                    p_max = float(raw_res.get("confidence", 0.5))
-                    typesafe_conf = max(0.0, min(1.0, (p_max - 1.0 / K) / (1.0 - 1.0 / K)))
-                conf_set, energy = self._extract_conformal_and_energy(
-                    raw_res, probabilities=prob_dict, scores=raw_res.get("scores"), temperature=raw_res.get("temperature", 1.0)
-                )
-                res_obj = ChoiceResult(
-                    question=branch_meta.question_text,
-                    choice_index=raw_res.get("chosen_index", 0),
-                    choice_label=raw_res.get("chosen_option", branch_meta.options[0] if branch_meta.options else ""),
-                    probabilities=prob_dict,
-                    raw_probabilities=probs_list,
-                    confidence=typesafe_conf,
-                    temperature=raw_res.get("temperature", 1.0),
-                    conformal_set=conf_set,
-                    free_energy=energy,
-                    schema_mutation=sm,
-                )
-            unpacked_results.append(res_obj)
+        # Typed results come from the same per-primitive builders as ``evaluate``, so
+        # verdicts, confidences and the engine's gate settings agree with it.
+        ctx = self._result_context(state)
+        originals = self._speculative_branch_questions(packed, root_question, speculative_branches)
+        unpacked_results: List[Any] = []
+        for branch_meta, original, raw_res in zip(packed.branches, originals, raw_results):
+            kind = _primitive_kind(original) if original is not None else None
+            if kind is not None and str(original.to_tuple()[0]) != str(branch_meta.question_text):
+                kind = None  # not the object this branch was packed from
+            if kind is None:
+                kind, original = _primitive_from_branch(branch_meta)
+            unpacked_results.append(_build_result(kind, original, raw_res, ctx))
 
         root_result = unpacked_results[0]
         unpacked_speculative: Dict[int, List[Any]] = {}
@@ -2280,309 +2972,87 @@ class RhenEngine:
                 latent_tensors=latent_tensors, effort=effort, num_loops=num_loops, **kwargs,
             )
 
-        tuples = []
-        types = []
-        for q in questions:
-            if isinstance(q, Noul):
-                tuples.append(q.to_tuple())
-                types.append(("noul", q))
-            elif isinstance(q, Choice):
-                tuples.append(q.to_tuple())
-                types.append(("choice", q))
-            elif isinstance(q, Score):
-                tuples.append(q.to_tuple())
-                types.append(("score", q))
-            elif isinstance(q, MultiChoice):
-                tuples.append(q.to_tuple())
-                types.append(("multichoice", q))
-            elif isinstance(q, Range):
-                tuples.append(q.to_tuple())
-                types.append(("range", q))
-            elif isinstance(q, Extract):
-                tuples.append(q.to_tuple())
-                types.append(("extract", q))
-            elif isinstance(q, Cascade):
-                tuples.append(q.to_tuple())
-                types.append(("cascade", q))
-            elif isinstance(q, tuple):
-                tuples.append(q)
-                types.append(("raw", q))
-            else:
-                raise TypeError(f"Unsupported question specification: {type(q)}")
+        # Cascades are flattened into the parent batch: their stages are ordinary
+        # branches of this one forward (static stages never see each other's output).
+        leaves, plan = _flatten_questions(questions)
+        tuples = [q if kind == "raw" else q.to_tuple() for kind, q in leaves]
+        # Validate before any model work.
+        resolved_loops = self._resolve_effort_loops(effort=effort, num_loops=num_loops)
 
         packer = getattr(self, "packer", None) or get_rhen_packer(self.tokenizer)
 
-        # Support state deltas and continuous latent grounding
-        packed_input = None
         if isinstance(state, PackedRhenSequence):
-            packed_input = state
-        elif delta_state is not None and packer is not None:
-            packed_input = packer.pack_delta(
-                base_state=state,
-                delta_state=delta_state,
-                questions=tuples,
-                device=self.device,
-                latent_tensors=latent_tensors,
-            )
-        elif is_delta and packer is not None:
-            base_state = kwargs.get("base_state", "")
-            packed_input = packer.pack_delta(
-                base_state=base_state,
-                delta_state=state,
-                questions=tuples,
-                device=self.device,
-                latent_tensors=latent_tensors,
-            )
-        elif packer is not None and (
-            latent_tensors is not None
-            or not isinstance(state, str)
-            or getattr(packer, "isolate_branch_options", False)
-            or hasattr(self.model, "forward_rhen")
-        ):
-            packed_input = packer.pack(
-                state=state,
-                questions_and_options=tuples,
-                latent_tensors=latent_tensors,
-                device=self.device,
-            )
-        else:
-            packed_input = state
+            _check_packed_matches(state, tuples)
 
-        # Errors from the model or packer propagate: there is no retry with altered questions.
-        eval_kwargs: Dict[str, Any] = {
-            "packed_or_state": packed_input,
-            "questions_and_options": tuples,
-            "tokenizer": self.tokenizer,
-        }
-        resolved_loops = self._resolve_effort_loops(effort=effort, num_loops=num_loops)
-        if resolved_loops is not None:
-            try:
-                sig = inspect.signature(self.model.evaluate_rhen)
-                params = sig.parameters
-                if "num_loops" in params or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-                ):
-                    eval_kwargs["num_loops"] = resolved_loops
-            except (TypeError, ValueError):
-                eval_kwargs["num_loops"] = resolved_loops
-
-        raw_results = self.model.evaluate_rhen(**eval_kwargs)
-
-        typed_results = []
-        for (q_type, q_obj), raw_res in zip(types, raw_results):
-            if q_type == "noul":
-                p_true = raw_res["probabilities"][0]
-                noul_probs = {"Yes": p_true, "No": 1.0 - p_true}
-                conf_set, energy = self._extract_conformal_and_energy(
-                    raw_res, probabilities=noul_probs, scores=raw_res.get("scores"), temperature=raw_res.get("temperature", 1.0)
+        with self._inference_lock():
+            # Support state deltas and continuous latent grounding
+            packed_input = None
+            if isinstance(state, PackedRhenSequence):
+                packed_input = state
+            elif delta_state is not None and packer is not None:
+                packed_input = packer.pack_delta(
+                    base_state=state,
+                    delta_state=delta_state,
+                    questions=tuples,
+                    device=self.device,
+                    latent_tensors=latent_tensors,
                 )
-                sm = self._extract_schema_mutation(raw_res, q_obj.proposition)
-                verdict = self.abstention_verdict(probabilities=noul_probs, free_energy=energy, conformal_set=conf_set)
-                typed_results.append(
-                    NoulResult(
-                        proposition=q_obj.proposition,
-                        p_true=p_true,
-                        decision=bool(p_true >= 0.5),
-                        confidence=abs(p_true - 0.5) * 2.0,
-                        temperature=raw_res["temperature"],
-                        conformal_set=conf_set,
-                        free_energy=energy,
-                        schema_mutation=sm,
-                        abstention_verdict=verdict,
-                    )
+            elif is_delta and packer is not None:
+                base_state = kwargs.get("base_state", "")
+                packed_input = packer.pack_delta(
+                    base_state=base_state,
+                    delta_state=state,
+                    questions=tuples,
+                    device=self.device,
+                    latent_tensors=latent_tensors,
                 )
-            elif q_type == "choice":
-                prob_dict = {opt: p for opt, p in zip(q_obj.options, raw_res["probabilities"])}
-                typesafe_conf = raw_res.get("typesafe_confidence", None)
-                if typesafe_conf is None:
-                    K = max(len(q_obj.options), 2)
-                    p_max = float(raw_res["confidence"])
-                    typesafe_conf = max(0.0, min(1.0, (p_max - 1.0 / K) / (1.0 - 1.0 / K)))
-                conf_set, energy = self._extract_conformal_and_energy(
-                    raw_res, probabilities=prob_dict, scores=raw_res.get("scores"), temperature=raw_res.get("temperature", 1.0)
+            elif packer is not None and (
+                latent_tensors is not None
+                or not isinstance(state, str)
+                or getattr(packer, "isolate_branch_options", False)
+                or hasattr(self.model, "forward_rhen")
+            ):
+                packed_input = packer.pack(
+                    state=state,
+                    questions_and_options=tuples,
+                    latent_tensors=latent_tensors,
+                    device=self.device,
                 )
-                sm = self._extract_schema_mutation(raw_res, q_obj.question)
-                verdict = self.abstention_verdict(probabilities=prob_dict, free_energy=energy, conformal_set=conf_set)
-                typed_results.append(
-                    ChoiceResult(
-                        question=q_obj.question,
-                        choice_index=raw_res["chosen_index"],
-                        choice_label=raw_res["chosen_option"],
-                        probabilities=prob_dict,
-                        raw_probabilities=raw_res["probabilities"],
-                        confidence=typesafe_conf,
-                        temperature=raw_res["temperature"],
-                        conformal_set=conf_set,
-                        free_energy=energy,
-                        schema_mutation=sm,
-                        abstention_verdict=verdict,
-                    )
-                )
-            elif q_type == "score":
-                probs = raw_res["probabilities"]
-                num_levels = len(probs)
-                norm_weights = [i / max(num_levels - 1, 1) for i in range(num_levels)]
-                expected_norm = sum(p * w for p, w in zip(probs, norm_weights))
-                expected_score = q_obj.min_score + expected_norm * (q_obj.max_score - q_obj.min_score)
-
-                # Modal ordinal dispersion confidence
-                k_mode = int(max(range(num_levels), key=lambda i: probs[i])) if probs else 0
-                disp_mode = sum(p * abs(k - k_mode) for k, p in enumerate(probs))
-                disp_uniform = sum(abs(k - k_mode) for k in range(num_levels)) / max(num_levels, 1)
-                score_conf = max(0.0, min(1.0, 1.0 - (disp_mode / max(disp_uniform, 1e-6))))
-
-                level_dict = {f"Level {k}": p for k, p in enumerate(probs)}
-                conf_set, energy = self._extract_conformal_and_energy(
-                    raw_res, probabilities=level_dict, scores=raw_res.get("scores"), temperature=raw_res.get("temperature", 1.0)
-                )
-                sm = self._extract_schema_mutation(raw_res, q_obj.question)
-                verdict = self.abstention_verdict(probabilities=level_dict, free_energy=energy, conformal_set=conf_set)
-
-                typed_results.append(
-                    ScoreResult(
-                        question=q_obj.question,
-                        score=expected_score,
-                        min_score=q_obj.min_score,
-                        max_score=q_obj.max_score,
-                        level_probabilities=probs,
-                        confidence=score_conf,
-                        temperature=raw_res["temperature"],
-                        conformal_set=conf_set,
-                        free_energy=energy,
-                        schema_mutation=sm,
-                        abstention_verdict=verdict,
-                    )
-                )
-            elif q_type == "multichoice":
-                raw_probs = raw_res.get("probabilities", [])
-                prob_dict = {opt: p for opt, p in zip(q_obj.options, raw_probs)}
-                selected_indices = raw_res.get(
-                    "selected_indices",
-                    [i for i, p in enumerate(raw_probs) if p >= q_obj.threshold]
-                )
-                selected_options = raw_res.get(
-                    "selected_options",
-                    [q_obj.options[i] for i in selected_indices if i < len(q_obj.options)]
-                )
-                conf = raw_res.get("confidence")
-                if conf is None:
-                    conf = max(raw_probs) if raw_probs else 0.0
-
-                conf_set, energy = self._extract_conformal_and_energy(
-                    raw_res, probabilities=prob_dict, scores=raw_res.get("scores"), temperature=float(raw_res.get("temperature", 1.0))
-                )
-                sm = self._extract_schema_mutation(raw_res, q_obj.question)
-                verdict = self.abstention_verdict(probabilities=prob_dict, free_energy=energy, conformal_set=conf_set)
-
-                typed_results.append(
-                    MultiChoiceResult(
-                        question=q_obj.question,
-                        selected_indices=selected_indices,
-                        selected_options=selected_options,
-                        probabilities=prob_dict,
-                        raw_probabilities=raw_probs,
-                        confidence=float(conf),
-                        temperature=float(raw_res.get("temperature", 1.0)),
-                        threshold=q_obj.threshold,
-                        conformal_set=conf_set,
-                        free_energy=energy,
-                        schema_mutation=sm,
-                        abstention_verdict=verdict,
-                    )
-                )
-            elif q_type == "range":
-                probs = raw_res.get("probabilities", [0.5, 0.5])
-                if len(probs) >= 2 and sum(probs[:2]) > 0:
-                    p_high = probs[1] / sum(probs[:2])
-                else:
-                    p_high = 0.5
-                default_expected = q_obj.min_val + p_high * (q_obj.max_val - q_obj.min_val)
-                expected_val = float(raw_res.get("expected_value", default_expected))
-                conf = float(raw_res.get("confidence", abs(p_high - 0.5) * 2.0))
-                ci = float(raw_res.get("confidence_interval", 0.95))
-                span = q_obj.max_val - q_obj.min_val
-                half_w = span * (1.0 - conf) * 0.5 * ci
-                int_low = float(raw_res.get("interval_low", max(q_obj.min_val, expected_val - half_w)))
-                int_high = float(raw_res.get("interval_high", min(q_obj.max_val, expected_val + half_w)))
-
-                # A range has no categorical distribution, so no conformal set or energy is
-                # derived from synthetic probabilities or expected values: only the model's
-                # own values are used, and the free energy is None unless the model gives one.
-                conf_set = raw_res.get("conformal_set")
-                energy = raw_res.get("free_energy")
-                energy = None if energy is None else float(energy)
-                sm = self._extract_schema_mutation(raw_res, q_obj.question)
-                verdict = self.abstention_verdict(probabilities=None, free_energy=energy, conformal_set=conf_set)
-
-                typed_results.append(
-                    RangeResult(
-                        question=q_obj.question,
-                        expected_value=expected_val,
-                        interval_low=int_low,
-                        interval_high=int_high,
-                        confidence_interval=ci,
-                        min_val=q_obj.min_val,
-                        max_val=q_obj.max_val,
-                        confidence=conf,
-                        temperature=float(raw_res.get("temperature", 1.0)),
-                        conformal_set=conf_set,
-                        free_energy=energy,
-                        schema_mutation=sm,
-                        abstention_verdict=verdict,
-                    )
-                )
-            elif q_type == "extract":
-                extracted_val = raw_res.get("extracted_value", None)
-                start_i = raw_res.get("start_idx", None)
-                end_i = raw_res.get("end_idx", None)
-                conf = raw_res.get("confidence", None)
-
-                if not extracted_val:
-                    # The model returned no value: report an empty value with zero confidence.
-                    # No regex or structured-state lookup stands in for the model.
-                    extracted_val = ""
-                    start_i = 0
-                    end_i = 0
-                    conf = 0.0
-                elif conf is None:
-                    conf = 0.0
-
-                if start_i is None or end_i is None:
-                    state_str = str(state)
-                    start_i = state_str.find(extracted_val)
-                    if start_i == -1:
-                        start_i = 0
-                    end_i = start_i + len(extracted_val)
-
-                extract_probs = [float(conf), max(0.0, 1.0 - float(conf))]
-                conf_set, energy = self._extract_conformal_and_energy(
-                    raw_res, probabilities=extract_probs, scores=raw_res.get("scores"), temperature=float(raw_res.get("temperature", 1.0))
-                )
-                sm = self._extract_schema_mutation(raw_res, q_obj.slot_name)
-                verdict = self.abstention_verdict(probabilities=extract_probs, free_energy=energy, conformal_set=conf_set)
-
-                typed_results.append(
-                    ExtractResult(
-                        slot_name=q_obj.slot_name,
-                        extracted_value=extracted_val,
-                        start_idx=start_i,
-                        end_idx=end_i,
-                        confidence=float(conf),
-                        temperature=float(raw_res.get("temperature", 1.0)),
-                        conformal_set=conf_set,
-                        free_energy=energy,
-                        schema_mutation=sm,
-                        abstention_verdict=verdict,
-                    )
-                )
-            elif q_type == "cascade":
-                # Cascade primitives are evaluated as a composite branch.
-                cascade_result = self._evaluate_cascade(q_obj, state, delta_state=delta_state, is_delta=is_delta, latent_tensors=latent_tensors, **kwargs)
-                typed_results.append(cascade_result)
             else:
-                typed_results.append(raw_res)
+                packed_input = state
 
-        return typed_results
+            # Errors from the model or packer propagate: there is no retry with altered questions.
+            eval_kwargs: Dict[str, Any] = {
+                "packed_or_state": packed_input,
+                "questions_and_options": tuples,
+                "tokenizer": self.tokenizer,
+            }
+            if resolved_loops is not None:
+                try:
+                    sig = inspect.signature(self.model.evaluate_rhen)
+                    params = sig.parameters
+                    if "num_loops" in params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                    ):
+                        eval_kwargs["num_loops"] = resolved_loops
+                except (TypeError, ValueError):
+                    eval_kwargs["num_loops"] = resolved_loops
+
+            raw_results = self.model.evaluate_rhen(**eval_kwargs)
+
+        if isinstance(raw_results, dict):
+            raw_results = [raw_results]
+        raw_results = list(raw_results)
+        if len(raw_results) != len(leaves):
+            raise ValueError(
+                f"the model returned {len(raw_results)} branch results for {len(leaves)} questions"
+            )
+
+        ctx = self._result_context(state)
+        leaf_results = [
+            _build_result(kind, q_obj, raw_res, ctx) for (kind, q_obj), raw_res in zip(leaves, raw_results)
+        ]
+        return [_assemble_plan(entry, leaf_results) for entry in plan]
 
     def _evaluate_cascade(
         self,
@@ -2591,79 +3061,20 @@ class RhenEngine:
         delta_state: Optional[Any] = None,
         is_delta: bool = False,
         latent_tensors: Optional[Dict[str, Any]] = None,
+        effort: Optional[str] = None,
+        num_loops: Optional[int] = None,
         **kwargs: Any,
     ) -> CascadeResult:
         """
-        Executes a multi-stage decision cascade where subsequent stages can condition
-        on prior stage outputs.
+        Evaluates a static cascade: every stage is a branch of one batched forward,
+        with the caller's ``effort`` / ``num_loops``. Stages see the state only, not
+        each other's answers, so batching gives the same numbers as one call per
+        stage. Use :meth:`cascade` with callable stages for conditional chains.
         """
-        context = {}
-        stage_results = []
-        for stage in cascade.stages:
-            res = self.evaluate(state, [stage], delta_state=delta_state, is_delta=is_delta, latent_tensors=latent_tensors, **kwargs)[0]
-            stage_results.append(res)
-            if isinstance(res, NoulResult):
-                context[res.proposition] = res.decision
-            elif isinstance(res, ChoiceResult):
-                context[res.question] = res.choice_label
-            elif isinstance(res, ScoreResult):
-                context[res.question] = res.score
-            elif isinstance(res, MultiChoiceResult):
-                context[res.question] = res.selected_options
-            elif isinstance(res, RangeResult):
-                context[res.question] = res.expected_value
-            elif isinstance(res, ExtractResult):
-                context[res.slot_name] = res.extracted_value
-
-        confidences = [res.confidence for res in stage_results if hasattr(res, "confidence")]
-        temperatures = [res.temperature for res in stage_results if hasattr(res, "temperature")]
-        confidence = sum(confidences) / len(confidences) if confidences else 0.0
-        temperature = sum(temperatures) / len(temperatures) if temperatures else 0.0
-
-        stage_energies = [getattr(s, "free_energy", None) for s in stage_results if getattr(s, "free_energy", None) is not None]
-        free_energy = max(stage_energies) if stage_energies else None
-
-        stage_mutations = [getattr(s, "schema_mutation", None) for s in stage_results if getattr(s, "schema_mutation", None) is not None]
-        schema_mutation = stage_mutations[-1] if stage_mutations else None
-
-        stage_conformal = [getattr(s, "conformal_set", None) for s in stage_results if getattr(s, "conformal_set", None) is not None]
-        if stage_conformal:
-            is_ambiguous = any(c.get("is_ambiguous", False) for c in stage_conformal)
-            is_empty = any(c.get("is_empty", False) for c in stage_conformal)
-            conformal_set = {
-                "is_ambiguous": is_ambiguous,
-                "is_singleton": not is_ambiguous and not is_empty,
-                "is_empty": is_empty,
-                "stage_conformal_sets": stage_conformal,
-            }
-        else:
-            conformal_set = None
-
-        any_abstained = any(getattr(s, "should_abstain", False) for s in stage_results)
-        cascade_decision = ABSTAIN if any_abstained else ANSWER
-        reasons = [
-            f"stage {idx}: {r}"
-            for idx, s in enumerate(stage_results)
-            if hasattr(s, "abstention_verdict") and s.abstention_verdict
-            for r in s.abstention_verdict.reasons
-        ]
-        cascade_verdict = AbstentionVerdict(
-            decision=cascade_decision,
-            reasons=reasons,
-            free_energy=free_energy,
-        )
-
-        return CascadeResult(
-            id=cascade.id,
-            stages=stage_results,
-            decisions=context,
-            confidence=confidence,
-            temperature=temperature,
-            conformal_set=conformal_set,
-            free_energy=free_energy,
-            schema_mutation=schema_mutation,
-            abstention_verdict=cascade_verdict,
-        )
+        return self.evaluate(
+            state, [cascade], delta_state=delta_state, is_delta=is_delta,
+            latent_tensors=latent_tensors, effort=effort, num_loops=num_loops, **kwargs,
+        )[0]
 
     def cascade(
         self,
@@ -2673,43 +3084,48 @@ class RhenEngine:
             List[Union[Noul, Choice, Score, MultiChoice, Range, Extract]],
             Cascade,
         ],
+        effort: Optional[str] = None,
+        num_loops: Optional[int] = None,
     ) -> Union[List[Union[NoulResult, ChoiceResult, ScoreResult, MultiChoiceResult, RangeResult, ExtractResult]], CascadeResult]:
         """
-        Executes a multi-stage decision cascade where subsequent stages can condition
-        on prior stage outputs.
+        Executes a multi-stage decision cascade.
+
+        Static stages (primitives or a :class:`Cascade`) run as one batched forward.
+        Callable stages are functions of the context so far, so they run one
+        forward each, in order.
 
         Args:
             state: Any structured state object.
             stages: Either callable stages (functions of context) or explicit primitive list.
+            effort: Optional effort level for every stage.
+            num_loops: Optional recurrent loop budget for every stage.
 
         Returns:
             List of typed results for callable stages, or CascadeResult for explicit list.
+
+        Raises:
+            ValueError: no stages.
         """
         if isinstance(stages, Cascade):
-            return self._evaluate_cascade(stages, state)
+            return self._evaluate_cascade(stages, state, effort=effort, num_loops=num_loops)
+
+        stages = list(stages)
+        if not stages:
+            raise ValueError("cascade requires at least one stage")
 
         if callable(stages[0]):
-            context = {}
+            context: Dict[str, Any] = {}
             stage_results = []
             for stage_fn in stages:
                 question = stage_fn(context)
-                res = self.evaluate(state, [question])[0]
+                res = self.evaluate(state, [question], effort=effort, num_loops=num_loops)[0]
                 stage_results.append(res)
-                if isinstance(res, NoulResult):
-                    context[res.proposition] = res.decision
-                elif isinstance(res, ChoiceResult):
-                    context[res.question] = res.choice_label
-                elif isinstance(res, ScoreResult):
-                    context[res.question] = res.score
-                elif isinstance(res, MultiChoiceResult):
-                    context[res.question] = res.selected_options
-                elif isinstance(res, RangeResult):
-                    context[res.question] = res.expected_value
-                elif isinstance(res, ExtractResult):
-                    context[res.slot_name] = res.extracted_value
+                key, value = _stage_context_value(res)
+                if key is not None:
+                    context[key] = value
             return stage_results
 
-        return self._evaluate_cascade(Cascade(stages=stages), state)
+        return self._evaluate_cascade(Cascade(stages=stages), state, effort=effort, num_loops=num_loops)
 
 
 class AdvancedRhenEngine(RhenEngine):
@@ -2777,16 +3193,35 @@ class AdvancedRhenEngine(RhenEngine):
         """
         calibrated_beam = beam_width
         calibrated_depth = max_depth
+        state_repr = None
+        have_forward = False
 
         if self.ood_detector is not None:
-            choice_res = self.choice(state, str(root_question), [str(c) for c in candidate_branches])
             # Use only the model's explicit energy (from its raw scores). Energy derived from
             # the normalized choice probabilities would be identically 0 and never fire.
-            energy = choice_res.free_energy
+            energy = None
+            if not isinstance(state, torch.Tensor) and hasattr(self.model, "forward_rhen"):
+                # One forward gives both the latent state and the branch's energy.
+                state_repr, details = self._latent_state_details(state, root_question, candidate_branches)
+                have_forward = True
+                if details is not None:
+                    _, energy = self._extract_conformal_and_energy(
+                        details, scores=details.get("scores"), temperature=float(details.get("temperature", 1.0))
+                    )
+            else:
+                choice_res = self.choice(state, str(root_question), [str(c) for c in candidate_branches])
+                energy = choice_res.free_energy
             if energy is not None and energy > getattr(self.ood_detector, "ood_threshold", 4.5):
                 calibrated_beam = max(beam_width, 4)
                 calibrated_depth = max(max_depth, 4)
 
+        if have_forward:
+            return self._latent_search_from_repr(
+                state, root_question, candidate_branches, state_repr,
+                beam_width=calibrated_beam, max_depth=calibrated_depth,
+                transition_operator=transition_operator, prospective_value_head=prospective_value_head,
+                prm_scorer=prm_scorer, conformal_alpha=conformal_alpha,
+            )
         return super().latent_search(
             state=state,
             root_question=root_question,
@@ -2934,6 +3369,7 @@ RhenEngine.decide = RhenEngine.evaluate
 # --------------------------------------------------------------------------------------
 
 _DEFAULT_ENGINE: Optional[RhenEngine] = None
+_DEFAULT_ENGINE_LOCK = threading.Lock()
 
 
 class RhenAbstentionError(RuntimeError):
@@ -2947,15 +3383,46 @@ class RhenAbstentionError(RuntimeError):
 def get_default_engine() -> RhenEngine:
     """Return process-level cached default RhenEngine instance."""
     global _DEFAULT_ENGINE
-    if _DEFAULT_ENGINE is None:
-        _DEFAULT_ENGINE = RhenEngine()
-    return _DEFAULT_ENGINE
+    engine = _DEFAULT_ENGINE
+    if engine is None:
+        # Double-checked: concurrent first calls build exactly one engine (a full model).
+        with _DEFAULT_ENGINE_LOCK:
+            engine = _DEFAULT_ENGINE
+            if engine is None:
+                engine = RhenEngine()
+                _DEFAULT_ENGINE = engine
+    return engine
 
 
 def reset_default_engine() -> None:
     """Reset the process-level cached default RhenEngine instance."""
     global _DEFAULT_ENGINE
-    _DEFAULT_ENGINE = None
+    with _DEFAULT_ENGINE_LOCK:
+        _DEFAULT_ENGINE = None
+
+
+def _is_raw_question(q: Any) -> bool:
+    """Whether ``q`` is one raw ``(question, options, ...)`` tuple."""
+    return (
+        isinstance(q, tuple)
+        and len(q) >= 2
+        and isinstance(q[0], str)
+        and (isinstance(q[1], (list, tuple)) or isinstance(q[1], str))
+    )
+
+
+def _raw_result_verdict(res: Dict[str, Any], eng: Any) -> AbstentionVerdict:
+    """Verdict for a raw-tuple result, which is the model's plain dict."""
+    probs = res.get("probabilities")
+    if isinstance(probs, torch.Tensor):
+        probs = probs.detach().cpu().reshape(-1).tolist()
+    conf_set, energy = res.get("conformal_set"), res.get("free_energy")
+    if probs is not None and hasattr(eng, "_extract_conformal_and_energy"):
+        conf_set, energy = eng._extract_conformal_and_energy(
+            res, probabilities=probs, scores=res.get("scores"),
+            temperature=float(res.get("temperature", 1.0)),
+        )
+    return eng.abstention_verdict(probabilities=probs, free_energy=energy, conformal_set=conf_set)
 
 
 def decide(
@@ -2984,7 +3451,11 @@ def decide(
     Returns:
         A single result object if a single question was provided, or a list of results if a list was provided.
     """
-    if isinstance(questions, (list, tuple)):
+    if _is_raw_question(questions):
+        # ("question", ["a", "b"]) is one raw question, not a list of two items.
+        single_input = True
+        q_list = [questions]
+    elif isinstance(questions, (list, tuple)):
         single_input = False
         q_list = list(questions)
     else:
@@ -3012,9 +3483,8 @@ def decide(
     except ImportError:
         from context_builder import ContextBuilder
 
-    if any(isinstance(question, JointChoice) for question in q_list):
-        normalized_state = state
-    elif isinstance(state, (dict, list)):
+    has_joint = any(isinstance(question, JointChoice) for question in q_list)
+    if isinstance(state, (dict, list)):
         normalized_state = ContextBuilder.from_data(state).build_state_string()
     elif isinstance(state, str) and not isinstance(state, PackedRhenSequence):
         stripped = state.strip()
@@ -3030,31 +3500,47 @@ def decide(
         normalized_state = state
 
     eng = engine if engine is not None else get_default_engine()
-    results = eng.evaluate(normalized_state, q_list, effort=effort, num_loops=num_loops, **kwargs)
+    if has_joint and normalized_state is not state:
+        # JointChoice reads its sources from the original structured state, but every
+        # branch (joint or not) must see the same normalized state text as it would
+        # without a JointChoice in the request.
+        from .joint_choice import evaluate_joint_choices
+
+        results = evaluate_joint_choices(
+            lambda _state, expanded, **kw: eng.evaluate(normalized_state, expanded, **kw),
+            state, q_list, effort=effort, num_loops=num_loops, **kwargs,
+        )
+    else:
+        results = eng.evaluate(normalized_state, q_list, effort=effort, num_loops=num_loops, **kwargs)
 
     processed = []
     for res in results:
-        is_abstained = getattr(res, "should_abstain", False)
+        if on_abstain == "return":
+            processed.append(res)
+            continue
+        if isinstance(res, dict):
+            v = _raw_result_verdict(res, eng)
+            is_abstained = v.should_abstain
+        else:
+            v = getattr(res, "abstention_verdict", None)
+            is_abstained = getattr(res, "should_abstain", False)
         if is_abstained:
             if on_abstain == "raise":
-                v = getattr(res, "abstention_verdict", None)
                 reasons = v.reasons if v and v.reasons else ["Decision abstained by selective gate"]
                 raise RhenAbstentionError(f"Decision abstained: {reasons}", verdict=v, result=res)
-            elif on_abstain == "verdict":
-                v = getattr(res, "abstention_verdict", None)
-                if v is None:
-                    probs = (
-                        getattr(res, "probabilities", None)
-                        or getattr(res, "raw_probabilities", None)
-                        or getattr(res, "level_probabilities", None)
-                    )
-                    v = eng.abstention_verdict(
-                        probabilities=probs,
-                        free_energy=getattr(res, "free_energy", None),
-                        conformal_set=getattr(res, "conformal_set", None),
-                    )
-                processed.append(v)
-                continue
+            if v is None:
+                probs = (
+                    getattr(res, "probabilities", None)
+                    or getattr(res, "raw_probabilities", None)
+                    or getattr(res, "level_probabilities", None)
+                )
+                v = eng.abstention_verdict(
+                    probabilities=probs,
+                    free_energy=getattr(res, "free_energy", None),
+                    conformal_set=getattr(res, "conformal_set", None),
+                )
+            processed.append(v)
+            continue
         processed.append(res)
 
     if single_input:

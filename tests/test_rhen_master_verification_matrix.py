@@ -133,20 +133,17 @@ def test_gate1_primitive_concurrency_o1():
     assert isinstance(flat_results[4], RangeResult)
     assert isinstance(flat_results[5], ExtractResult)
 
-    # A Cascade is an inherently sequential DAG (stage k+1 conditions on stage k), so it
-    # costs 1 batched forward + 1 forward per stage. No per-primitive state re-encoding.
+    # Static cascade stages see only the state, never each other's answers, so they
+    # are flattened into the same batch: the whole 7-primitive call is one forward.
     assert len(all_seven) == 7
     assert isinstance(all_seven[6], CascadeResult)
-    assert seven_forwards == 1 + len(cascade.stages), (
-        f"Expected {1 + len(cascade.stages)} forwards, observed {seven_forwards}"
-    )
+    assert seven_forwards == 1, f"Expected 1 batched forward, observed {seven_forwards}"
 
     for res in all_seven:
         assert res.confidence is not None and res.temperature is not None
 
     print(f"  [PASS] 7 primitives over shared state: 6 flat primitives = {flat_forwards} forward, "
-          f"full 7-primitive call = {seven_forwards} forwards "
-          f"(1 batch + {len(cascade.stages)} sequential cascade stages).")
+          f"full 7-primitive call (cascade stages batched) = {seven_forwards} forward.")
     print("         O(1) state compute confirmed: the state prefix is encoded once per batch call.")
 
 
