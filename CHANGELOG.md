@@ -128,6 +128,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Audit receiver survives hostile input** (ENG-03). A TCP reset, deeply nested JSON, an oversized number or a lone surrogate no longer stops it; the verifiers report such records as invalid.
 - **Audit receiver no longer deletes non-socket files** (ENG-35) at the unix socket path; it raises `ValueError`.
 
+### Documentation
+- **README, guides and examples match the code** (R-01..R-19, ENG-27). The `rhen-decide`, `rhen-eval` and `rhen-train` commands use real flags; the high tier is documented as confidence >= 0.85 with no conformal gate; the calibration, dual-custody, forecast and action-guard snippets run as written; card expiry, the decision certificate, the abstention gate, calibration loading and the experimental flags are described. Example 06 labels its autoregressive column SIMULATED and drops the random error-rate and speedup claims; example 05's scorer now picks its target; example 07's guard enforces its own verdict and the abstention flag.
+
 ---
 
 ## [1.0.0] - 2026-11-07

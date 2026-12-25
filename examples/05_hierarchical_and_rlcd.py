@@ -4,7 +4,7 @@
 Demonstrates advanced cognitive mechanisms:
 1. HierarchicalChoiceRouter: Coarse-to-fine routing for large option sets (77+ intents).
 2. RLCDOptimizer: Reinforcement Learning for Calibrated Decisions (penalizing overconfidence).
-3. DurationThresholdingHead (TDT): Dynamic recurrent loop reduction.
+3. DurationThresholdingHead (TDT): Per-branch loop budgets (untrained head on random input).
 4. OODRegressionGuard: Preventing regression on held-out out-of-distribution benchmarks.
 5. EvidenceVerificationLattice: Order-invariance and controlled verification protocol.
 """
@@ -50,7 +50,7 @@ def main():
     target_intent = "fraud_dispute_7"
     def mock_intent_scorer(labels):
         return [
-            10.0 if target_intent in lbl else float(len(lbl))
+            100.0 if target_intent == lbl else float(len(lbl))
             for lbl in labels
         ]
 

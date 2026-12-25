@@ -7,7 +7,7 @@ The [corpus builder](bank77corpus.py) turns banking support requests into RHEN d
 Run these commands from the repository root. The offline builder requires NumPy. Training and evaluation also require the RHEN package and PyTorch.
 
 ```bash
-# Official source with the complete 77-option inventory for test
+# Official source with the complete 77-option inventory for test (needs network)
 python bank77corpus.py --mode mixed --holdout-ood-intents 0
 
 # Offline pipeline check, including held-out intent detection
@@ -51,6 +51,8 @@ The [challenge set](challenge.jsonl) contains 64 authored evaluation cases acros
 The 32 answer cases form 16 counterfactual pairs. Each pair has identical customer wording, question, options, and option order. Only the source record changes as input, and the correct option changes with it. One pair asks about a missing rent payment. A bank trace showing unsettled processing supports `pending_transfer`. A settled trace plus a recipient report of no credit supports `transfer_not_received_by_recipient`.
 
 The dataset stores the customer message in `state.request` and evidence under `state.sources`. `source_requirements` gives each candidate a proposition to check against a named source, and the evaluator passes these propositions to JointChoice. Each case also carries an ID, an expected verdict, and an annotation rationale. The evaluator keeps the rationale and target out of the model input. Non-answer cases use a schema-compatible placeholder index with `label_is_placeholder`. Leave the full set out of training and calibration when reporting challenge results.
+
+This command needs a GPU and a checkpoint trained with the L4 configuration (neither ships with the repository):
 
 ```bash
 rhen-eval --challenge benchmarks/banking77/challenge.jsonl \

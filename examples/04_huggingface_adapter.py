@@ -2,14 +2,15 @@
 04. HuggingFace & Custom Encoder Backbone Adapter
 -------------------------------------------------
 Demonstrates attaching Rhen's non-autoregressive decision layer
-(MultiHeadRhenPointerHead) to ANY HuggingFace model or custom PyTorch encoder
-via HuggingFaceEncoderAdapter.
+(MultiHeadRhenPointerHead) to a HuggingFace model or custom PyTorch encoder
+via HuggingFaceEncoderAdapter. The BERT here is built locally with random weights
+(no download), so the decisions are not meaningful.
 
 Features:
-1. Wrap any HuggingFace transformer (BERT, RoBERTa, DeBERTa, LLaMA, Mistral) or PyTorch encoder.
+1. Wrap a HuggingFace transformer (BERT, RoBERTa, DeBERTa, LLaMA, Mistral) or PyTorch encoder.
 2. Automatically pack complex structured states and multiple decision branches.
 3. Non-autoregressive evaluation in a single forward pass without token-by-token decoding.
-4. Calibrated probabilities, pointer head alignments, and chosen actions.
+4. Probabilities (uncalibrated), pointer head temperatures, and chosen actions.
 """
 
 import sys

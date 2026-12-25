@@ -1,19 +1,20 @@
 """
 07. Agent Framework Integrations: LangChain/LangGraph, CrewAI/AutoGen & FastAPI
 -------------------------------------------------------------------------------
-Demonstrates seamless, realistic production integration patterns for RHEN:
+Demonstrates integration patterns for RHEN. No agent framework is imported: the
+router and guard are plain classes. The model is randomly initialised, so it
+abstains and the guard blocks every call. Needs: pip install fastapi pydantic httpx
 
 1. LangChain / LangGraph Node:
    Deterministic, non-autoregressive semantic router for agent graphs with
    conformal abstention fallback.
 
 2. CrewAI / AutoGen Action Guard:
-   Cryptographically enforced tool gateway that intercepts agent tool calls,
-   evaluates safety via RHEN, and gates destructive tools with signed ActionCards.
+   Tool gateway that evaluates proposed calls with RHEN and stages signed
+   ActionCards. Critical-tier cards also need dual custody and a BFT quorum.
 
 3. FastAPI Decision Microservice:
-   Ultra-low latency HTTP endpoint (/decide) returning structured, typed
-   decisions in a single forward pass.
+   HTTP endpoint (/decide) returning structured, typed decisions.
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ from rhen import (
 
 
 # ============================================================================
-# PATTERN 1: LangChain / LangGraph Deterministic Semantic Router
+# PATTERN 1: LangChain / LangGraph Semantic Router
 # ============================================================================
 
 class LangGraphAgentState:
@@ -54,9 +55,8 @@ class LangGraphAgentState:
 
 class RhenLangGraphRouter:
     """
-    Deterministic Router Node for LangGraph workflows.
-    Replaces slow, brittle LLM JSON prompting with O(1) single forward-pass
-    categorical choice routing and conformal abstention.
+    Router node in the style of a LangGraph workflow: one forward-pass
+    categorical choice, with a fallback when the engine abstains.
     """
     ROUTING_TARGETS = [
         "execute_database_query",
@@ -111,8 +111,8 @@ class ToolCallProposal:
 class RhenActionGuard:
     """
     Safety Guard for autonomous agent frameworks (CrewAI, AutoGen).
-    Intercepts proposed tool executions, verifies safety invariants with RHEN,
-    and requires cryptographic HMAC-signed ActionCards with dual-custody.
+    A call is allowed only if RHEN judges it safe, picks PermitExecution and the
+    signed ActionCard passes preflight (which refuses abstained decisions).
     """
     def __init__(self, engine: RhenEngine, secret_key: bytes):
         self.engine = engine
@@ -141,6 +141,7 @@ class RhenActionGuard:
                 "p_safe": is_safe.p_true,
                 "policy": action_choice.choice_label,
                 "confidence": action_choice.confidence,
+                "should_abstain": is_safe.should_abstain or action_choice.should_abstain,
             },
             action_type="execute",
             payload={"tool": proposal.tool_name, "args": proposal.arguments},
@@ -150,11 +151,18 @@ class RhenActionGuard:
 
         preflight = self.staging.preflight_verification(card.id)
 
+        allowed = (
+            preflight["allowed"]
+            and is_safe.decision
+            and action_choice.choice_label == "PermitExecution"
+        )
+
         return {
             "card_id": card.id,
             "status": card.status,
             "signature": card.signature[:20] + "...",
-            "allowed": preflight.get("allowed", False),
+            "allowed": allowed,
+            "failed_checks": [c["name"] for c in preflight["checks"] if not c["passed"]],
             "policy": action_choice.choice_label,
             "p_safe": is_safe.p_true,
             "card": card,
@@ -162,12 +170,12 @@ class RhenActionGuard:
 
 
 # ============================================================================
-# PATTERN 3: FastAPI High-Speed Decision Microservice
+# PATTERN 3: FastAPI Decision Microservice
 # ============================================================================
 
 app = FastAPI(
     title="RHEN Decision Service",
-    description="Sub-5ms deterministic decision microservice powered by RHEN non-autoregressive engine.",
+    description="Decision microservice powered by the RHEN non-autoregressive engine.",
     version="1.0.0",
 )
 
@@ -225,7 +233,7 @@ def decide_endpoint(req: DecisionRequest):
 
 def main():
     print("=" * 78)
-    print("        RHEN Agent Framework Integrations & Production Patterns        ")
+    print("        RHEN Agent Framework Integration Patterns        ")
     print("=" * 78)
 
     config = RhenConfig(
@@ -266,7 +274,8 @@ def main():
     )
     res_safe = guard.inspect_and_gate(safe_call)
     print(f"Tool: {safe_call.tool_name} (Risk: {safe_call.risk_tier})")
-    print(f" -> Preflight Allowed: {res_safe['allowed']} | Policy: {res_safe['policy']}")
+    print(f" -> Allowed: {res_safe['allowed']} | Policy: {res_safe['policy']}")
+    print(f" -> Failed checks:     {res_safe['failed_checks']}")
     print(f" -> ActionCard ID:     {res_safe['card_id']} (HMAC: {res_safe['signature']})")
 
     # Critical destructive tool proposal
@@ -278,7 +287,8 @@ def main():
     )
     res_danger = guard.inspect_and_gate(danger_call)
     print(f"\nTool: {danger_call.tool_name} (Risk: {danger_call.risk_tier})")
-    print(f" -> Preflight Allowed: {res_danger['allowed']} (Requires Dual Custody!)")
+    print(f" -> Allowed: {res_danger['allowed']}")
+    print(f" -> Failed checks:     {res_danger['failed_checks']}")
     print(f" -> Policy Verdict:    {res_danger['policy']} | Safety Prob: {res_danger['p_safe']:.4f}")
     print(f" -> ActionCard Status: {res_danger['status']}")
 
@@ -310,7 +320,7 @@ def main():
         print(f"Option Probabilities: {data['probabilities']}")
 
     print("\n" + "=" * 78)
-    print("All agent framework integration patterns verified successfully!")
+    print("All agent framework integration patterns ran to completion.")
     print("=" * 78)
 
 

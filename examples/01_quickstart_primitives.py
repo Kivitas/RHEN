@@ -1,8 +1,9 @@
 """
 01. Quickstart: RHEN Non-Autoregressive Decision Primitives
 ------------------------------------------------------------
-Demonstrates evaluating all 7 typed decision primitives over structured state
-in a single forward pass without autoregressive token generation.
+Demonstrates all 7 typed decision primitives over structured state, without
+autoregressive token generation. Each call below is its own forward pass.
+The model is randomly initialised, so the answers are not meaningful.
 """
 
 import sys
@@ -76,7 +77,7 @@ def main():
     res_cascade = engine.cascade(state, stages=stages)
     print(f"7. Cascade: confidence={res_cascade.confidence:.4f}, decisions={res_cascade.decisions}")
 
-    print("\n[SUCCESS] All 7 decision primitives evaluated successfully in single forward passes!")
+    print("\n[SUCCESS] All 7 decision primitives ran (untrained model: answers are not meaningful).")
 
 if __name__ == "__main__":
     main()
