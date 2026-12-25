@@ -43,7 +43,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
-    "ruff>=0.4",
+    "ruff>=0.17,<0.18",
 ]
 tracking = [
     "tensorboard>=2.12",
@@ -114,10 +114,9 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 # Re-export modules: names are imported on purpose so that rhen.rhen and rhen/__init__ keep their public surface.
-"rhen/rhen.py" = ["F401"]
-"rhen/__init__.py" = ["F401", "E402"]
-"optim/*.py" = ["F401", "E402"]
-"eos_research/*.py" = ["F401", "E402"]
+"rhen/__init__.py" = ["E402"]
+"optim/*.py" = ["E402"]
+"eos_research/*.py" = ["E402"]
 # Imports follow module-level constants or docstring-adjacent setup here; moving them would reorder that setup.
 "rhen/optim/checkpoint.py" = ["E402"]
 "tests/*.py" = ["E402"]

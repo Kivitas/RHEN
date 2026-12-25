@@ -9,7 +9,7 @@ import json
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field, fields
-from typing import Any, Optional
+from typing import Any, Optional, get_args, get_origin
 
 import torch
 
@@ -38,10 +38,14 @@ def _strict_json_dumps(data: Any, indent: Optional[int] = None) -> str:
 
 
 def _leaf_value_types(tp: Any) -> list[Any]:
-    """Leaf types a value of annotation ``tp`` can hold (dict keys excluded)."""
-    origin = getattr(tp, "__origin__", None)
-    args = getattr(tp, "__args__", None) or ()
-    if origin in (dict, dict) and len(args) == 2:
+    """Leaf types a value of annotation ``tp`` can hold (dict keys excluded).
+
+    ``get_origin`` also covers PEP 604 unions (``float | None``, whose origin is
+    ``types.UnionType``), which carry no ``__origin__`` attribute.
+    """
+    origin = get_origin(tp)
+    args = get_args(tp)
+    if origin is dict and len(args) == 2:
         return _leaf_value_types(args[1])
     if origin is not None and args:
         out: list[Any] = []
