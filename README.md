@@ -352,7 +352,7 @@ A `critical` card needs a second party. Co-signers and BFT voters are registered
 
 1. The initiating agent stages and signs the card.
 2. A separate registered co-signer (not the card's persona) co-signs that revision.
-3. A **Byzantine Fault Tolerant (BFT) quorum** (by default two thirds of the registered voters, rounded up) submits signed affirmative ballots.
+3. A **Byzantine Fault Tolerant (BFT) quorum** (by default more than two thirds of the registered voters: 3 of 3, 5 of 6, 7 of 9) submits signed affirmative ballots.
 
 ```python
 from rhen import ActionStagingEngine
@@ -716,18 +716,18 @@ clean_json = canonical_payload_json({"b": 2, "a": [1, 2, 3]})
 
 ## Experimental configuration flags
 
-These `RhenConfig` flags are off by default and not validated for decision quality. Each has been made to construct and run on CPU, or is rejected with an error:
+These `RhenConfig` flags are not validated for decision quality. All are off by default except `enable_grouped_gemm`, which defaults to True but only matters with `use_moe=True` and `use_shared_expert_moe=False`. Each has been made to construct and run on CPU, or is rejected with an error:
 
 | Flag | Status |
 | :--- | :--- |
 | `quantized_kv_cache` (with `kv_quant_dtype` `"fp8"` or `"int8"`) | Stores the decoding cache quantized; uncached outputs match the standard attention. |
 | `enable_cross_loop_attention` | Attention over earlier loop states; causal, reset on every forward. |
 | `enable_loop_bypass` | Learned gate that can skip loop steps (straight-through in training). |
-| `enable_speculative_decoding` (`draft_loops`, `max_draft_tokens`) | Draft and verify generation; `use_kv_cache=True` is refused with it. |
+| `enable_speculative_decoding` (`draft_loops`, `max_draft_tokens`) | Draft and verify generation; `use_kv_cache=True` is refused with it. It falls back to plain decoding (logged once at INFO) in three cases: `num_loops=None` while the thinking budget is on (`enable_thinking_budget=True`, the default), so the default config never speculates unless you pass `num_loops`; ACT early stop is on (`enable_act` with `act_early_stop`); or the prefix plus draft would exceed `max_position_embeddings`. |
 | `enable_grouped_gemm` | Grouped-GEMM mixture-of-experts path. |
 | `fuse_multiloop_attn` | **Rejected** with `ValueError`; the multi-GPU Ring-MLA path needs `torch.distributed`. |
 
-`num_key_value_heads`, `router_type` and `rhen_halt_confidence_threshold` had no effect and are now legacy keys: accepted, dropped with a `FutureWarning`, and not readable as attributes.
+`num_key_value_heads`, `router_type` and `rhen_halt_confidence_threshold` had no effect and are now legacy keys: accepted, dropped with a `FutureWarning`, and readable for one more release with a `FutureWarning`, returning the 1.0.0 default (2, `"sigmoid"` and 0.85).
 
 ---
 
@@ -736,7 +736,7 @@ These `RhenConfig` flags are off by default and not validated for decision quali
 Run these from the repository root after `pip install -e .`. Without `--checkpoint`, `rhen-decide` and `rhen-eval` use a randomly initialised preset (`--preset tiny`), so the numbers show the plumbing only. `-d/--device` accepts `auto`, `cpu`, `cuda` or `cuda:0`.
 
 ### `rhen-decide`
-Evaluates typed questions over a state string or file. `--choice` takes the question followed by each option as a separate argument. `--noul`, `--score`, `--multichoice`, `--range` and `--extract` work the same way.
+Evaluates typed questions over a state string or file. `--choice` takes the question followed by each option as a separate argument. `--multichoice` has the same shape. `--noul` takes one proposition. `--score` takes the question and optional level names (five levels by default). `--range` takes the question and optional `min` and `max` (0 and 100 by default). `--extract` takes a slot name and an optional query. Each flag can be repeated.
 
 ```bash
 rhen-decide --state "Node srv-04 CPU 99%, Disk saturated" \
