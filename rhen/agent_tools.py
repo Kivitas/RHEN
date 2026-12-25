@@ -171,7 +171,8 @@ def _digest_equal(expected: str, actual: Any) -> bool:
     """Constant-time comparison of two hex digests. Never raises on malformed input."""
     if not isinstance(expected, str) or not isinstance(actual, str):
         return False
-    return hmac.compare_digest(expected.encode("utf-8"), actual.encode("utf-8"))
+    # surrogatepass: a lone surrogate (reachable from JSON) must compare unequal, not raise.
+    return hmac.compare_digest(expected.encode("utf-8", "surrogatepass"), actual.encode("utf-8", "surrogatepass"))
 
 
 def _digest_bytes(value: Any) -> bytes:
@@ -579,13 +580,69 @@ class ActionCard:
 class MerkleInclusionPath(list):
     """Sibling path of an inclusion proof: ``{"hash", "direction"}`` steps.
 
-    The leaf count the root commits to travels with the path as ``leaf_count``, so the
-    path can be checked against its root without any other context.
+    The leaf count the root commits to travels with the path as ``leaf_count``, and the
+    position of the leaf as ``leaf_index``, so the path can be checked against its root
+    without any other context.
     """
 
-    def __init__(self, steps: Sequence[Dict[str, str]] = (), leaf_count: Optional[int] = None) -> None:
+    def __init__(
+        self,
+        steps: Sequence[Dict[str, str]] = (),
+        leaf_count: Optional[int] = None,
+        leaf_index: Optional[int] = None,
+    ) -> None:
         super().__init__(steps)
         self.leaf_count = leaf_count
+        self.leaf_index = leaf_index
+
+
+def _merkle_level_sizes(leaf_count: int) -> List[int]:
+    """Node count of every level, leaves first, for a tree that promotes odd nodes."""
+    sizes = [leaf_count]
+    while sizes[-1] > 1:
+        sizes.append((sizes[-1] + 1) // 2)
+    return sizes
+
+
+def _merkle_index_from_directions(directions: Sequence[str], leaf_count: int) -> Optional[int]:
+    """The one leaf index whose inclusion path has exactly these directions, or None.
+
+    Walking down from the root, a node whose left child is the last one on its level has
+    a promoted child and contributes no step; every other level consumes one step, read
+    from the end of the path: ``"left"`` means the right child, ``"right"`` the left child.
+    Each leaf of a tree of ``leaf_count`` leaves therefore has a distinct direction
+    sequence, and a sequence that is not one of them (an interior node's shortened path,
+    an empty path above one leaf) decodes to None.
+    """
+    remaining = list(directions)
+    index = 0
+    for size in reversed(_merkle_level_sizes(leaf_count)[:-1]):
+        if 2 * index + 1 >= size:
+            index = 2 * index  # promoted unchanged: no sibling at this level
+            continue
+        if not remaining:
+            return None
+        direction = remaining.pop()
+        if direction == "left":
+            index = 2 * index + 1
+        elif direction == "right":
+            index = 2 * index
+        else:
+            return None
+    if remaining:
+        return None
+    return index
+
+
+def _agreed_int(values: Sequence[Any], minimum: int) -> Tuple[bool, Optional[int]]:
+    """``(ok, value)`` for the non-None entries: all must be the same int >= ``minimum``."""
+    present = [v for v in values if v is not None]
+    for value in present:
+        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            return False, None
+    if any(value != present[0] for value in present[1:]):
+        return False, None
+    return True, (present[0] if present else None)
 
 
 class MerkleActionLedger:
@@ -598,6 +655,11 @@ class MerkleActionLedger:
     next level rather than duplicated. Each leaf commits to one lifecycle event (stage,
     approve, execute or reject), the card's id, tier, status, signature and timestamp.
 
+    Appends update only the right edge of the tree (O(log n) hashes). The ledger holds its
+    own re-entrant lock around appends and tree reads; it never calls back into the
+    staging engine, so the engine may call it while holding the engine lock. After editing
+    ``leaves`` directly, call ``_rebuild_tree()``.
+
     The ledger is tamper-evident for anyone who holds an earlier root. It lives in the
     engine's own process, so it does not by itself resist a compromised process; the
     out-of-band audit ledger in ``rhen_verify`` is the component for that threat.
@@ -608,6 +670,16 @@ class MerkleActionLedger:
         self.events: List[str] = []  # lifecycle event recorded by each leaf
         self.cards: List[ActionCard] = []
         self.tree_levels: List[List[str]] = []
+        self._lock = threading.RLock()
+
+    def __getstate__(self) -> Dict[str, Any]:
+        state = self.__dict__.copy()
+        state.pop("_lock", None)
+        return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._lock = threading.RLock()
 
     @staticmethod
     def _leaf_hash(data: bytes) -> str:
@@ -621,24 +693,100 @@ class MerkleActionLedger:
     def _root_hash(top: Any, leaf_count: int) -> str:
         return hashlib.sha256(_ROOT_DOMAIN + str(leaf_count).encode("ascii") + _digest_bytes(top)).hexdigest()
 
+    @staticmethod
+    def _leaf_data(card: ActionCard, event: str, status: Optional[str] = None) -> bytes:
+        """Canonical bytes one leaf commits to. Raises ValueError/TypeError if unrecordable."""
+        if event not in _LEDGER_EVENTS:
+            raise ValueError(f"unknown ledger event {event!r}; expected one of {_LEDGER_EVENTS}")
+        if not isinstance(card.signature, str) or not card.signature:
+            raise ValueError("unsigned ActionCard cannot be recorded in the Merkle ledger")
+        return json.dumps(
+            [
+                event,
+                card.id,
+                card.risk_tier,
+                card.status if status is None else status,
+                card.signature,
+                repr(float(card.timestamp)),
+            ],
+            separators=(",", ":"),
+        ).encode("ascii")
+
+    @classmethod
+    def leaf_hash_for(cls, card: ActionCard, event: str, status: Optional[str] = None) -> str:
+        """Leaf hash the ledger records for ``event`` on ``card``.
+
+        ``status`` defaults to the card's current status; pass the status the card had when
+        the event was recorded (``"staged"`` for a stage event of a card executed since).
+        """
+        return cls._leaf_hash(cls._leaf_data(card, event, status))
+
+    def check_recordable(self, card: ActionCard, event: str, status: Optional[str] = None) -> None:
+        """Raise ValueError if ``record_event(card, event)`` would fail; record nothing."""
+        try:
+            self._leaf_data(card, event, status)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"ActionCard cannot be recorded in the Merkle ledger: {exc}") from exc
+
     def _rebuild_tree(self) -> None:
         """Reconstruct the tree levels from the leaves. Odd nodes are promoted, not duplicated."""
-        if not self.leaves:
-            self.tree_levels = []
-            return
+        with self._lock:
+            if not self.leaves:
+                self.tree_levels = []
+                return
 
-        level = list(self.leaves)
-        levels = [level]
-        while len(level) > 1:
-            next_level = []
-            for i in range(0, len(level), 2):
-                if i + 1 < len(level):
-                    next_level.append(self._node_hash(level[i], level[i + 1]))
-                else:
-                    next_level.append(level[i])
-            levels.append(next_level)
-            level = next_level
-        self.tree_levels = levels
+            level = list(self.leaves)
+            levels = [level]
+            while len(level) > 1:
+                next_level = []
+                for i in range(0, len(level), 2):
+                    if i + 1 < len(level):
+                        next_level.append(self._node_hash(level[i], level[i + 1]))
+                    else:
+                        next_level.append(level[i])
+                levels.append(next_level)
+                level = next_level
+            self.tree_levels = levels
+
+    def _append_to_tree(self, leaf_hash: str) -> None:
+        """Add one leaf to ``tree_levels``, rehashing only the right edge.
+
+        Gives the same levels as ``_rebuild_tree``. Falls back to a full rebuild if the
+        levels no longer match ``leaves`` (for example after a direct edit of ``leaves``).
+        """
+        levels = self.tree_levels
+        previous = len(self.leaves) - 1  # leaves already holds the new leaf
+        consistent = (
+            (previous == 0 and not levels)
+            or (
+                bool(levels)
+                and len(levels[0]) == previous
+                and levels[0][-1] == self.leaves[previous - 1]
+            )
+        )
+        if not consistent:
+            self._rebuild_tree()
+            return
+        if not levels:
+            levels.append([])
+        levels[0].append(leaf_hash)
+        i = 0
+        while len(levels[i]) > 1:
+            if i + 1 == len(levels):
+                levels.append([])
+            nodes = levels[i]
+            parent_index = (len(nodes) - 1) // 2
+            left = 2 * parent_index
+            if left + 1 < len(nodes):
+                value = self._node_hash(nodes[left], nodes[left + 1])
+            else:
+                value = nodes[left]
+            parent = levels[i + 1]
+            if parent_index < len(parent):
+                parent[parent_index] = value
+            else:
+                parent.append(value)
+            i += 1
 
     def record_event(self, card: ActionCard, event: str) -> Dict[str, Any]:
         """Append one lifecycle event for ``card`` and return its leaf and the new root.
@@ -650,25 +798,17 @@ class MerkleActionLedger:
         Returns:
             ``{"leaf_index", "leaf_hash", "merkle_root"}``.
         """
-        if event not in _LEDGER_EVENTS:
-            raise ValueError(f"unknown ledger event {event!r}; expected one of {_LEDGER_EVENTS}")
-        if not isinstance(card.signature, str) or not card.signature:
-            raise ValueError("unsigned ActionCard cannot be recorded in the Merkle ledger")
-        leaf_data = json.dumps(
-            [event, card.id, card.risk_tier, card.status, card.signature, repr(float(card.timestamp))],
-            separators=(",", ":"),
-        ).encode("ascii")
-        leaf_hash = self._leaf_hash(leaf_data)
-
-        self.cards.append(card)
-        self.events.append(event)
-        self.leaves.append(leaf_hash)
-        self._rebuild_tree()
-        return {
-            "leaf_index": len(self.leaves) - 1,
-            "leaf_hash": leaf_hash,
-            "merkle_root": self.get_merkle_root(),
-        }
+        leaf_hash = self._leaf_hash(self._leaf_data(card, event))
+        with self._lock:
+            self.cards.append(card)
+            self.events.append(event)
+            self.leaves.append(leaf_hash)
+            self._append_to_tree(leaf_hash)
+            return {
+                "leaf_index": len(self.leaves) - 1,
+                "leaf_hash": leaf_hash,
+                "merkle_root": self.get_merkle_root(),
+            }
 
     def append_action(self, card: ActionCard) -> Dict[str, Any]:
         """Record the card's current state. The ledger event is derived from its status."""
@@ -679,36 +819,40 @@ class MerkleActionLedger:
 
     def get_merkle_root(self) -> str:
         """Committed root over all leaves. An empty ledger commits to zero leaves."""
-        if not self.leaves:
-            return hashlib.sha256(_ROOT_DOMAIN + b"0").hexdigest()
-        return self._root_hash(self.tree_levels[-1][0], len(self.leaves))
+        with self._lock:
+            if not self.leaves:
+                return hashlib.sha256(_ROOT_DOMAIN + b"0").hexdigest()
+            return self._root_hash(self.tree_levels[-1][0], len(self.leaves))
 
     def generate_inclusion_proof(self, leaf_index: int) -> Dict[str, Any]:
         """Sibling path from a leaf to the root, plus the leaf count the root commits to."""
-        leaf_count = len(self.leaves)
-        if leaf_index < 0 or leaf_index >= leaf_count:
-            raise IndexError(f"Leaf index {leaf_index} out of bounds for ledger with {leaf_count} leaves.")
+        if isinstance(leaf_index, bool) or not isinstance(leaf_index, int):
+            raise TypeError("leaf_index must be an int")
+        with self._lock:
+            leaf_count = len(self.leaves)
+            if leaf_index < 0 or leaf_index >= leaf_count:
+                raise IndexError(f"Leaf index {leaf_index} out of bounds for ledger with {leaf_count} leaves.")
 
-        path = MerkleInclusionPath(leaf_count=leaf_count)
-        idx = leaf_index
-        for level in self.tree_levels[:-1]:
-            if idx % 2 == 0:
-                # Target is a left child; its sibling, if any, is on the right.
-                if idx + 1 < len(level):
-                    path.append({"hash": level[idx + 1], "direction": "right"})
-                # Otherwise the node is unpaired and promoted unchanged: no sibling.
-            else:
-                # Target is a right child; its sibling is on the left.
-                path.append({"hash": level[idx - 1], "direction": "left"})
-            idx //= 2
+            path = MerkleInclusionPath(leaf_count=leaf_count, leaf_index=leaf_index)
+            idx = leaf_index
+            for level in self.tree_levels[:-1]:
+                if idx % 2 == 0:
+                    # Target is a left child; its sibling, if any, is on the right.
+                    if idx + 1 < len(level):
+                        path.append({"hash": level[idx + 1], "direction": "right"})
+                    # Otherwise the node is unpaired and promoted unchanged: no sibling.
+                else:
+                    # Target is a right child; its sibling is on the left.
+                    path.append({"hash": level[idx - 1], "direction": "left"})
+                idx //= 2
 
-        return {
-            "leaf_index": leaf_index,
-            "leaf_hash": self.leaves[leaf_index],
-            "proof": path,
-            "leaf_count": leaf_count,
-            "merkle_root": self.get_merkle_root(),
-        }
+            return {
+                "leaf_index": leaf_index,
+                "leaf_hash": self.leaves[leaf_index],
+                "proof": path,
+                "leaf_count": leaf_count,
+                "merkle_root": self.get_merkle_root(),
+            }
 
     def verify_inclusion_proof(
         self,
@@ -716,27 +860,41 @@ class MerkleActionLedger:
         proof: Union[List[Dict[str, str]], Dict[str, Any]],
         expected_root: str,
         leaf_count: Optional[int] = None,
+        leaf_index: Optional[int] = None,
     ) -> bool:
         """Fold the sibling path up from ``leaf_hash`` and compare with ``expected_root``.
 
         The leaf count the root commits to is taken from the proof bundle, from the path
-        itself, or from the ``leaf_count`` argument. Without one, the root cannot be checked
-        and the proof is refused. Malformed input returns False and never raises.
+        itself, or from the ``leaf_count`` argument; without one the proof is refused, and
+        sources that disagree are refused. The path's direction sequence must be exactly
+        the one of a leaf in a tree of that size, so an interior node with a shortened path
+        never verifies. A leaf index, from the bundle, the path or the ``leaf_index``
+        argument, must agree with the position the path proves. Malformed input returns
+        False and never raises.
         """
-        if not isinstance(expected_root, str) or not expected_root:
-            return False
-        if isinstance(proof, dict):
-            steps = proof.get("proof", [])
-            count = proof.get("leaf_count", leaf_count)
-        else:
-            steps = proof
-            count = leaf_count if leaf_count is not None else getattr(proof, "leaf_count", None)
-        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
-            return False
-
         try:
+            if isinstance(proof, dict):
+                steps = proof.get("proof", [])
+                bundle_count = proof.get("leaf_count")
+                bundle_index = proof.get("leaf_index")
+            else:
+                steps, bundle_count, bundle_index = proof, None, None
+            ok, count = _agreed_int(
+                [bundle_count, leaf_count, getattr(steps, "leaf_count", None)], minimum=1
+            )
+            if not ok or count is None:
+                return False
+            ok, claimed_index = _agreed_int(
+                [bundle_index, leaf_index, getattr(steps, "leaf_index", None)], minimum=0
+            )
+            if not ok:
+                return False
+            if not isinstance(steps, (list, tuple)):
+                return False
+
             _digest_bytes(leaf_hash)
             curr = leaf_hash
+            directions = []
             for step in steps:
                 if not isinstance(step, dict):
                     return False
@@ -748,10 +906,39 @@ class MerkleActionLedger:
                     curr = self._node_hash(curr, sibling)
                 else:
                     return False
+                directions.append(direction)
+
+            proven_index = _merkle_index_from_directions(directions, count)
+            if proven_index is None or proven_index >= count:
+                return False
+            if claimed_index is not None and claimed_index != proven_index:
+                return False
             computed = self._root_hash(curr, count)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, AttributeError):
             return False
-        return hmac.compare_digest(computed.encode("ascii"), expected_root.encode("utf-8"))
+        return _digest_equal(computed, expected_root)
+
+    def verify_card_inclusion(
+        self,
+        card: ActionCard,
+        event: str,
+        proof: Union[List[Dict[str, str]], Dict[str, Any]],
+        expected_root: str,
+        leaf_count: Optional[int] = None,
+        leaf_index: Optional[int] = None,
+        status: Optional[str] = None,
+    ) -> bool:
+        """Recompute the leaf for ``event`` on ``card`` from its data and verify its inclusion.
+
+        Unlike ``verify_inclusion_proof`` this does not trust a caller-supplied leaf hash.
+        ``status`` is the card status at recording time (default: the current status).
+        Never raises.
+        """
+        try:
+            leaf = self.leaf_hash_for(card, event, status)
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            return False
+        return self.verify_inclusion_proof(leaf, proof, expected_root, leaf_count, leaf_index)
 
 
 class BFTConsensusEngine:
@@ -1706,6 +1893,9 @@ class ActionStagingEngine:
         is refused. ``bypass_verification=True`` skips that re-run and is recorded in the card's
         metadata; it also skips every preflight check, including the freshness and abstention
         gates (replay is still enforced: an already executed id is refused regardless).
+        On every path, bypass included, a card whose execute event cannot be recorded in the
+        Merkle ledger (for example an unsigned card) raises ValueError before anything runs
+        and stays staged.
         ``granted_permissions`` narrows the grant for this card (as in
         ``preflight_verification``; an earlier narrowed grant always applies).
         ``require_approval=True`` raises PermissionError, leaving the card staged, unless the
@@ -1758,6 +1948,9 @@ class ActionStagingEngine:
         card = self.staged_cards.get(card_id)
         if card is None:
             raise KeyError(f"ActionCard with id '{card_id}' not found in staged pool.")
+        # Fail closed before anything runs: on every path, bypass included, the execute
+        # event must be recordable, or the side effect could happen with no ledger record.
+        self._check_execution_recordable(card)
         if granted_permissions is not None:
             self._narrow_card_grant(card_id, granted_permissions)
         if require_approval:
@@ -1790,6 +1983,21 @@ class ActionStagingEngine:
         self._preflight_passed.pop(card_id, None)
         self._card_grants.pop(card_id, None)
         return card, True
+
+    def _check_execution_recordable(self, card: ActionCard) -> None:
+        """Raise ValueError, leaving the card staged, if its execute event cannot be recorded."""
+        ledger = self.merkle_ledger
+        check = getattr(ledger, "check_recordable", None)
+        try:
+            if callable(check):
+                check(card, "execute", status="executed")
+            else:  # a ledger without the check: use the reference leaf encoding
+                MerkleActionLedger._leaf_data(card, "execute", "executed")
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(
+                f"ActionCard '{card.id}' cannot be executed: its execute event cannot be "
+                f"recorded in the Merkle ledger ({exc})"
+            ) from exc
 
     def _record_execution_event(self, card: ActionCard) -> None:
         """Record the card's execute event once and keep its leaf position on the card."""
