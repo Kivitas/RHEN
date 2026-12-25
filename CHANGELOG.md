@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - README section "Predictive layer and forecast-aware decisions".
 
 ### Changed
+- **`verify_sealed_records` verdicts** (ENG-10). `all_valid` is True only for one unbroken chain from GENESIS, so restarts, sequence gaps and mid-chain windows fail it. The new `segments_valid` is True when every segment is intact with no repeats and later segments start at GENESIS; an honest restart gives `all_valid` False, `segments_valid` True.
 - **Legacy config keys emit a `FutureWarning`**. Python shows it under its default filters, whereas a `DeprecationWarning` is hidden from library callers. The warning names every removed key passed to `EOSConfig`, its group classes, `from_dict` or `from_pretrained`. Those keys are still accepted and dropped, so older configs and checkpoints load.
 
 - **Action cards are signed as `eos-action-v3`** (ENG-08). New cards carry a signed `decision_certificate` (abstention verdict, conformal set, free energy). Legacy `eos-action-v2` cards still verify for the low, medium and high tiers; the critical tier now needs a v3 certificate whose conformal set is a calibrated singleton. `metadata["conformal_set"]` is read only at staging. Cards older than `max_card_age_s` (default 86400 s) or more than 300 s in the future fail preflight ("Card Freshness"). An executor that raises now also consumes the card id.
@@ -45,7 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **Audit receiver no longer loses records** (ENG-02). It keeps idle connections open and serves each on its own thread; `SocketAuditSink` reconnects when the peer has closed. There is still no acknowledgement. A store write failure now stops the receiver with `OSError`.
-- **Audit ledger concurrency and restarts** (ENG-09, ENG-10). `record` is thread-safe. `verify_sealed_records` reports `segments`, so honest restarts in one file verify.
+- **Audit ledger concurrency and restarts** (ENG-09, ENG-10). `record` is thread-safe. `verify_sealed_records` reports `segments` and rejects any repeated record.
 - **Audit sink and receiver edges** (ENG-34, ENG-36, ENG-37). `FileAuditSink` failures raise `AuditSinkError`; only authenticated records count toward gaps, `gaps` lists at most 10,000 numbers (`gap_ranges`, `missing_count` are complete); IPv6 loopback works.
 - **`GeometrySelectiveClassifier`** (ENG-26). Acceptance uses the predicted class's radius, and `fit` discards earlier classes.
 - **Action cards execute at most once under concurrency** (ENG-01). `ActionStagingEngine` holds one re-entrant lock for every state transition and claims a card atomically before its executor runs outside the lock.
